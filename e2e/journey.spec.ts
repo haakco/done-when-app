@@ -79,7 +79,7 @@ test("a share link cannot edit, even on the owner page", async ({ page }) => {
   const shareToken = shareUrl.split("/").at(-1) ?? "";
   await page.goto(`/edit/c#${shareToken}`);
   await expect(page.getByRole("heading", { level: 1, name: "Laps" })).toBeVisible();
-  await expect(page.getByText(/view-only link/)).toBeVisible();
+  await expect(page.getByText(/This is a view-only link/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Add measurement" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Copy owner link" })).toHaveCount(0);
 });
