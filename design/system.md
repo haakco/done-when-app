@@ -34,7 +34,8 @@ It should feel personal and a little playful, never like an operations console.
   and the real create flow. The sample dashboard links the two examples. Below the counter:
   standalone project estimates, models and dashboard creation, then "Recent on this device".
 - Header: wordmark (home link), "New counter", "New project", "My items", "API" (new dashboard
-  starts from home). Skip link to `main`.
+  starts from home), then the signed-in person's `AccountIdentity`, "Account settings" and "Sign out".
+  Skip link to `main`.
 - Grids (`.card-grid`, `.field-row`) wrap with `auto-fit`, so narrow screens stack without breakpoints.
 
 ## Type
@@ -91,6 +92,7 @@ heavy shadows. The progress bar is a thick rule with a finish tick at the target
 | `Progress` | `<progress>`-equivalent with `role="progressbar"`, value text, finish tick |
 | `CopyButton` | Copies text; result announced in a polite live region; shows the text too |
 | `ItemHeader` | Title, status, the Share button, and the owner's one-time owner-link notice (dismissal kept on this device) |
+| `AccountIdentity` | Signed in: avatar (uploaded photo, else the sign-in provider's HTTPS photo, else initials on `--color-finish`) and the display name, else given and family name, in muted ink, truncated. Not focusable; read as "Signed in as …". Nothing while it loads, when the read fails, or when the profile holds no name or photo — never the email |
 | `RecentList` | Items opened in this browser, newest first, with "you can edit" or "view only"; "Clear this list" |
 | Model components | `ModelEditor`, `QuantityHistogram`, `SensitivityView`, `MeasureNextPanel`, `ModelCalculator` from `@haakco/custd-react`; the app styles their markup through `data-custd-*` attributes |
 | Charts | `@haakco/custd-react` `ForecastChart`, `ArrivalHistogram`, `ConvergenceStory` in `.chart`, coloured through the `--custd-chart-*` variables mapped to tokens; drawn smaller on phones so labels stay readable |
@@ -142,3 +144,4 @@ by Custd's share previews (A5). They use the same palette and the serif display 
 | 2026-11-18 | Grid children get `min-width: 0` and controls `width: 100%`, so long option text never widens the page at 400px. |
 | 2026-11-18 | B6: the app eases the forecast's dates itself around the SDK chart; moments fire on transitions seen live; guesses and the celebrations preference stay on the device (no shared guess store yet); big-screen mode is a query flag on any item page. |
 | 2026-11-18 | Downloads are built in the browser; the Excel library loads only on use. The first sheet uses the import's column names, so every download imports back. Imports preview first and send only the good rows. |
+| 2026-11-30 | The header names who is signed in from the SDK's current-profile read; a failed or empty read shows nothing rather than a guess. |

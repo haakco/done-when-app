@@ -30,14 +30,16 @@ import type {
   AppProjectEstimateList,
   HostedAppDiscovery,
 } from "@haakco/custd-sdk/browser";
+import type { CurrentAppProfile } from "@haakco/custd-sdk";
 import type { AppMeetingMinutes, AppMeetingMinutesUpdate, AppPlan, AppPlanUpdate } from "@haakco/custd-sdk/browser";
 import type { AppAlertDelivery, AppAlertRule, AppAlertRuleSpec, AppAlertSettings, AppAlertWebhook } from "@haakco/custd-sdk/browser";
 
 export type FakeRequest = { method: string; url: string; headers: Record<string, string>; body: string | null };
-export type FakeResponse = { status: number; headers: Record<string, string>; body?: string };
+export type FakeResponse = { status: number; headers: Record<string, string>; body?: string | Uint8Array<ArrayBuffer> };
 
 export const FAKE_SITE_KEY = "site_pk_fake";
 export const FAKE_API_PATH = "/__custd";
+export const APP_PROFILE_PATH = "/api/v1/app/profile";
 const AUTH_PATH = "/__auth";
 const DAY_MS = 86_400_000;
 const DEFAULT_IDLE = 7 * 86_400;
@@ -90,13 +92,20 @@ const json = (status: number, body: unknown, extra: Record<string, string> = {})
   body: JSON.stringify(body),
 });
 
-/** `maxMeasurements` is the per-item cap; Custd's is 20,000. */
-export type FakeCustdOptions = { origin: string; signedInUsersHaveVerifiedEmail?: boolean; maxMeasurements?: number };
+/**
+ * `maxMeasurements` is the per-item cap; Custd's is 20,000. `apiOrigin` moves the API off the app's origin;
+ * the SDK's profile client reads only an HTTPS API, as Custd serves it.
+ */
+export type FakeCustdOptions = { origin: string; apiOrigin?: string; signedInUsersHaveVerifiedEmail?: boolean; maxMeasurements?: number };
+
+/** A signed-in person's profile as `/api/v1/app/profile` returns it, with their uploaded PNG photo. */
+export type FakeProfile = CurrentAppProfile & { photo?: Uint8Array<ArrayBuffer> };
 
 export class FakeCustd {
   private readonly items = new Map<string, Stored>();
   private readonly links = new Map<string, Link>();
   private readonly codes = new Map<string, string>();
+  private readonly profiles = new Map<string, FakeProfile>();
   private userCount = 0;
   /** Every request the fake answered, for assertions such as "no token in a URL". */
   readonly requests: FakeRequest[] = [];
@@ -107,7 +116,7 @@ export class FakeCustd {
   discovery(): HostedAppDiscovery {
     const { origin } = this.options;
     return {
-      apiBaseUrl: `${origin}${FAKE_API_PATH}`,
+      apiBaseUrl: `${this.options.apiOrigin ?? origin}${FAKE_API_PATH}`,
       host: new URL(origin).host,
       siteUuid: "00000000-0000-4000-8000-000000000001",
       browserKey: FAKE_SITE_KEY,
@@ -124,6 +133,11 @@ export class FakeCustd {
     };
   }
 
+  /** Sets the profile of a signed-in user (`user-1` is the first to sign in); others have no fields. */
+  setProfile(user: string, profile: FakeProfile): void {
+    this.profiles.set(user, profile);
+  }
+
   setMeetingClock(ms: number): void {
     this.meetingClockMs = ms;
   }
@@ -138,10 +152,13 @@ export class FakeCustd {
     try {
       if (url.pathname === "/.well-known/custd.json") return json(200, this.discovery());
       if (url.pathname.startsWith(AUTH_PATH)) return this.auth(request, url);
-      if (!url.pathname.startsWith(FAKE_API_PATH)) return json(404, { code: "not_found" });
       if (request.method === "OPTIONS") return { status: 204, headers: {} };
+      // The SDK's profile client calls the API origin's root, not the base path.
+      if (url.pathname.startsWith(APP_PROFILE_PATH)) return this.profile(request, url.pathname);
+      if (!url.pathname.startsWith(FAKE_API_PATH)) return json(404, { code: "not_found" });
+      const path = url.pathname.slice(FAKE_API_PATH.length);
       if (request.headers["x-custd-site-key"] !== FAKE_SITE_KEY) throw new Problem(401, "app_key_refused");
-      return this.route(request, url, url.pathname.slice(FAKE_API_PATH.length));
+      return this.route(request, url, path);
     } catch (error) {
       if (error instanceof Problem) return json(error.status, { status: error.status, code: error.code, title: error.code });
       throw error;
@@ -164,6 +181,17 @@ export class FakeCustd {
     const user = this.codes.get(form.get("code") ?? "") ?? form.get("refresh_token")?.replace(/^refresh-/, "");
     if (!user) return json(400, { error: "invalid_grant" });
     return json(200, { access_token: user, token_type: "Bearer", expires_in: 3600, refresh_token: `refresh-${user}`, scope: "openid profile offline_access" });
+  }
+
+  // ---- Current profile ----
+
+  private profile(request: FakeRequest, path: string): FakeResponse {
+    const user = /^Bearer (\S+)$/.exec(request.headers.authorization ?? "")?.[1];
+    if (!user || request.method !== "GET") throw new Problem(401, "app_profile_refused");
+    const { photo, ...profile } = this.profiles.get(user) ?? { fields: [] };
+    if (path === APP_PROFILE_PATH) return json(200, profile);
+    if (!photo) throw new Problem(404, "profile_photo_missing");
+    return { status: 200, headers: { "content-type": "image/png" }, body: photo };
   }
 
   // ---- Routing ----

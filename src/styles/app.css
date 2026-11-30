@@ -84,6 +84,36 @@ a { color: var(--color-finish); text-underline-offset: 0.2em; }
 }
 
 .site-nav a { color: var(--color-ink); }
+
+.account-identity {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.account-identity__name {
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-ink-muted);
+}
+
+.avatar {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 50%;
+  object-fit: cover;
+  background: var(--color-finish);
+  color: var(--color-finish-ink);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: 1;
+}
 .site-nav a[aria-current="page"] { color: var(--color-finish); font-weight: 600; }
 
 .page { padding-block: var(--space-8) var(--space-12); }

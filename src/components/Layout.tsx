@@ -2,6 +2,7 @@ import { CustdAccountMenuItem } from "@haakco/custd-react";
 import { useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router";
 import { TV_PARAM, useTvMode } from "../lib/use-motion";
+import { AccountIdentity } from "./AccountIdentity";
 import { CelebrationsToggle } from "./Moments";
 import { useSession } from "./Session";
 
@@ -80,6 +81,7 @@ function AccountLink() {
   }
   return (
     <>
+      {session.account && <AccountIdentity account={session.account} />}
       {session.account && (
         <li>
           <CustdAccountMenuItem

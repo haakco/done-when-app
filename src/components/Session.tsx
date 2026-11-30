@@ -9,7 +9,7 @@ export type SessionView = {
   signedIn: boolean;
   pending: boolean;
   failure: string | null;
-  /** What the account settings button needs; null when signed out or sign-in is off. */
+  /** What the account controls need; null when signed out or sign-in is off. */
   account: SessionAccount | null;
   signIn: (returnTo?: string) => void;
   signOut: () => void;
@@ -17,6 +17,8 @@ export type SessionView = {
 
 export type SessionAccount = {
   issuer: string;
+  /** The Custd API the signed-in person's profile is read from. */
+  apiBaseUrl: string;
   /** A current access token, refreshed first when it is about to expire. */
   accessToken: () => Promise<string>;
 };
@@ -44,9 +46,10 @@ function failureMessage(state: SignInState): string | null {
   }
 }
 
-function sessionAccount(client: BrowserSignIn, issuer: string): SessionAccount {
+function sessionAccount(client: BrowserSignIn, issuer: string, apiBaseUrl: string): SessionAccount {
   return {
     issuer,
+    apiBaseUrl,
     accessToken: async () => {
       const current = client.currentSession();
       if (current && current.expiresAtMs - ACCESS_TOKEN_MARGIN_MS > Date.now()) return current.accessToken;
@@ -63,13 +66,14 @@ export function useSession(): SessionView {
   const getState = useCallback(() => (client ? client.getState() : SIGNED_OUT), [client]);
   const signInState = useSyncExternalStore(subscribe, getState, getState);
   const issuer = state.status === "ready" ? state.app.discovery.signIn?.issuer : undefined;
+  const apiBaseUrl = state.status === "ready" ? state.app.discovery.apiBaseUrl : "";
   return {
     available: client !== null,
     signedIn: signInState.status === SIGN_IN_STATUSES.signedIn,
     pending: signInState.status === SIGN_IN_STATUSES.signingIn,
     failure: failureMessage(signInState),
     account:
-      client && issuer && signInState.status === SIGN_IN_STATUSES.signedIn ? sessionAccount(client, issuer) : null,
+      client && issuer && signInState.status === SIGN_IN_STATUSES.signedIn ? sessionAccount(client, issuer, apiBaseUrl) : null,
     signIn: (returnTo) => {
       void client?.signIn({ returnTo: returnTo ?? here() }).catch(() => undefined);
     },
