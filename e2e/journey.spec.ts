@@ -6,7 +6,8 @@ const HISTORY = ["timestamp,value", "2026-11-01T00:00:00Z,10", "2026-11-02T00:00
 test("a refused account settings ticket offers a fresh sign-in on My items", async ({ page }) => {
   await page.route("**/settings/entry/ticket", (route) => route.fulfill({ status: 403 }));
   await page.goto("/mine");
-  await page.getByRole("navigation").getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("banner").getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("button", { name: /^Account/ }).click();
   await page.getByRole("button", { name: "Account settings", exact: true }).click();
 
   const recovery = page.getByRole("status").filter({ hasText: "Account settings could not open" });
@@ -399,10 +400,10 @@ test("one shared workspace follows a counter, a project estimate and a meeting",
 
 test("a signed-in member stays signed in when Done When opens in a new tab", async ({ page, context }) => {
   await page.goto("/mine");
-  await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: "Sign in" }).click();
-  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await page.getByRole("banner").getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("button", { name: /^Account/ })).toBeVisible();
 
   const second = await context.newPage();
   await second.goto("/mine");
-  await expect(second.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await expect(second.getByRole("button", { name: /^Account/ })).toBeVisible();
 });

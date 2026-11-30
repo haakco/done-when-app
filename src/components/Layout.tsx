@@ -1,8 +1,6 @@
-import { CustdAccountMenuItem } from "@haakco/custd-react";
-import { useState } from "react";
+import { CustdAccountMenu } from "@haakco/custd-react";
 import { NavLink, Outlet, useLocation } from "react-router";
 import { TV_PARAM, useTvMode } from "../lib/use-motion";
-import { AccountIdentity } from "./AccountIdentity";
 import { CelebrationsToggle } from "./Moments";
 import { useSession } from "./Session";
 
@@ -33,9 +31,11 @@ export function Layout() {
               <li>
                 <NavLink to="/api">API</NavLink>
               </li>
-              <AccountLink />
             </ul>
           </nav>
+          <div className="site-account">
+            <AccountControl />
+          </div>
         </div>
       </header>
       <main id="main" className="page" tabIndex={-1}>
@@ -66,43 +66,25 @@ function BigScreenLayout() {
   );
 }
 
-function AccountLink() {
+function AccountControl() {
   const session = useSession();
-  const [accountEntryFailed, setAccountEntryFailed] = useState(false);
   if (!session.available) return null;
   if (!session.signedIn) {
     return (
-      <li>
-        <button type="button" className="link-button" disabled={session.pending} onClick={() => { session.signIn(); }}>
-          Sign in
-        </button>
-      </li>
+      <button type="button" className="link-button" disabled={session.pending} onClick={() => { session.signIn(); }}>
+        Sign in
+      </button>
     );
   }
+  if (!session.account) return null;
   return (
-    <>
-      {session.account && <AccountIdentity account={session.account} />}
-      {session.account && (
-        <li>
-          <CustdAccountMenuItem
-            className="link-button"
-            issuer={session.account.issuer}
-            accessToken={session.account.accessToken}
-            returnPath="/mine"
-            onError={() => { setAccountEntryFailed(true); }}
-          />
-          {accountEntryFailed && (
-            <p role="status">
-              Account settings could not open. <a href="/mine?custd_account=sign_in_again">Sign in again</a>.
-            </p>
-          )}
-        </li>
-      )}
-      <li>
-        <button type="button" className="link-button" onClick={session.signOut}>
-          Sign out
-        </button>
-      </li>
-    </>
+    <CustdAccountMenu
+      issuer={session.account.issuer}
+      apiBaseUrl={session.account.apiBaseUrl}
+      accessToken={session.account.accessToken}
+      returnPath="/mine"
+      onSignOut={session.signOut}
+      signInAgainHref="/mine?custd_account=sign_in_again"
+    />
   );
 }

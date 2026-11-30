@@ -99,7 +99,7 @@ const json = (status: number, body: unknown, extra: Record<string, string> = {})
 export type FakeCustdOptions = { origin: string; apiOrigin?: string; signedInUsersHaveVerifiedEmail?: boolean; maxMeasurements?: number };
 
 /** A signed-in person's profile as `/api/v1/app/profile` returns it, with their uploaded PNG photo. */
-export type FakeProfile = CurrentAppProfile & { photo?: Uint8Array<ArrayBuffer> };
+export type FakeProfile = Omit<CurrentAppProfile, "phoneNumberVerified"> & { photo?: Uint8Array<ArrayBuffer> };
 
 export class FakeCustd {
   private readonly items = new Map<string, Stored>();
@@ -153,10 +153,10 @@ export class FakeCustd {
       if (url.pathname === "/.well-known/custd.json") return json(200, this.discovery());
       if (url.pathname.startsWith(AUTH_PATH)) return this.auth(request, url);
       if (request.method === "OPTIONS") return { status: 204, headers: {} };
-      // The SDK's profile client calls the API origin's root, not the base path.
-      if (url.pathname.startsWith(APP_PROFILE_PATH)) return this.profile(request, url.pathname);
       if (!url.pathname.startsWith(FAKE_API_PATH)) return json(404, { code: "not_found" });
       const path = url.pathname.slice(FAKE_API_PATH.length);
+      // The profile is read with the member's own bearer, not the site key.
+      if (path.startsWith(APP_PROFILE_PATH)) return this.profile(request, path);
       if (request.headers["x-custd-site-key"] !== FAKE_SITE_KEY) throw new Problem(401, "app_key_refused");
       return this.route(request, url, path);
     } catch (error) {

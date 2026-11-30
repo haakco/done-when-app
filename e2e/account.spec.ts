@@ -10,42 +10,54 @@ function field(fieldKey: string, value: string): CurrentAppProfileField {
 
 async function signIn(page: Page): Promise<void> {
   await page.goto("/mine");
-  await page.getByRole("navigation", { name: "Main" }).getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(page.getByRole("button", { name: "Sign out", exact: true })).toBeVisible();
+  await page.getByRole("banner").getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("button", { name: /^Account/ })).toBeVisible();
 }
 
 test.describe("with Custd's HTTPS API", () => {
   test.use({ fakeOptions: { apiOrigin: "https://custd.test" } });
 
-  test("the header shows the signed-in display name and uploaded photo", async ({ page, fake }) => {
-    fake.setProfile("user-1", { fields: [field("display_name", "Ada"), field("given_name", "Augusta")], managedPhoto: true, photo: PNG });
+  test("the account menu shows the uploaded photo and opens to name, email, settings and sign out", async ({ page, fake }) => {
+    fake.setProfile("user-1", {
+      fields: [field("display_name", "Ada"), field("given_name", "Augusta"), field("contact_email", "ada@example.com")],
+      managedPhoto: true,
+      photo: PNG,
+    });
     await signIn(page);
-    const nav = page.getByRole("navigation", { name: "Main" });
-    await expect(nav.getByText("Signed in as Ada", { exact: true })).toBeVisible();
-    const photo = nav.locator("img.avatar");
+    const menu = page.getByRole("button", { name: "Account: Ada", exact: true });
+    const photo = menu.locator("img");
     await expect(photo).toHaveAttribute("alt", "");
     await expect.poll(() => photo.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(1);
-    await expect(nav.getByRole("button", { name: "Account settings", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Account settings", exact: true })).toBeHidden();
+    await menu.click();
+    await expect(menu).toHaveAttribute("aria-expanded", "true");
+    await expect(page.getByText("ada@example.com", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Account settings", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Sign out", exact: true })).toBeVisible();
   });
 
-  test("on a phone, given and family name show with initials beside the account controls", async ({ page, fake }) => {
+  test("on a phone, the menu shows initials and works from the keyboard", async ({ page, fake }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     fake.setProfile("user-1", { fields: [field("given_name", "Ada"), field("family_name", "Lovelace")] });
     await signIn(page);
-    const nav = page.getByRole("navigation", { name: "Main" });
-    await expect(nav.getByText("Signed in as Ada Lovelace", { exact: true })).toBeVisible();
-    await expect(nav.locator(".avatar")).toHaveText("AL");
-    await expect(nav.locator(".avatar")).toHaveAttribute("aria-hidden", "true");
-    await nav.getByRole("button", { name: "Account settings", exact: true }).focus();
+    const menu = page.getByRole("button", { name: "Account: Ada Lovelace", exact: true });
+    await expect(menu).toContainText("AL");
+    await menu.focus();
+    await page.keyboard.press("Enter");
     await page.keyboard.press("Tab");
-    await expect(nav.getByRole("button", { name: "Sign out", exact: true })).toBeFocused();
+    await expect(page.getByRole("button", { name: "Account settings", exact: true })).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(page.getByRole("button", { name: "Sign out", exact: true })).toBeFocused();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeFocused();
+    await expect(page.getByRole("button", { name: "Sign out", exact: true })).toBeHidden();
   });
 
-  test("a profile with no name or photo leaves the header as it was", async ({ page, fake }) => {
+  test("a profile with no name or photo still offers the account menu", async ({ page, fake }) => {
     await signIn(page);
     await expect.poll(() => fake.requests.some((request) => request.url.endsWith("/api/v1/app/profile"))).toBe(true);
-    await expect(page.getByText(/Signed in as/)).toHaveCount(0);
+    await page.getByRole("button", { name: "Account", exact: true }).click();
     await expect(page.getByRole("button", { name: "Account settings", exact: true })).toBeVisible();
   });
 });

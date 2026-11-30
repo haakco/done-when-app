@@ -4,6 +4,7 @@ import { StrictMode, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter, useNavigate } from "react-router";
 import { App } from "./App";
+import "@haakco/custd-react/account-menu.css";
 import "./styles/app.css";
 
 const root = document.getElementById("root");

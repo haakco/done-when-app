@@ -56,12 +56,26 @@ a { color: var(--color-finish); text-underline-offset: 0.2em; }
   padding: var(--space-4);
 }
 
+/* The wordmark and the account menu share the first row; the links take a second row when they do
+   not fit beside them, so the menu's panel always opens from the right edge. */
 .site-header__inner {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  grid-template-areas: "brand nav account";
   align-items: center;
-  justify-content: space-between;
   gap: var(--space-3);
+}
+
+.wordmark { grid-area: brand; }
+.site-nav { grid-area: nav; justify-self: end; }
+.site-account { grid-area: account; }
+
+@media (max-width: 40rem) {
+  .site-header__inner {
+    grid-template-columns: 1fr auto;
+    grid-template-areas: "brand account" "nav nav";
+  }
+  .site-nav { justify-self: start; }
 }
 
 .wordmark {
@@ -77,6 +91,7 @@ a { color: var(--color-finish); text-underline-offset: 0.2em; }
 .site-nav ul {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--space-4);
   list-style: none;
   margin: 0;
@@ -85,34 +100,11 @@ a { color: var(--color-finish); text-underline-offset: 0.2em; }
 
 .site-nav a { color: var(--color-ink); }
 
-.account-identity {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.account-identity__name {
-  max-width: 12rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--color-ink-muted);
-}
-
-.avatar {
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  width: 1.75rem;
-  height: 1.75rem;
-  border-radius: 50%;
-  object-fit: cover;
-  background: var(--color-finish);
-  color: var(--color-finish-ink);
-  font-size: var(--text-sm);
-  font-weight: 600;
-  line-height: 1;
+[data-custd-account-menu] {
+  --custd-account-avatar-surface: var(--color-finish);
+  --custd-account-avatar-text: var(--color-finish-ink);
+  --custd-account-surface: var(--color-surface);
+  --custd-account-text: var(--color-ink);
 }
 .site-nav a[aria-current="page"] { color: var(--color-finish); font-weight: 600; }
 

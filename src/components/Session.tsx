@@ -1,6 +1,6 @@
 import type { BrowserSignIn, SignInState } from "@haakco/custd-sdk";
 import { SIGN_IN_ERROR_CODES, SIGN_IN_STATUSES } from "@haakco/custd-sdk";
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { useDoneWhen } from "../data";
 
 export type SessionView = {
@@ -67,13 +67,18 @@ export function useSession(): SessionView {
   const signInState = useSyncExternalStore(subscribe, getState, getState);
   const issuer = state.status === "ready" ? state.app.discovery.signIn?.issuer : undefined;
   const apiBaseUrl = state.status === "ready" ? state.app.discovery.apiBaseUrl : "";
+  const signedIn = signInState.status === SIGN_IN_STATUSES.signedIn;
+  // Kept stable across renders so the account menu does not read the profile again each time.
+  const account = useMemo(
+    () => (client && issuer && signedIn ? sessionAccount(client, issuer, apiBaseUrl) : null),
+    [client, issuer, apiBaseUrl, signedIn],
+  );
   return {
     available: client !== null,
-    signedIn: signInState.status === SIGN_IN_STATUSES.signedIn,
+    signedIn,
     pending: signInState.status === SIGN_IN_STATUSES.signingIn,
     failure: failureMessage(signInState),
-    account:
-      client && issuer && signInState.status === SIGN_IN_STATUSES.signedIn ? sessionAccount(client, issuer, apiBaseUrl) : null,
+    account,
     signIn: (returnTo) => {
       void client?.signIn({ returnTo: returnTo ?? here() }).catch(() => undefined);
     },
