@@ -180,7 +180,17 @@ export class FakeCustd {
     const form = new URLSearchParams(request.body ?? "");
     const user = this.codes.get(form.get("code") ?? "") ?? form.get("refresh_token")?.replace(/^refresh-/, "");
     if (!user) return json(400, { error: "invalid_grant" });
-    return json(200, { access_token: user, token_type: "Bearer", expires_in: 3600, refresh_token: `refresh-${user}`, scope: "openid profile offline_access" });
+    // An unsigned ID token: the app reads only its claims, and Custd's carry the verified sign-in email.
+    const claims = { sub: user, sid: `session-${user}`, email: `${user}@example.com`, email_verified: true };
+    const idToken = `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`;
+    return json(200, {
+      access_token: user,
+      id_token: idToken,
+      token_type: "Bearer",
+      expires_in: 3600,
+      refresh_token: `refresh-${user}`,
+      scope: "openid profile email offline_access",
+    });
   }
 
   // ---- Current profile ----

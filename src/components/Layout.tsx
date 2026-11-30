@@ -83,6 +83,7 @@ function AccountControl() {
       apiBaseUrl={session.account.apiBaseUrl}
       accessToken={session.account.accessToken}
       returnPath="/mine"
+      {...(session.account.idToken ? { idToken: session.account.idToken } : {})}
       onSignOut={session.signOut}
       signInAgainHref="/mine?custd_account=sign_in_again"
     />

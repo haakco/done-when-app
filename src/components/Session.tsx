@@ -21,6 +21,8 @@ export type SessionAccount = {
   apiBaseUrl: string;
   /** A current access token, refreshed first when it is about to expire. */
   accessToken: () => Promise<string>;
+  /** The sign-in ID token, whose verified email the account menu shows. */
+  idToken: string | undefined;
 };
 
 /** Refresh this long before expiry, so the issuer never receives a token that lapses in flight. */
@@ -50,6 +52,7 @@ function sessionAccount(client: BrowserSignIn, issuer: string, apiBaseUrl: strin
   return {
     issuer,
     apiBaseUrl,
+    idToken: client.currentSession()?.idToken,
     accessToken: async () => {
       const current = client.currentSession();
       if (current && current.expiresAtMs - ACCESS_TOKEN_MARGIN_MS > Date.now()) return current.accessToken;

@@ -17,9 +17,9 @@ async function signIn(page: Page): Promise<void> {
 test.describe("with Custd's HTTPS API", () => {
   test.use({ fakeOptions: { apiOrigin: "https://custd.test" } });
 
-  test("the account menu shows the uploaded photo and opens to name, email, settings and sign out", async ({ page, fake }) => {
+  test("the account menu shows the uploaded photo and opens to name, sign-in email, settings and sign out", async ({ page, fake }) => {
     fake.setProfile("user-1", {
-      fields: [field("display_name", "Ada"), field("given_name", "Augusta"), field("contact_email", "ada@example.com")],
+      fields: [field("display_name", "Ada"), field("given_name", "Augusta")],
       managedPhoto: true,
       photo: PNG,
     });
@@ -31,7 +31,8 @@ test.describe("with Custd's HTTPS API", () => {
     await expect(page.getByRole("button", { name: "Account settings", exact: true })).toBeHidden();
     await menu.click();
     await expect(menu).toHaveAttribute("aria-expanded", "true");
-    await expect(page.getByText("ada@example.com", { exact: true })).toBeVisible();
+    // The verified sign-in email from the ID token.
+    await expect(page.getByText("user-1@example.com", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Account settings", exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Sign out", exact: true })).toBeVisible();
   });
