@@ -43,6 +43,9 @@ export function Layout() {
       </main>
       <footer className="site-footer">
         <CelebrationsToggle />
+        <p>
+          Built by <a href="https://haak.co/">HaakCo</a>
+        </p>
       </footer>
     </>
   );
