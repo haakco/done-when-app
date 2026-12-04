@@ -10,7 +10,7 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && vite build --ssr scripts/prerender.tsx --outDir node_modules/.prerender && node node_modules/.prerender/prerender.js",
     "preview": "vite preview",
     "test": "vitest run",
     "test:e2e": "playwright test",

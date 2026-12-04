@@ -38,8 +38,10 @@ describe("custd-app.json routing rules", () => {
     for (const file of [rules.indexFile, rules.notFoundPage, ...rules.spaFallbacks.map((fallback) => fallback.file)]) {
       expect(inRelease(file), file).toBe(true);
     }
-    for (const { prefix } of rules.spaFallbacks) {
+    for (const { prefix, file } of rules.spaFallbacks) {
       expect(prefix).toMatch(/^(\/[a-z]+)+\/$/);
+      // index.html carries the prerendered home page, which must not appear under any other route.
+      expect(file, prefix).toBe("app.html");
     }
     expect(rules.cache).toEqual([{ match: "assets/**", mode: "immutable" }]);
   });

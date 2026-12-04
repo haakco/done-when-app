@@ -9,7 +9,7 @@ import "./styles/app.css";
 
 const root = document.getElementById("root");
 if (root === null) {
-  throw new Error("index.html is missing #root");
+  throw new Error("The page is missing #root");
 }
 
 const queryClient = new QueryClient({

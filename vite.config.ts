@@ -8,6 +8,7 @@ export default defineConfig({
     rolldownOptions: {
       input: {
         index: resolve(import.meta.dirname, "index.html"),
+        app: resolve(import.meta.dirname, "app.html"),
         notFound: resolve(import.meta.dirname, "404.html"),
       },
     },

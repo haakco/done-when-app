@@ -4,59 +4,59 @@
   "spaFallbacks": [
     {
       "prefix": "/examples/",
-      "file": "index.html"
+      "file": "app.html"
     },
     {
       "prefix": "/help/",
-      "file": "index.html"
+      "file": "app.html"
     },
     {
       "prefix": "/new/",
-      "file": "index.html"
+      "file": "app.html"
     },
     {
       "prefix": "/c/",
-      "file": "index.html"
+      "file": "app.html"
     },
     {
       "prefix": "/p/",
-      "file": "index.html"
+      "file": "app.html"
     },
     {
       "prefix": "/plan/",
-      "file": "index.html"
+      "file": "app.html"
     },
     {
       "prefix": "/d/",
-      "file": "index.html"
+      "file": "app.html"
     },
     {
       "prefix": "/embed/model/",
-      "file": "index.html"
+      "file": "app.html"
     },
     {
       "prefix": "/m/",
-      "file": "index.html"
+      "file": "app.html"
     },
     {
       "prefix": "/meet/",
-      "file": "index.html"
+      "file": "app.html"
     },
     {
       "prefix": "/edit/",
-      "file": "index.html"
+      "file": "app.html"
     },
     {
       "prefix": "/mine/",
-      "file": "index.html"
+      "file": "app.html"
     },
     {
       "prefix": "/api/",
-      "file": "index.html"
+      "file": "app.html"
     },
     {
       "prefix": "/auth/",
-      "file": "index.html"
+      "file": "app.html"
     }
   ],
   "headers": [
