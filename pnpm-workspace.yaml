@@ -5,3 +5,7 @@ onlyBuiltDependencies:
   - esbuild
 # Ignore dependency versions published less than 36 hours ago (same guard as Custd).
 minimumReleaseAge: 2160
+overrides:
+  # Patched releases; the packages that use these still ask for vulnerable versions.
+  "cross-spawn@>=7.0.0 <7.1.2": 7.1.2
+  "minimatch@>=7.0.0 <11.0.10": 11.0.10
