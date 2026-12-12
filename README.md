@@ -4,10 +4,10 @@
 
 ## Install the terminal client
 
-Download the archive for your operating system from [GitHub Releases](https://github.com/haakco/done-when-app/releases). The
+Download the archive for your operating system from [Done When downloads](https://done-when.custd.dev/downloads). The
 release includes Linux and macOS builds for x86-64 and ARM64, and a Windows x86-64 build. Compare the archive's SHA-256
-with `SHA256SUMS`, extract it, and put `done-when` or `done-when.exe` on your PATH. Run `done-when --version` to
-confirm the installation.
+with the digest in the [download manifest](https://done-when.custd.dev/downloads/manifest.json), extract it, and put
+`done-when` or `done-when.exe` on your PATH. Run `done-when --version` to confirm the installation.
 
 ## Sign in
 
