@@ -3,44 +3,45 @@
 //! signed-in session, if any.
 
 use std::cell::OnceCell;
-use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use custd_sdk::{
-    AppClient, BrowserLogin, DeviceToken, HostedAppDiscovery, HostedAppSignIn,
+    AppClient, HostedAppDiscovery, KeyringTokenStore, NativeSignIn, TokenStore,
     read_hosted_app_discovery,
 };
 
 use crate::error::{CliError, CliResult};
-use crate::store::{Store, StoredSession};
-use crate::time::now_seconds;
+use crate::store::Store;
 
 /// The production environment of the Done When app.
 pub const DEFAULT_HOST: &str = "https://done-when.custd.dev";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CARD_BYTES: u64 = 4 << 20;
 
-const LOGIN_CALLBACK: &str = "http://localhost:43159/callback";
-
-/// Runs browser sign-in against the hosted app’s OAuth client.
-pub type LoginRunner =
-    fn(&HostedAppSignIn, Vec<String>, &mut dyn Write) -> custd_sdk::Result<DeviceToken>;
-
 pub struct Context {
     /// The app's origin, for example `https://done-when.custd.dev`.
     pub host: String,
     pub config_dir: PathBuf,
-    pub login_runner: LoginRunner,
+    token_store: Arc<dyn TokenStore>,
     discovery: OnceCell<HostedAppDiscovery>,
 }
 
 impl Context {
     pub fn new(host: impl Into<String>, config_dir: PathBuf) -> Self {
+        Self::with_token_store(host, config_dir, Arc::new(KeyringTokenStore::new()))
+    }
+
+    pub fn with_token_store(
+        host: impl Into<String>,
+        config_dir: PathBuf,
+        token_store: Arc<dyn TokenStore>,
+    ) -> Self {
         Self {
             host: host.into().trim_end_matches('/').to_owned(),
             config_dir,
-            login_runner: browser_login,
+            token_store,
             discovery: OnceCell::new(),
         }
     }
@@ -68,39 +69,43 @@ impl Context {
         Ok(self.discovery.get_or_init(|| discovery))
     }
 
-    /// The signed-in session for this host, while it is still valid.
-    pub fn session(&self) -> CliResult<Option<StoredSession>> {
-        let store = self.load_store()?;
-        Ok(store
-            .session(&self.host)
-            .filter(|session| session.is_live(now_seconds()))
-            .cloned())
+    /// Native sign-in session backed by the app's published `nativeSignIn` client and the
+    /// configured credential store (OS keychain by default).
+    pub fn native_sign_in(&self) -> CliResult<NativeSignIn> {
+        let native = self.discovery()?.native_sign_in.clone().ok_or_else(|| {
+            CliError::Usage(format!("{} does not offer native sign-in", self.host))
+        })?;
+        Ok(NativeSignIn::from_native(
+            native,
+            Arc::clone(&self.token_store),
+        ))
+    }
+
+    /// The current access token for this host, refreshed automatically when expiring, or `None`
+    /// when nobody is signed in (or the host has no native sign-in / no keyring is present).
+    pub fn access_token(&self) -> CliResult<Option<String>> {
+        let Some(native) = self.discovery()?.native_sign_in.clone() else {
+            return Ok(None);
+        };
+        let session = NativeSignIn::from_native(native, Arc::clone(&self.token_store));
+        Ok(session.access_token().ok())
+    }
+
+    /// Whether a live signed-in session is available for this host.
+    pub fn signed_in(&self) -> CliResult<bool> {
+        Ok(self.access_token()?.is_some())
     }
 
     /// The SDK's app client, with the signed-in user's token while the session is valid. It is
-    /// built per call, so a session that expires during `watch` or `mcp` stops being sent: the
-    /// API refuses a request whose user token it cannot verify, even beside a valid link.
+    /// built per call, so a session that expires during `watch` or `mcp` refreshes or stops being
+    /// sent: the API refuses a request whose user token it cannot verify, even beside a valid link.
     pub fn app(&self) -> CliResult<AppClient> {
         let app = AppClient::from_discovery(self.discovery()?, &self.host);
-        Ok(match self.session()? {
-            Some(session) => app.with_user_token(session.access_token),
+        Ok(match self.access_token()? {
+            Some(token) => app.with_user_token(token),
             None => app,
         })
     }
-}
-
-fn browser_login(
-    sign_in: &HostedAppSignIn,
-    scopes: Vec<String>,
-    out: &mut dyn Write,
-) -> custd_sdk::Result<DeviceToken> {
-    BrowserLogin::new(sign_in, LOGIN_CALLBACK.to_owned(), scopes).run(|url| {
-        let _ = writeln!(
-            out,
-            "Open this URL in your local browser to sign in:\n{url}"
-        );
-        let _ = out.flush();
-    })
 }
 
 /// One GET of a share-card PNG the app's host serves.

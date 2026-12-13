@@ -249,6 +249,6 @@ impl Report for EntryReport {
 
 impl Report for LoginReport {
     fn text(&self) -> String {
-        format!("Signed in to {} until {}", self.host, self.expires_at)
+        format!("Signed in to {}", self.host)
     }
 }

@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::support::{FakeApi, USER_TOKEN, run, sign_in, temp_config_dir};
+use crate::support::{FakeApi, USER_TOKEN, run, run_with_store, signed_in_store, temp_config_dir};
 
 const NEVER: i64 = 4_102_444_800;
 
@@ -198,50 +198,22 @@ fn csv_import_estimate_and_dashboard() {
 }
 
 #[test]
-fn login_saves_the_session_without_printing_it() {
+fn login_uses_native_sign_in_and_keeps_tokens_out_of_store_json() {
     let api = FakeApi::start();
     let dir = temp_config_dir();
-    let cli = <done_when::cli::Cli as clap::Parser>::try_parse_from([
-        "done-when",
-        "--host",
-        &api.base_url,
-        "login",
-    ])
-    .unwrap();
-    let mut ctx = done_when::context::Context::new(&api.base_url, dir.to_path_buf());
-    ctx.login_runner = |login, scopes, _| {
-        assert!(!scopes.is_empty());
-        assert_eq!(
-            (login.client_id.as_str(), login.audience.as_str()),
-            ("done-when", "custd")
-        );
-        Ok(custd_sdk::DeviceToken {
-            access_token: "user-token-1".to_owned(),
-            refresh_token: None,
-            expires_in: std::time::Duration::from_secs(3600),
-        })
-    };
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    done_when::cli::dispatch(
-        &ctx,
-        cli.command,
-        false,
-        &mut "".as_bytes(),
-        &mut out,
-        &mut err,
-    )
-    .unwrap();
-    let out = String::from_utf8(out).unwrap();
+    let token_store = signed_in_store(NEVER as u64);
+    // An HTTP issuer is refused by NativeSignIn at the trust boundary before any token exchange.
+    let (code, _, err) = run_with_store(&api.base_url, &dir, token_store.clone(), &["login"], "");
+    assert_eq!(code, 1);
+    assert!(err.contains("HTTPS"), "{err}");
+    // Stored credentials live in the SDK TokenStore, never in store.json, and authorize commands.
     assert!(
-        out.starts_with("Signed in to") && !out.contains("user-token-1"),
-        "{out}"
+        !dir.join("store.json").exists(),
+        "tokens must stay in the credential store, never in store.json"
     );
-    assert!(
-        std::fs::read_to_string(dir.join("store.json"))
-            .unwrap()
-            .contains("user-token-1")
-    );
-    let (_, out, _) = run(&api.base_url, &dir, &["list", "--json"], "");
+    let (code, out, err) =
+        run_with_store(&api.base_url, &dir, token_store, &["list", "--json"], "");
+    assert_eq!(code, 0, "{err}");
     assert_eq!(
         serde_json::from_str::<Value>(&out).unwrap()["signedIn"],
         true
@@ -281,10 +253,11 @@ fn a_signed_in_user_lists_claims_and_reaches_their_items() {
     assert_eq!((code, err.contains("sign in first")), (1, true), "{err}");
 
     api.add_project("Launch", Some(USER_TOKEN));
-    sign_in(base, &dir, NEVER);
-    run(
+    let store = signed_in_store(NEVER as u64);
+    run_with_store(
         base,
         &dir,
+        store.clone(),
         &["new", "counter", "--name", "Pages", "--target", "100"],
         "",
     );
@@ -295,7 +268,7 @@ fn a_signed_in_user_lists_claims_and_reaches_their_items() {
         .unwrap();
     assert_eq!(create.header("x-custd-user-token"), Some(USER_TOKEN));
 
-    let (code, out, err) = run(base, &dir, &["list", "--json"], "");
+    let (code, out, err) = run_with_store(base, &dir, store.clone(), &["list", "--json"], "");
     assert_eq!(code, 0, "{err}");
     let listed: Value = serde_json::from_str(&out).unwrap();
     let items = listed["items"].as_array().unwrap();
@@ -313,7 +286,8 @@ fn a_signed_in_user_lists_claims_and_reaches_their_items() {
         (&Value::from("Launch"), &Value::Null, &Value::from(false))
     );
 
-    let (code, out, err) = run(base, &dir, &["show", "Launch", "--json"], "");
+    let (code, out, err) =
+        run_with_store(base, &dir, store.clone(), &["show", "Launch", "--json"], "");
     assert_eq!(code, 0, "{err}");
     let shown: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(
@@ -331,9 +305,10 @@ fn a_signed_in_user_lists_claims_and_reaches_their_items() {
     );
 
     api.add_project("Shared", None);
-    let (code, out, err) = run(
+    let (code, out, err) = run_with_store(
         base,
         &dir,
+        store.clone(),
         &["claim", &format!("{base}/edit/c/own-2"), "--json"],
         "",
     );
@@ -344,14 +319,14 @@ fn a_signed_in_user_lists_claims_and_reaches_their_items() {
         (&"project".into(), &"yours".into()),
         "the series code wins over the /c/ path"
     );
-    let (_, out, _) = run(base, &dir, &["list", "--json"], "");
+    let (_, out, _) = run_with_store(base, &dir, store.clone(), &["list", "--json"], "");
     assert!(
         out.contains("\"Shared\"") && !out.contains("own-2"),
         "{out}"
     );
 
     api.add_project("Taken", Some("someone-else"));
-    let (code, _, err) = run(base, &dir, &["claim", "own-3"], "");
+    let (code, _, err) = run_with_store(base, &dir, store, &["claim", "own-3"], "");
     assert_eq!((code, err.contains("someone else")), (1, true), "{err}");
 }
 
@@ -359,10 +334,11 @@ fn a_signed_in_user_lists_claims_and_reaches_their_items() {
 fn an_expired_session_is_not_sent() {
     let api = FakeApi::start();
     let dir = temp_config_dir();
-    sign_in(&api.base_url, &dir, 1);
-    let (code, _, err) = run(
+    let store = signed_in_store(1);
+    let (code, _, err) = run_with_store(
         &api.base_url,
         &dir,
+        store.clone(),
         &["new", "counter", "--name", "Laps", "--target", "10"],
         "",
     );
@@ -372,7 +348,7 @@ fn an_expired_session_is_not_sent() {
             .iter()
             .all(|r| r.header("x-custd-user-token").is_none())
     );
-    let (_, out, _) = run(&api.base_url, &dir, &["list", "--json"], "");
+    let (_, out, _) = run_with_store(&api.base_url, &dir, store, &["list", "--json"], "");
     assert_eq!(
         serde_json::from_str::<Value>(&out).unwrap()["signedIn"],
         false

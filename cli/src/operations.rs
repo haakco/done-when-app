@@ -23,7 +23,11 @@ pub const OPERATIONS: &[(&str, Coverage)] = &[
     ("BrowserLogin::run", Command("login")),
     (
         "DeviceLogin::run",
-        Deferred("hosted app sign-in uses browser PKCE"),
+        Deferred("hosted app sign-in uses NativeSignIn browser PKCE"),
+    ),
+    (
+        "DeviceLogin::refresh",
+        Command("automatic token refresh via NativeSignIn::access_token"),
     ),
     (
         "device_user_code_groups",
@@ -114,6 +118,10 @@ pub const OPERATIONS: &[(&str, Coverage)] = &[
     (
         "AppLink::forecast_run",
         Deferred("the commands read the latest run only"),
+    ),
+    (
+        "record_metadata",
+        Deferred("SDK event metadata helper; Done When CLI sends measurements through AppLink"),
     ),
     ("CustdClient::create_measurement_project", TENANT_ADMIN),
     ("CustdClient::list_measurement_projects", TENANT_ADMIN),

@@ -176,8 +176,28 @@ fn answer(base: &str, state: &mut State, request: &Received) -> (u16, Option<Str
         return ok(json!({
             "apiBaseUrl": base, "host": base, "siteUuid": "s-1", "browserKey": "site_pk_test",
             "environment": "prod", "capabilities": ["app_data", "sign_in"],
-            "signIn": { "issuer": "https://auth.example", "clientId": "done-when", "audience": "custd",
-                "authorizationEndpoint": "x", "tokenEndpoint": "y", "redirectUri": "z" }
+            "signIn": { "issuer": base, "clientId": "done-when", "audience": "custd",
+                "authorizationEndpoint": format!("{base}/oauth2/auth"),
+                "tokenEndpoint": format!("{base}/oauth2/token"),
+                "redirectUri": format!("{base}/auth/callback") },
+            "nativeSignIn": {
+                "issuer": base,
+                "authorizationEndpoint": format!("{base}/oauth2/auth"),
+                "tokenEndpoint": format!("{base}/oauth2/token"),
+                "endSessionEndpoint": format!("{base}/oauth2/sessions/logout"),
+                "deviceEndpoint": format!("{base}/oauth2/device/auth"),
+                "clientId": "done-when-native",
+                "audience": "app-native",
+                "redirectUris": ["http://localhost/callback", "http://127.0.0.1/callback"]
+            }
+        }));
+    }
+    if request.method == "POST" && path == "/oauth2/token" {
+        return ok(json!({
+            "access_token": "user-token-1",
+            "refresh_token": "refresh-token-2",
+            "token_type": "Bearer",
+            "expires_in": 3600
         }));
     }
     let user = request.header("x-custd-user-token");
@@ -472,31 +492,60 @@ fn write_answer(stream: &mut impl Write, status: u16, etag: Option<&str>, body: 
     let _ = stream.write_all(format!("{head}\r\n{body}").as_bytes());
 }
 
-/// Saves a signed-in session for `base` in the store at `dir`, as `login` would.
-pub fn sign_in(base: &str, dir: &std::path::Path, expires_at: i64) {
-    let mut store = done_when::store::Store::load(dir).unwrap();
-    store.set_session(done_when::store::StoredSession {
-        host: base.to_owned(),
-        access_token: USER_TOKEN.to_owned(),
-        refresh_token: None,
-        expires_at,
-    });
-    store.save(dir).unwrap();
+/// Creates an in-memory credential store seeded with a session for `done-when-native`.
+pub fn signed_in_store(expires_at_unix: u64) -> std::sync::Arc<custd_sdk::MemoryTokenStore> {
+    let store = std::sync::Arc::new(custd_sdk::MemoryTokenStore::default());
+    custd_sdk::TokenStore::save(
+        store.as_ref(),
+        "done-when-native",
+        &custd_sdk::StoredTokens {
+            access_token: USER_TOKEN.to_owned(),
+            refresh_token: None,
+            expires_at_unix,
+        },
+    )
+    .unwrap();
+    store
 }
 
-/// Runs the CLI in-process with `stdin` as input.
+/// Runs the CLI in-process with `stdin` as input and an empty in-memory credential store.
 pub fn run(base: &str, dir: &std::path::Path, args: &[&str], stdin: &str) -> (i32, String, String) {
+    run_with_store(
+        base,
+        dir,
+        std::sync::Arc::new(custd_sdk::MemoryTokenStore::default()),
+        args,
+        stdin,
+    )
+}
+
+/// Runs the CLI in-process with `stdin` as input and an explicit credential store.
+pub fn run_with_store(
+    base: &str,
+    dir: &std::path::Path,
+    store: std::sync::Arc<dyn custd_sdk::TokenStore>,
+    args: &[&str],
+    stdin: &str,
+) -> (i32, String, String) {
     let mut full = vec!["done-when", "--host", base];
     full.extend_from_slice(args);
     let cli = <done_when::cli::Cli as clap::Parser>::try_parse_from(full).unwrap();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = done_when::cli::execute(
-        cli,
-        dir.to_path_buf(),
+    let ctx = done_when::context::Context::with_token_store(&cli.host, dir.to_path_buf(), store);
+    let code = match done_when::cli::dispatch(
+        &ctx,
+        cli.command,
+        cli.json,
         &mut stdin.as_bytes(),
         &mut out,
         &mut err,
-    );
+    ) {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = writeln!(err, "done-when: {error}");
+            1
+        }
+    };
     (
         code,
         String::from_utf8(out).unwrap(),

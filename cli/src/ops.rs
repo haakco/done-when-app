@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::context::Context;
 use crate::error::{CliError, CliResult};
 use crate::links::{Access, ItemKind, card_url, item_url, parse_link};
-use crate::store::{StoredItem, StoredSession};
+use crate::store::StoredItem;
 use crate::time::{now_rfc3339, now_seconds, parse_rfc3339};
 
 const FORECAST_MIN_MEASUREMENTS: i64 = 3;
@@ -32,7 +32,6 @@ const TARGET_ACTIVE: &str = "active";
 const UNIT_SLUG: &str = "unitless";
 const ROLE_OWNER: &str = "owner";
 const ROLE_SHARE: &str = "share";
-const SIGN_IN_SCOPES: [&str; 3] = ["openid", "profile", "offline_access"];
 
 /// How the item routes reach an item: with a link token, or as the signed-in owner by UUID.
 #[derive(Debug, Clone)]
@@ -77,7 +76,7 @@ pub fn resolve(ctx: &Context, reference: &str) -> CliResult<Resolved> {
             stored: Some(stored.clone()),
         });
     }
-    if !reference.contains("://") && ctx.session()?.is_some() {
+    if !reference.contains("://") && ctx.signed_in()? {
         let mine = ctx.app()?.list_my_items()?;
         let found = mine
             .items
@@ -480,7 +479,6 @@ pub struct ClaimReport {
 #[serde(rename_all = "camelCase")]
 pub struct LoginReport {
     pub host: String,
-    pub expires_at: String,
 }
 
 // ---- Counters ----
@@ -860,7 +858,7 @@ pub fn list(ctx: &Context) -> CliResult<ListReport> {
                 .map(|token| item_url(&ctx.host, item.kind, Access::Share, token)),
         })
         .collect();
-    let signed_in = ctx.session()?.is_some();
+    let signed_in = ctx.signed_in()?;
     if signed_in {
         for summary in ctx.app()?.list_my_items()?.items {
             let uuid = &summary.item.item_uuid;
@@ -911,7 +909,7 @@ pub fn remember(ctx: &Context, reference: &str) -> CliResult<ItemReport> {
 
 /// Makes the signed-in user the owner of the item an owner link opens, and saves it here.
 pub fn claim(ctx: &Context, reference: &str) -> CliResult<ClaimReport> {
-    if ctx.session()?.is_none() {
+    if !ctx.signed_in()? {
         return Err(CliError::Usage(
             "sign in first with `done-when login`; claiming makes the item yours".to_owned(),
         ));
@@ -1129,27 +1127,15 @@ fn require_dashboard(read: &AppItemRead) -> CliResult<()> {
 // ---- Sign-in ----
 
 pub fn login(ctx: &Context, prompt: &mut dyn std::io::Write) -> CliResult<LoginReport> {
-    let sign_in = ctx
-        .discovery()?
-        .sign_in
-        .as_ref()
-        .ok_or_else(|| CliError::Usage(format!("{} does not offer sign-in", ctx.host)))?;
-    let scopes = SIGN_IN_SCOPES
-        .iter()
-        .map(|scope| (*scope).to_owned())
-        .collect();
-    let token = (ctx.login_runner)(sign_in, scopes, prompt)?;
-    let expires_at = now_seconds() + token.expires_in.as_secs() as i64;
-    let mut store = ctx.load_store()?;
-    store.set_session(StoredSession {
-        host: ctx.host.clone(),
-        access_token: token.access_token,
-        refresh_token: token.refresh_token,
-        expires_at,
-    });
-    ctx.save_store(&store)?;
+    let session = ctx.native_sign_in()?;
+    session.sign_in(|url| {
+        let _ = writeln!(
+            prompt,
+            "Open this URL in your local browser to sign in:\n{url}"
+        );
+        let _ = prompt.flush();
+    })?;
     Ok(LoginReport {
         host: ctx.host.clone(),
-        expires_at: crate::time::format_rfc3339(expires_at),
     })
 }

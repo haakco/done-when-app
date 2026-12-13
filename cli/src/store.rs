@@ -14,9 +14,6 @@ use serde::{Deserialize, Serialize};
 use crate::links::ItemKind;
 
 const STORE_FILE: &str = "store.json";
-/// A session this close to expiry is treated as signed out, so no request carries a token
-/// that expires on the way.
-const SESSION_MARGIN_SECONDS: i64 = 60;
 
 /// `$XDG_CONFIG_HOME/done-when`, `~/Library/Application Support/done-when` or
 /// `%APPDATA%\done-when`.
@@ -38,8 +35,6 @@ pub fn default_config_dir() -> Option<PathBuf> {
 pub struct Store {
     #[serde(default)]
     pub items: Vec<StoredItem>,
-    #[serde(default)]
-    pub sessions: Vec<StoredSession>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -51,15 +46,6 @@ pub struct StoredItem {
     pub owner_token: Option<String>,
     pub share_token: Option<String>,
     pub saved_at: String,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct StoredSession {
-    pub host: String,
-    pub access_token: String,
-    pub refresh_token: Option<String>,
-    /// Unix seconds.
-    pub expires_at: i64,
 }
 
 impl Store {
@@ -110,15 +96,6 @@ impl Store {
             None => self.items.push(item),
         }
     }
-
-    pub fn session(&self, host: &str) -> Option<&StoredSession> {
-        self.sessions.iter().find(|session| session.host == host)
-    }
-
-    pub fn set_session(&mut self, session: StoredSession) {
-        self.sessions.retain(|known| known.host != session.host);
-        self.sessions.push(session);
-    }
 }
 
 #[cfg(unix)]
@@ -155,12 +132,6 @@ fn private_file(path: &Path) -> io::Result<fs::File> {
     fs::File::create(path)
 }
 
-impl StoredSession {
-    pub fn is_live(&self, now: i64) -> bool {
-        self.expires_at > now + SESSION_MARGIN_SECONDS
-    }
-}
-
 impl fmt::Debug for StoredItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoredItem")
@@ -176,16 +147,6 @@ impl fmt::Debug for StoredItem {
                 "share_token",
                 &self.share_token.as_ref().map(|_| "<redacted>"),
             )
-            .finish()
-    }
-}
-
-impl fmt::Debug for StoredSession {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StoredSession")
-            .field("host", &self.host)
-            .field("access_token", &"<redacted>")
-            .field("expires_at", &self.expires_at)
             .finish()
     }
 }
