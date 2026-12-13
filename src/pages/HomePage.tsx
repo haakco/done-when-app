@@ -44,7 +44,13 @@ export function HomePage() {
         <section ref={counter} tabIndex={-1} className="card card--lead" aria-labelledby="start-heading" id="start-counter">
           <h2 id="start-heading">Start a counter</h2>
           <p>Measure progress towards a number.</p>
-          <WithData>{({ data }) => <CounterForm data={data} />}</WithData>
+          {typeof window === "undefined" ? (
+            <p className="button-row">
+              <Link className="button button--primary" to="/new/counter">Start a counter</Link>
+            </p>
+          ) : (
+            <WithData>{({ data }) => <CounterForm data={data} />}</WithData>
+          )}
         </section>
         <ForecastExample onStart={() => {
           (counter.current?.querySelector<HTMLInputElement>("input") ?? counter.current)?.focus();
@@ -68,7 +74,7 @@ export function HomePage() {
               <Link className="button button--primary" to="/new/model">Build a model</Link>
               <Link to="/examples/model">Try a model</Link>
             </div>
-            <WithData>{({ data }) => <QuickModelForm data={data} />}</WithData>
+            {typeof window === "undefined" ? null : <WithData>{({ data }) => <QuickModelForm data={data} />}</WithData>}
           </li>
           <li className="card">
             <h3>Dashboard</h3>

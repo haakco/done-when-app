@@ -1,6 +1,23 @@
+import { CustdHostedAppProvider } from "@haakco/custd-react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, render } from "@testing-library/react";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { createElement } from "react";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it } from "vitest";
+import { App } from "./App";
+import {
+  assertRenderedPublicHtml,
+  assertValidPublicRoutes,
+  buildSitemapXml,
+  DEFAULT_DESCRIPTION,
+  DEFAULT_TITLE,
+  injectPrerenderedRoute,
+  PUBLIC_ORIGIN,
+  PUBLIC_ROUTES,
+  publicRouteFor,
+} from "./public-routes";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -82,5 +99,126 @@ describe("share card templates", () => {
 
   it("draws the counter's progress as a percentage of a nested bar", () => {
     expect(template("share-cards/counter.svg")).toMatch(/<svg x="80" y="390" width="1040" height="28">[\s\S]*width="\{\{percent\}\}%"/);
+  });
+});
+
+describe("public routes, sitemap and prerender", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("defines the seven public routes with distinct titles, descriptions and output files", () => {
+    assertValidPublicRoutes(PUBLIC_ROUTES);
+    expect(PUBLIC_ROUTES.map(({ path, outputFile }) => [path, outputFile])).toEqual([
+      ["/", "index.html"],
+      ["/examples/plan", "examples/plan/index.html"],
+      ["/examples/meeting", "examples/meeting/index.html"],
+      ["/examples/dashboard", "examples/dashboard/index.html"],
+      ["/examples/project", "examples/project/index.html"],
+      ["/examples/model", "examples/model/index.html"],
+      ["/help/forecasting", "help/forecasting/index.html"],
+    ]);
+    expect(new Set(PUBLIC_ROUTES.map((route) => route.title)).size).toBe(7);
+    expect(new Set(PUBLIC_ROUTES.map((route) => route.description)).size).toBe(7);
+  });
+
+  it("matches public routes (including trailing slashes) and excludes private, form and share routes", () => {
+    for (const route of PUBLIC_ROUTES) {
+      expect(publicRouteFor(route.path)).toEqual(route);
+      if (route.path !== "/") {
+        expect(publicRouteFor(`${route.path}/`)).toEqual(route);
+      }
+    }
+    for (const nonPublic of ["/mine", "/new/counter", "/new/plan", "/api", "/edit/c", "/c/abc", "/p/abc", "/m/abc", "/meet/abc", "/d/abc", "/plan/abc", "/embed/model/abc", "/auth/callback"]) {
+      expect(publicRouteFor(nonPublic), nonPublic).toBeUndefined();
+    }
+  });
+
+  it("generates sitemap.xml from the public route list and names it in robots.txt", () => {
+    const sitemap = buildSitemapXml(PUBLIC_ROUTES, PUBLIC_ORIGIN);
+    const locs = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((match) => match[1]);
+    expect(locs).toEqual([
+      "https://done-when.custd.dev/",
+      "https://done-when.custd.dev/examples/plan",
+      "https://done-when.custd.dev/examples/meeting",
+      "https://done-when.custd.dev/examples/dashboard",
+      "https://done-when.custd.dev/examples/project",
+      "https://done-when.custd.dev/examples/model",
+      "https://done-when.custd.dev/help/forecasting",
+    ]);
+    expect(template("robots.txt")).toContain(`Sitemap: ${PUBLIC_ORIGIN}/sitemap.xml`);
+  });
+
+  it("injects title, description and body into the shell and rejects missing <h1> or Loading placeholders", () => {
+    const shell = readFileSync(resolve(root, "index.html"), "utf8");
+    const route = PUBLIC_ROUTES[1];
+    expect(route).toBeDefined();
+    if (!route) return;
+
+    const built = injectPrerenderedRoute(shell, route, "<h1>Launch the new site</h1><p>Cost $350 &amp; $650.</p>");
+    expect(built).toContain(`<title>${route.title}</title>`);
+    expect(built).toContain(`<meta name="description" content="${route.description}" />`);
+    expect(built).toContain("<h1>Launch the new site</h1><p>Cost $350 &amp; $650.</p>");
+
+    expect(() => { assertRenderedPublicHtml("/examples/plan", "<p>No heading</p>"); }).toThrow(/<h1>/);
+    expect(() => { assertRenderedPublicHtml("/examples/plan", "<h1>Plan</h1><p>Loading example…</p>"); }).toThrow(/Loading/);
+  });
+
+  it("syncs document.title and meta description on route navigation", () => {
+    let meta = document.querySelector<HTMLMetaElement>('meta[name="description"]');
+    if (!meta) {
+      meta = document.createElement("meta");
+      meta.name = "description";
+      document.head.appendChild(meta);
+    }
+
+    const renderAt = (path: string) => render(
+      createElement(
+        QueryClientProvider,
+        { client: new QueryClient() },
+        createElement(
+          MemoryRouter,
+          { initialEntries: [path] },
+          createElement(CustdHostedAppProvider, null, createElement(App)),
+        ),
+      ),
+    );
+
+    const planRoute = publicRouteFor("/examples/plan");
+    expect(planRoute).toBeDefined();
+    renderAt("/examples/plan");
+    expect(document.title).toBe(planRoute?.title);
+    expect(meta.content).toBe(planRoute?.description);
+
+    cleanup();
+    renderAt("/mine");
+    expect(document.title).toBe(DEFAULT_TITLE);
+    expect(meta.content).toBe(DEFAULT_DESCRIPTION);
+  });
+
+  it("verifies built dist outputs when dist/ exists", () => {
+    const distDir = resolve(root, "dist");
+    if (!existsSync(resolve(distDir, "index.html"))) return;
+
+    expect(readFileSync(resolve(distDir, "app.html"), "utf8")).toContain('<div id="root"></div>');
+    expect(readFileSync(resolve(distDir, "sitemap.xml"), "utf8")).toBe(buildSitemapXml(PUBLIC_ROUTES, PUBLIC_ORIGIN));
+    expect(readFileSync(resolve(distDir, "robots.txt"), "utf8")).toContain(`Sitemap: ${PUBLIC_ORIGIN}/sitemap.xml`);
+
+    const titles = new Set<string>();
+    const descriptions = new Set<string>();
+    for (const route of PUBLIC_ROUTES) {
+      const html = readFileSync(resolve(distDir, route.outputFile), "utf8");
+      const head = /<head>([\s\S]*?)<\/head>/.exec(html)?.[1] ?? "";
+      const title = /<title>([^<]*)<\/title>/.exec(head)?.[1];
+      const description = /<meta\s+name="description"\s+content="([^"]*)"\s*\/?>/.exec(head)?.[1];
+      expect(title, route.outputFile).toBe(route.title);
+      expect(description, route.outputFile).toBe(route.description);
+      expect(html, route.outputFile).toMatch(/<h1(?:\s|>)/i);
+      expect(html, route.outputFile).not.toContain("Loading");
+      if (title) titles.add(title);
+      if (description) descriptions.add(description);
+    }
+    expect(titles.size).toBe(7);
+    expect(descriptions.size).toBe(7);
   });
 });

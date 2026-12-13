@@ -1,2 +1,4 @@
 User-agent: *
 Allow: /
+
+Sitemap: https://done-when.custd.dev/sitemap.xml

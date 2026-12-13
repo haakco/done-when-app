@@ -1,7 +1,8 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { NewPlanPage } from "./pages/NewPlanPage";
-import { Outlet, Route, Routes } from "react-router";
+import { Outlet, Route, Routes, useLocation } from "react-router";
 import { Layout } from "./components/Layout";
+import { DEFAULT_DESCRIPTION, DEFAULT_TITLE, publicRouteFor } from "./public-routes";
 import { ApiPage } from "./pages/ApiPage";
 import { AuthCallbackPage } from "./pages/AuthCallbackPage";
 import { HomePage } from "./pages/HomePage";
@@ -21,8 +22,21 @@ const ModelExample = lazy(() => import("./pages/ModelExample"));
 const DashboardExample = lazy(() => import("./pages/DashboardExample"));
 const ForecastingGuide = lazy(() => import("./pages/ForecastingGuide").then(({ ForecastingGuide }) => ({ default: ForecastingGuide })));
 
+function usePublicRouteMeta() {
+  const { pathname } = useLocation();
+  useEffect(() => {
+    const route = publicRouteFor(pathname);
+    document.title = route ? route.title : DEFAULT_TITLE;
+    const description = document.querySelector<HTMLMetaElement>('meta[name="description"]');
+    if (description) {
+      description.content = route ? route.description : DEFAULT_DESCRIPTION;
+    }
+  }, [pathname]);
+}
+
 /** Every app route. Keep public/custd-app.json's SPA fallbacks and shareable routes in step. */
 export function App() {
+  usePublicRouteMeta();
   return (
     <Routes>
       <Route path="embed/model/:token" element={<ModelEmbedPage />} />
