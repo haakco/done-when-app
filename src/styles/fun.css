@@ -1,4 +1,4 @@
-/* B6: live forecast, moments, big-screen mode. Tokens only; see design/system.md → Motion. */
+/* B6: live forecast, moments, big-screen mode. Tokens only; see .interface-design/system.md → Motion. */
 
 .forecast-move {
   min-height: 0;

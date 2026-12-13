@@ -1,0 +1,730 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "c39a787f0bed5aed41779f6b59cbd805f8f477ff",
+  "description": "Normalised vertical rail coordinates (0 = start, 1 = scheduled end, >1 = overtime), fill/overFill slices, and the 4 tested rail invariants (I1-I4).",
+  "cases": [
+    {
+      "id": "linear-mid-meeting",
+      "description": "Strict linear flow through intro: all four rail invariants (I1-I4) and fillFitsInsideBlock hold.",
+      "template": {
+        "title": "Sprint Review",
+        "durationMinutes": 60,
+        "sections": [
+          {
+            "slug": "intro",
+            "title": "Intro",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "intro/section", "title": "Section", "kind": "item" },
+              { "slug": "hello", "path": "intro/hello", "title": "Welcome", "kind": "todo" },
+              { "slug": "agenda", "path": "intro/agenda", "title": "Agenda check", "kind": "todo" }
+            ]
+          },
+          {
+            "slug": "body",
+            "title": "Body",
+            "weight": 3,
+            "items": [
+              { "slug": "section", "path": "body/section", "title": "Section", "kind": "item" },
+              { "slug": "one", "path": "body/one", "title": "Item one", "kind": "todo" },
+              { "slug": "two", "path": "body/two", "title": "Item two", "kind": "todo" },
+              { "slug": "three", "path": "body/three", "title": "Item three", "kind": "todo" }
+            ]
+          },
+          {
+            "slug": "close",
+            "title": "Close",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "close/section", "title": "Section", "kind": "item" },
+              { "slug": "wrap", "path": "close/wrap", "title": "Wrap up", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:00:00.000Z",
+      "now": "2026-10-30T09:18:00.000Z",
+      "activePath": "intro/agenda",
+      "events": [
+        { "id": "e1", "runId": "rl0", "path": "intro/section", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" },
+        { "id": "e2", "runId": "rl0", "path": "intro/section", "eventType": "deactivated", "timestamp": "2026-10-30T09:05:00.000Z" },
+        { "id": "e3", "runId": "rl0", "path": "intro/hello", "eventType": "activated", "timestamp": "2026-10-30T09:05:00.000Z" },
+        { "id": "e4", "runId": "rl0", "path": "intro/hello", "eventType": "completed", "timestamp": "2026-10-30T09:11:00.000Z" },
+        { "id": "e5", "runId": "rl0", "path": "intro/agenda", "eventType": "activated", "timestamp": "2026-10-30T09:11:00.000Z" }
+      ],
+      "expected": {
+        "nowLine": 0.3,
+        "overtime": { "isOvertime": false, "overtimeFraction": 0 },
+        "invariants": {
+          "I1_sectionsTileRail": true,
+          "I2_leavesTileSection": true,
+          "I3_fillEqualsElapsed": true,
+          "I4_lastFillMeetsNowLine": true,
+          "fillFitsInsideBlock": true
+        },
+        "sectionBands": [
+          {
+            "slug": "intro",
+            "isComplete": false,
+            "isActive": true,
+            "isPastIncomplete": false,
+            "isOverdue": true,
+            "completedWithinPace": null,
+            "top": 0,
+            "bottom": 0.44,
+            "span": 0.44
+          },
+          {
+            "slug": "body",
+            "isComplete": false,
+            "isActive": false,
+            "isPastIncomplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null,
+            "top": 0.44,
+            "bottom": 0.86,
+            "span": 0.42
+          },
+          {
+            "slug": "close",
+            "isComplete": false,
+            "isActive": false,
+            "isPastIncomplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null,
+            "top": 0.86,
+            "bottom": 1,
+            "span": 0.14
+          }
+        ],
+        "leafBlocks": [
+          {
+            "path": "intro/section",
+            "kind": "item",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0,
+            "bottom": 0.08333333333333333,
+            "fill": { "top": 0, "bottom": 0.08333333333333333, "span": 0.08333333333333333 },
+            "overFill": { "top": 0, "bottom": 0, "span": 0 }
+          },
+          {
+            "path": "intro/hello",
+            "kind": "todo",
+            "isComplete": true,
+            "isActive": false,
+            "top": 0.08333333333333333,
+            "bottom": 0.18333333333333332,
+            "fill": { "top": 0.08333333333333333, "bottom": 0.18333333333333332, "span": 0.1 },
+            "overFill": { "top": 0.08333333333333333, "bottom": 0.08333333333333333, "span": 0 }
+          },
+          {
+            "path": "intro/agenda",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": true,
+            "top": 0.18333333333333332,
+            "bottom": 0.44,
+            "fill": { "top": 0.18333333333333332, "bottom": 0.2833333333333333, "span": 0.1 },
+            "overFill": { "top": 0.2833333333333333, "bottom": 0.3, "span": 0.016666666666666666 }
+          },
+          {
+            "path": "body/section",
+            "kind": "item",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.44,
+            "bottom": 0.44,
+            "fill": { "top": 0.44, "bottom": 0.44, "span": 0 },
+            "overFill": { "top": 0.44, "bottom": 0.44, "span": 0 }
+          },
+          {
+            "path": "body/one",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.44,
+            "bottom": 0.58,
+            "fill": { "top": 0.44, "bottom": 0.44, "span": 0 },
+            "overFill": { "top": 0.44, "bottom": 0.44, "span": 0 }
+          },
+          {
+            "path": "body/two",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.58,
+            "bottom": 0.72,
+            "fill": { "top": 0.58, "bottom": 0.58, "span": 0 },
+            "overFill": { "top": 0.58, "bottom": 0.58, "span": 0 }
+          },
+          {
+            "path": "body/three",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.72,
+            "bottom": 0.86,
+            "fill": { "top": 0.72, "bottom": 0.72, "span": 0 },
+            "overFill": { "top": 0.72, "bottom": 0.72, "span": 0 }
+          },
+          {
+            "path": "close/section",
+            "kind": "item",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.86,
+            "bottom": 0.86,
+            "fill": { "top": 0.86, "bottom": 0.86, "span": 0 },
+            "overFill": { "top": 0.86, "bottom": 0.86, "span": 0 }
+          },
+          {
+            "path": "close/wrap",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.86,
+            "bottom": 1,
+            "fill": { "top": 0.86, "bottom": 0.86, "span": 0 },
+            "overFill": { "top": 0.86, "bottom": 0.86, "span": 0 }
+          }
+        ]
+      }
+    },
+    {
+      "id": "non-linear-past-incomplete-with-overfill",
+      "description": "Advancing to body/one while intro/agenda is incomplete marks intro isPastIncomplete; body/one shows fill clipped at originalAllocatedMs plus overFill.",
+      "template": {
+        "title": "Sprint Review",
+        "durationMinutes": 60,
+        "sections": [
+          {
+            "slug": "intro",
+            "title": "Intro",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "intro/section", "title": "Section", "kind": "item" },
+              { "slug": "hello", "path": "intro/hello", "title": "Welcome", "kind": "todo" },
+              { "slug": "agenda", "path": "intro/agenda", "title": "Agenda check", "kind": "todo" }
+            ]
+          },
+          {
+            "slug": "body",
+            "title": "Body",
+            "weight": 3,
+            "items": [
+              { "slug": "section", "path": "body/section", "title": "Section", "kind": "item" },
+              { "slug": "one", "path": "body/one", "title": "Item one", "kind": "todo" },
+              { "slug": "two", "path": "body/two", "title": "Item two", "kind": "todo" },
+              { "slug": "three", "path": "body/three", "title": "Item three", "kind": "todo" }
+            ]
+          },
+          {
+            "slug": "close",
+            "title": "Close",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "close/section", "title": "Section", "kind": "item" },
+              { "slug": "wrap", "path": "close/wrap", "title": "Wrap up", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:00:00.000Z",
+      "now": "2026-10-30T09:25:00.000Z",
+      "activePath": "body/one",
+      "events": [
+        { "id": "e1", "runId": "rl1", "path": "intro/section", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" },
+        { "id": "e2", "runId": "rl1", "path": "intro/section", "eventType": "deactivated", "timestamp": "2026-10-30T09:04:00.000Z" },
+        { "id": "e3", "runId": "rl1", "path": "intro/hello", "eventType": "activated", "timestamp": "2026-10-30T09:04:00.000Z" },
+        { "id": "e4", "runId": "rl1", "path": "intro/hello", "eventType": "completed", "timestamp": "2026-10-30T09:09:00.000Z" },
+        { "id": "e5", "runId": "rl1", "path": "body/one", "eventType": "activated", "timestamp": "2026-10-30T09:09:00.000Z" }
+      ],
+      "expected": {
+        "nowLine": 0.4166666666666667,
+        "overtime": { "isOvertime": false, "overtimeFraction": 0 },
+        "invariants": {
+          "I1_sectionsTileRail": true,
+          "I2_leavesTileSection": true,
+          "I3_fillEqualsElapsed": true,
+          "I4_lastFillMeetsNowLine": false,
+          "fillFitsInsideBlock": true
+        },
+        "sectionBands": [
+          {
+            "slug": "intro",
+            "isComplete": false,
+            "isActive": false,
+            "isPastIncomplete": true,
+            "isOverdue": false,
+            "completedWithinPace": null,
+            "top": 0,
+            "bottom": 0.26666666666666666,
+            "span": 0.26666666666666666
+          },
+          {
+            "slug": "body",
+            "isComplete": false,
+            "isActive": true,
+            "isPastIncomplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null,
+            "top": 0.26666666666666666,
+            "bottom": 0.8833333333333333,
+            "span": 0.6166666666666667
+          },
+          {
+            "slug": "close",
+            "isComplete": false,
+            "isActive": false,
+            "isPastIncomplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null,
+            "top": 0.8833333333333333,
+            "bottom": 1,
+            "span": 0.11666666666666667
+          }
+        ],
+        "leafBlocks": [
+          {
+            "path": "intro/section",
+            "kind": "item",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0,
+            "bottom": 0.06666666666666667,
+            "fill": { "top": 0, "bottom": 0.06666666666666667, "span": 0.06666666666666667 },
+            "overFill": { "top": 0, "bottom": 0, "span": 0 }
+          },
+          {
+            "path": "intro/hello",
+            "kind": "todo",
+            "isComplete": true,
+            "isActive": false,
+            "top": 0.06666666666666667,
+            "bottom": 0.15,
+            "fill": { "top": 0.06666666666666667, "bottom": 0.15, "span": 0.08333333333333333 },
+            "overFill": { "top": 0.06666666666666667, "bottom": 0.06666666666666667, "span": 0 }
+          },
+          {
+            "path": "intro/agenda",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.15,
+            "bottom": 0.26666666666666666,
+            "fill": { "top": 0.15, "bottom": 0.15, "span": 0 },
+            "overFill": { "top": 0.15, "bottom": 0.15, "span": 0 }
+          },
+          {
+            "path": "body/section",
+            "kind": "item",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.26666666666666666,
+            "bottom": 0.26666666666666666,
+            "fill": { "top": 0.26666666666666666, "bottom": 0.26666666666666666, "span": 0 },
+            "overFill": { "top": 0.26666666666666666, "bottom": 0.26666666666666666, "span": 0 }
+          },
+          {
+            "path": "body/one",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": true,
+            "top": 0.26666666666666666,
+            "bottom": 0.5333333333333333,
+            "fill": { "top": 0.26666666666666666, "bottom": 0.4666666666666667, "span": 0.2 },
+            "overFill": { "top": 0.4666666666666667, "bottom": 0.5333333333333333, "span": 0.06666666666666667 }
+          },
+          {
+            "path": "body/two",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.5333333333333333,
+            "bottom": 0.7083333333333334,
+            "fill": { "top": 0.5333333333333333, "bottom": 0.5333333333333333, "span": 0 },
+            "overFill": { "top": 0.5333333333333333, "bottom": 0.5333333333333333, "span": 0 }
+          },
+          {
+            "path": "body/three",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.7083333333333334,
+            "bottom": 0.8833333333333333,
+            "fill": { "top": 0.7083333333333334, "bottom": 0.7083333333333334, "span": 0 },
+            "overFill": { "top": 0.7083333333333334, "bottom": 0.7083333333333334, "span": 0 }
+          },
+          {
+            "path": "close/section",
+            "kind": "item",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.8833333333333333,
+            "bottom": 0.8833333333333333,
+            "fill": { "top": 0.8833333333333333, "bottom": 0.8833333333333333, "span": 0 },
+            "overFill": { "top": 0.8833333333333333, "bottom": 0.8833333333333333, "span": 0 }
+          },
+          {
+            "path": "close/wrap",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.8833333333333333,
+            "bottom": 1,
+            "fill": { "top": 0.8833333333333333, "bottom": 0.8833333333333333, "span": 0 },
+            "overFill": { "top": 0.8833333333333333, "bottom": 0.8833333333333333, "span": 0 }
+          }
+        ]
+      }
+    },
+    {
+      "id": "overrun-with-overfill",
+      "description": "Todo running past its originalAllocatedMs splits fill into normal fill (clipped at original) and overFill (excess).",
+      "template": {
+        "title": "Sprint Review",
+        "durationMinutes": 60,
+        "sections": [
+          {
+            "slug": "intro",
+            "title": "Intro",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "intro/section", "title": "Section", "kind": "item" },
+              { "slug": "hello", "path": "intro/hello", "title": "Welcome", "kind": "todo" },
+              { "slug": "agenda", "path": "intro/agenda", "title": "Agenda", "kind": "todo" }
+            ]
+          },
+          {
+            "slug": "body",
+            "title": "Body",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "body/section", "title": "Section", "kind": "item" },
+              { "slug": "one", "path": "body/one", "title": "Item one", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:00:00.000Z",
+      "now": "2026-10-30T09:25:00.000Z",
+      "activePath": "body/one",
+      "events": [
+        { "id": "e1", "runId": "rl2", "path": "intro/hello", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" },
+        { "id": "e2", "runId": "rl2", "path": "body/one", "eventType": "activated", "timestamp": "2026-10-30T09:20:00.000Z" }
+      ],
+      "expected": {
+        "nowLine": 0.4166666666666667,
+        "overtime": { "isOvertime": false, "overtimeFraction": 0 },
+        "invariants": {
+          "I1_sectionsTileRail": true,
+          "I2_leavesTileSection": true,
+          "I3_fillEqualsElapsed": true,
+          "I4_lastFillMeetsNowLine": false,
+          "fillFitsInsideBlock": true
+        },
+        "sectionBands": [
+          {
+            "slug": "intro",
+            "isComplete": false,
+            "isActive": false,
+            "isPastIncomplete": true,
+            "isOverdue": false,
+            "completedWithinPace": null,
+            "top": 0,
+            "bottom": 0.625,
+            "span": 0.625
+          },
+          {
+            "slug": "body",
+            "isComplete": false,
+            "isActive": true,
+            "isPastIncomplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null,
+            "top": 0.625,
+            "bottom": 1,
+            "span": 0.375
+          }
+        ],
+        "leafBlocks": [
+          {
+            "path": "intro/section",
+            "kind": "item",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0,
+            "bottom": 0,
+            "fill": { "top": 0, "bottom": 0, "span": 0 },
+            "overFill": { "top": 0, "bottom": 0, "span": 0 }
+          },
+          {
+            "path": "intro/hello",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0,
+            "bottom": 0.3333333333333333,
+            "fill": { "top": 0, "bottom": 0.25, "span": 0.25 },
+            "overFill": { "top": 0.25, "bottom": 0.3333333333333333, "span": 0.08333333333333333 }
+          },
+          {
+            "path": "intro/agenda",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.3333333333333333,
+            "bottom": 0.625,
+            "fill": { "top": 0.3333333333333333, "bottom": 0.3333333333333333, "span": 0 },
+            "overFill": { "top": 0.3333333333333333, "bottom": 0.3333333333333333, "span": 0 }
+          },
+          {
+            "path": "body/section",
+            "kind": "item",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.625,
+            "bottom": 0.625,
+            "fill": { "top": 0.625, "bottom": 0.625, "span": 0 },
+            "overFill": { "top": 0.625, "bottom": 0.625, "span": 0 }
+          },
+          {
+            "path": "body/one",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": true,
+            "top": 0.625,
+            "bottom": 1,
+            "fill": { "top": 0.625, "bottom": 0.7083333333333334, "span": 0.08333333333333333 },
+            "overFill": { "top": 0.625, "bottom": 0.625, "span": 0 }
+          }
+        ]
+      }
+    },
+    {
+      "id": "all-zero-weights",
+      "description": "All-zero weights record elapsed time only; rail ends at nowLine with future time left neutral.",
+      "template": {
+        "title": "Open Capture",
+        "durationMinutes": 60,
+        "sections": [
+          {
+            "slug": "intro",
+            "title": "Intro",
+            "weight": 0,
+            "items": [
+              { "slug": "section", "path": "intro/section", "title": "Section", "kind": "item" },
+              { "slug": "hello", "path": "intro/hello", "title": "Welcome", "kind": "todo" }
+            ]
+          },
+          {
+            "slug": "close",
+            "title": "Close",
+            "weight": 0,
+            "items": [
+              { "slug": "section", "path": "close/section", "title": "Section", "kind": "item" },
+              { "slug": "wrap", "path": "close/wrap", "title": "Wrap up", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:00:00.000Z",
+      "now": "2026-10-30T09:10:00.000Z",
+      "activePath": "intro/section",
+      "events": [
+        { "id": "e1", "runId": "rl3", "path": "intro/section", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" }
+      ],
+      "expected": {
+        "nowLine": 0.16666666666666666,
+        "overtime": { "isOvertime": false, "overtimeFraction": 0 },
+        "invariants": {
+          "I1_sectionsTileRail": false,
+          "I1_allZeroSectionsEndAtNowLine": true,
+          "I2_leavesTileSection": true,
+          "I3_fillEqualsElapsed": true,
+          "I4_lastFillMeetsNowLine": true,
+          "fillFitsInsideBlock": true
+        },
+        "sectionBands": [
+          {
+            "slug": "intro",
+            "isComplete": false,
+            "isActive": true,
+            "isPastIncomplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null,
+            "top": 0,
+            "bottom": 0.16666666666666666,
+            "span": 0.16666666666666666
+          },
+          {
+            "slug": "close",
+            "isComplete": false,
+            "isActive": false,
+            "isPastIncomplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null,
+            "top": 0.16666666666666666,
+            "bottom": 0.16666666666666666,
+            "span": 0
+          }
+        ],
+        "leafBlocks": [
+          {
+            "path": "intro/section",
+            "kind": "item",
+            "isComplete": false,
+            "isActive": true,
+            "top": 0,
+            "bottom": 0.16666666666666666,
+            "fill": { "top": 0, "bottom": 0.16666666666666666, "span": 0.16666666666666666 },
+            "overFill": { "top": 0, "bottom": 0, "span": 0 }
+          },
+          {
+            "path": "intro/hello",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.16666666666666666,
+            "bottom": 0.16666666666666666,
+            "fill": { "top": 0.16666666666666666, "bottom": 0.16666666666666666, "span": 0 },
+            "overFill": { "top": 0.16666666666666666, "bottom": 0.16666666666666666, "span": 0 }
+          },
+          {
+            "path": "close/section",
+            "kind": "item",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.16666666666666666,
+            "bottom": 0.16666666666666666,
+            "fill": { "top": 0.16666666666666666, "bottom": 0.16666666666666666, "span": 0 },
+            "overFill": { "top": 0.16666666666666666, "bottom": 0.16666666666666666, "span": 0 }
+          },
+          {
+            "path": "close/wrap",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": false,
+            "top": 0.16666666666666666,
+            "bottom": 0.16666666666666666,
+            "fill": { "top": 0.16666666666666666, "bottom": 0.16666666666666666, "span": 0 },
+            "overFill": { "top": 0.16666666666666666, "bottom": 0.16666666666666666, "span": 0 }
+          }
+        ]
+      }
+    },
+    {
+      "id": "overtime-past-end",
+      "description": "Overtime pushes nowLine and final section bottom past 1.0 (overtimeFraction = 0.2) while fill invariants hold.",
+      "template": {
+        "title": "Daily Standup",
+        "durationMinutes": 60,
+        "sections": [
+          {
+            "slug": "intro",
+            "title": "Intro",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "intro/section", "title": "Section", "kind": "item" },
+              { "slug": "hello", "path": "intro/hello", "title": "Welcome", "kind": "todo" }
+            ]
+          },
+          {
+            "slug": "close",
+            "title": "Close",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "close/section", "title": "Section", "kind": "item" },
+              { "slug": "wrap", "path": "close/wrap", "title": "Wrap up", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:00:00.000Z",
+      "now": "2026-10-30T10:12:00.000Z",
+      "activePath": "intro/section",
+      "events": [
+        { "id": "e1", "runId": "rl4", "path": "intro/section", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" }
+      ],
+      "expected": {
+        "nowLine": 1.2,
+        "overtime": { "isOvertime": true, "overtimeFraction": 0.2 },
+        "invariants": {
+          "I1_sectionsTileRail": false,
+          "I1_overtimeExtendsPastOne": true,
+          "I2_leavesTileSection": true,
+          "I3_fillEqualsElapsed": true,
+          "I4_lastFillMeetsNowLine": true,
+          "fillFitsInsideBlock": true
+        },
+        "sectionBands": [
+          {
+            "slug": "intro",
+            "isComplete": false,
+            "isActive": true,
+            "isPastIncomplete": false,
+            "isOverdue": true,
+            "completedWithinPace": null,
+            "top": 0,
+            "bottom": 1.2,
+            "span": 1.2
+          },
+          {
+            "slug": "close",
+            "isComplete": false,
+            "isActive": false,
+            "isPastIncomplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null,
+            "top": 1.2,
+            "bottom": 1.2,
+            "span": 0
+          }
+        ],
+        "leafBlocks": [
+          {
+            "path": "intro/section",
+            "kind": "item",
+            "isComplete": false,
+            "isActive": true,
+            "top": 0,
+            "bottom": 1.2,
+            "fill": { "top": 0, "bottom": 1.2, "span": 1.2 },
+            "overFill": { "top": 0, "bottom": 0, "span": 0 }
+          },
+          {
+            "path": "intro/hello",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": false,
+            "top": 1.2,
+            "bottom": 1.2,
+            "fill": { "top": 1.2, "bottom": 1.2, "span": 0 },
+            "overFill": { "top": 1.2, "bottom": 1.2, "span": 0 }
+          },
+          {
+            "path": "close/section",
+            "kind": "item",
+            "isComplete": false,
+            "isActive": false,
+            "top": 1.2,
+            "bottom": 1.2,
+            "fill": { "top": 1.2, "bottom": 1.2, "span": 0 },
+            "overFill": { "top": 1.2, "bottom": 1.2, "span": 0 }
+          },
+          {
+            "path": "close/wrap",
+            "kind": "todo",
+            "isComplete": false,
+            "isActive": false,
+            "top": 1.2,
+            "bottom": 1.2,
+            "fill": { "top": 1.2, "bottom": 1.2, "span": 0 },
+            "overFill": { "top": 1.2, "bottom": 1.2, "span": 0 }
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,269 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "c39a787f0bed5aed41779f6b59cbd805f8f477ff",
+  "description": "Bounded RRULE DateCondition matching, invalid rule rejections, timezone/DST rules, conditional YAML resolution, and scheduled nextOccurrence.",
+  "validRuleChecks": [
+    {
+      "id": "trailing-week-feb-non-leap",
+      "rule": "FREQ=MONTHLY;BYMONTHDAY=-7,-6,-5,-4,-3,-2,-1",
+      "timeZone": "Africa/Johannesburg",
+      "checks": [
+        { "timestamp": "2026-02-21T10:00:00Z", "matches": false },
+        { "timestamp": "2026-02-22T10:00:00Z", "matches": true },
+        { "timestamp": "2026-02-28T10:00:00Z", "matches": true }
+      ]
+    },
+    {
+      "id": "trailing-week-feb-leap",
+      "rule": "FREQ=MONTHLY;BYMONTHDAY=-7,-6,-5,-4,-3,-2,-1",
+      "timeZone": "Africa/Johannesburg",
+      "checks": [
+        { "timestamp": "2028-02-22T10:00:00Z", "matches": false },
+        { "timestamp": "2028-02-23T10:00:00Z", "matches": true },
+        { "timestamp": "2028-02-29T10:00:00Z", "matches": true }
+      ]
+    },
+    {
+      "id": "second-last-week-april",
+      "rule": "RRULE:FREQ=MONTHLY;BYMONTHDAY=-14,-13,-12,-11,-10,-9,-8",
+      "timeZone": "Africa/Johannesburg",
+      "checks": [
+        { "timestamp": "2026-04-16T10:00:00Z", "matches": false },
+        { "timestamp": "2026-04-17T10:00:00Z", "matches": true },
+        { "timestamp": "2026-04-23T10:00:00Z", "matches": true },
+        { "timestamp": "2026-04-24T10:00:00Z", "matches": false }
+      ]
+    },
+    {
+      "id": "quarter-end",
+      "rule": "FREQ=MONTHLY;BYMONTH=3,6,9,12;BYMONTHDAY=-7,-6,-5,-4,-3,-2,-1",
+      "timeZone": "Africa/Johannesburg",
+      "checks": [
+        { "timestamp": "2026-03-28T10:00:00Z", "matches": true },
+        { "timestamp": "2026-04-28T10:00:00Z", "matches": false },
+        { "timestamp": "2026-06-28T10:00:00Z", "matches": true },
+        { "timestamp": "2026-06-20T10:00:00Z", "matches": false },
+        { "timestamp": "2026-12-28T10:00:00Z", "matches": true }
+      ]
+    },
+    {
+      "id": "leap-day-and-impossible-dates",
+      "rule": "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29",
+      "timeZone": "Africa/Johannesburg",
+      "checks": [
+        { "timestamp": "2028-02-29T10:00:00Z", "matches": true },
+        { "timestamp": "2026-02-28T10:00:00Z", "matches": false },
+        { "timestamp": "2026-03-01T10:00:00Z", "matches": false }
+      ]
+    },
+    {
+      "id": "monthday-31-skips-30-day-month",
+      "rule": "FREQ=MONTHLY;BYMONTHDAY=31",
+      "timeZone": "Africa/Johannesburg",
+      "checks": [
+        { "timestamp": "2026-04-30T10:00:00Z", "matches": false },
+        { "timestamp": "2026-05-31T10:00:00Z", "matches": true }
+      ]
+    },
+    {
+      "id": "last-friday-monthly",
+      "rule": "FREQ=MONTHLY;BYDAY=-1FR",
+      "timeZone": "Africa/Johannesburg",
+      "checks": [
+        { "timestamp": "2026-11-20T10:00:00Z", "matches": false },
+        { "timestamp": "2026-11-27T10:00:00Z", "matches": true }
+      ]
+    },
+    {
+      "id": "second-last-friday-monthly",
+      "rule": "FREQ=MONTHLY;BYDAY=-2FR",
+      "timeZone": "Africa/Johannesburg",
+      "checks": [
+        { "timestamp": "2026-11-20T10:00:00Z", "matches": true },
+        { "timestamp": "2026-11-27T10:00:00Z", "matches": false }
+      ]
+    },
+    {
+      "id": "last-weekday-of-month-bysetpos",
+      "rule": "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1",
+      "timeZone": "Africa/Johannesburg",
+      "checks": [
+        { "timestamp": "2026-11-27T10:00:00Z", "matches": false },
+        { "timestamp": "2026-11-30T10:00:00Z", "matches": true }
+      ]
+    },
+    {
+      "id": "weekly-mon-thu-reordered-keys",
+      "rule": "BYDAY=MO,TH;FREQ=WEEKLY",
+      "timeZone": "Africa/Johannesburg",
+      "checks": [
+        { "timestamp": "2026-11-16T10:00:00Z", "matches": true },
+        { "timestamp": "2026-11-19T10:00:00Z", "matches": true },
+        { "timestamp": "2026-11-20T10:00:00Z", "matches": false }
+      ]
+    },
+    {
+      "id": "yearly-last-friday",
+      "rule": "FREQ=YEARLY;BYDAY=-1FR",
+      "timeZone": "Africa/Johannesburg",
+      "checks": [
+        { "timestamp": "2026-12-25T10:00:00Z", "matches": true },
+        { "timestamp": "2026-11-27T10:00:00Z", "matches": false }
+      ]
+    },
+    {
+      "id": "yearly-bymonth-ordinal-byday",
+      "rule": "FREQ=YEARLY;BYMONTH=6,12;BYDAY=1MO",
+      "timeZone": "Africa/Johannesburg",
+      "checks": [
+        { "timestamp": "2026-06-01T10:00:00Z", "matches": true },
+        { "timestamp": "2026-12-07T10:00:00Z", "matches": true },
+        { "timestamp": "2026-06-08T10:00:00Z", "matches": false }
+      ]
+    },
+    {
+      "id": "yearly-bymonth-bysetpos",
+      "rule": "FREQ=YEARLY;BYMONTH=6,12;BYDAY=MO;BYSETPOS=1,-1",
+      "timeZone": "Africa/Johannesburg",
+      "checks": [
+        { "timestamp": "2026-06-01T10:00:00Z", "matches": true },
+        { "timestamp": "2026-12-28T10:00:00Z", "matches": true },
+        { "timestamp": "2026-12-07T10:00:00Z", "matches": false }
+      ]
+    },
+    {
+      "id": "timezone-day-boundary-sast-vs-utc",
+      "rule": "FREQ=MONTHLY;BYMONTHDAY=1",
+      "timeZone": "Africa/Johannesburg",
+      "checks": [
+        { "timestamp": "2026-10-31T22:30:00Z", "matches": true }
+      ]
+    },
+    {
+      "id": "timezone-day-boundary-utc",
+      "rule": "FREQ=MONTHLY;BYMONTHDAY=1",
+      "timeZone": "UTC",
+      "checks": [
+        { "timestamp": "2026-10-31T22:30:00Z", "matches": false }
+      ]
+    },
+    {
+      "id": "dst-month-end-new-york",
+      "rule": "FREQ=MONTHLY;BYDAY=SU;BYSETPOS=-1",
+      "timeZone": "America/New_York",
+      "checks": [
+        { "timestamp": "2026-03-29T16:00:00Z", "matches": true },
+        { "timestamp": "2026-03-22T16:00:00Z", "matches": false }
+      ]
+    }
+  ],
+  "invalidRules": [
+    "",
+    "BYDAY=FR",
+    "FREQ=HOURLY",
+    "FREQ=monthly",
+    "FREQ=MONTHLY;",
+    "FREQ=MONTHLY;;BYDAY=FR",
+    "FREQ=MONTHLY;FREQ=YEARLY",
+    "FREQ=MONTHLY;BYDAY=FR;BYDAY=MO",
+    "FREQ=MONTHLY;INTERVAL=2",
+    "FREQ=MONTHLY;COUNT=2",
+    "FREQ=MONTHLY;UNTIL=20261231",
+    "FREQ=MONTHLY;BYMONTH=0",
+    "FREQ=MONTHLY;BYMONTH=13",
+    "FREQ=MONTHLY;BYMONTHDAY=0",
+    "FREQ=MONTHLY;BYMONTHDAY=-32",
+    "FREQ=MONTHLY;BYMONTHDAY=1,",
+    "FREQ=MONTHLY;BYDAY=0FR",
+    "FREQ=MONTHLY;BYDAY=54MO",
+    "FREQ=MONTHLY;BYDAY=Friday",
+    "FREQ=MONTHLY;BYDAY=",
+    "FREQ=MONTHLY;BYDAY= FR",
+    "FREQ=DAILY;BYDAY=1MO",
+    "FREQ=WEEKLY;BYMONTHDAY=1",
+    "FREQ=MONTHLY;BYSETPOS=1",
+    "FREQ=WEEKLY;BYDAY=MO;BYSETPOS=1",
+    "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=367",
+    "FREQ=MONTHLY;BYMONTHDAY=99999999999999999999999999"
+  ],
+  "conditionalAgendaResolutionCases": [
+    {
+      "id": "all-entry-kinds-excluded-vs-included",
+      "yaml": "title: Monthly Sync\ndurationMinutes: 30\nparticipants: [Alex, Blair]\nsections:\n  - slug: s\n    title: Discussion\n    todos:\n      - kind: participants\n        when: FREQ=MONTHLY;BYMONTHDAY=1\n      - kind: rating\n        slug: rate\n        title: Rate\n        when: FREQ=MONTHLY;BYMONTHDAY=1\n    items:\n      - slug: prompt\n        title: Prompt\n        when: FREQ=MONTHLY;BYMONTHDAY=1\n",
+      "timeZone": "Africa/Johannesburg",
+      "evaluations": [
+        {
+          "timestamp": "2026-11-02T10:00:00Z",
+          "expectedAllPaths": ["s/section"],
+          "expectedCheckablePaths": ["s/section"]
+        },
+        {
+          "timestamp": "2026-11-01T10:00:00Z",
+          "expectedAllPaths": ["s/section", "s/alex", "s/blair", "s/rate", "s/prompt"],
+          "expectedCheckablePaths": ["s/alex", "s/blair", "s/rate"]
+        }
+      ]
+    },
+    {
+      "id": "trailing-weeks-and-scheduled-occurrence-anchor",
+      "yaml": "title: Weekly Planning\nstartTime: '09:00'\nendTime: '10:00'\ndays: [Mon]\nparticipants: [Alex, Blair]\nsections:\n  - slug: s\n    title: Discussion\n    todos:\n      - slug: regular\n        title: Always shown\n      - slug: monthly\n        title: Monthly review\n        when: FREQ=MONTHLY;BYMONTHDAY=-7,-6,-5,-4,-3,-2,-1\n      - slug: midmonth\n        title: Mid-month reminder\n        when: FREQ=MONTHLY;BYMONTHDAY=-14,-13,-12,-11,-10,-9,-8\n      - kind: participants\n        when: FREQ=MONTHLY;BYMONTHDAY=-7,-6,-5,-4,-3,-2,-1\n",
+      "timeZone": "Africa/Johannesburg",
+      "evaluations": [
+        {
+          "description": "Now is 2026-11-23 10:00Z (12:00 SAST, after Monday 09:00-10:00 window), so occurrence rolls forward to 2026-11-30 09:00 SAST (07:00Z), matching trailing week.",
+          "now": "2026-11-23T10:00:00Z",
+          "expectedOccurrenceStart": "2026-11-30T07:00:00.000Z",
+          "expectedOccurrenceEnd": "2026-11-30T08:00:00.000Z",
+          "expectedAllPaths": ["s/section", "s/regular", "s/monthly", "s/alex", "s/blair"]
+        },
+        {
+          "description": "Resolved directly on 2026-11-20 10:00Z (second-last week): midmonth included, monthly and participants excluded.",
+          "resolveOn": "2026-11-20T10:00:00Z",
+          "expectedAllPaths": ["s/section", "s/regular", "s/midmonth"]
+        }
+      ]
+    }
+  ],
+  "scheduleOccurrenceCases": [
+    {
+      "id": "in-progress-today-selected",
+      "timeZone": "Africa/Johannesburg",
+      "startTime": "13:30",
+      "endTime": "14:30",
+      "days": ["thu"],
+      "now": "2026-10-29T11:45:00Z",
+      "expectedStart": "2026-10-29T11:30:00.000Z",
+      "expectedEnd": "2026-10-29T12:30:00.000Z"
+    },
+    {
+      "id": "past-end-rolls-to-next-week",
+      "timeZone": "Africa/Johannesburg",
+      "startTime": "13:30",
+      "endTime": "14:30",
+      "days": ["thu"],
+      "now": "2026-10-29T13:00:00Z",
+      "expectedStart": "2026-11-05T11:30:00.000Z",
+      "expectedEnd": "2026-11-05T12:30:00.000Z"
+    },
+    {
+      "id": "dst-spring-forward-missing-time-skips-day",
+      "timeZone": "America/New_York",
+      "startTime": "02:15",
+      "endTime": "03:15",
+      "days": [],
+      "now": "2026-03-08T05:00:00Z",
+      "expectedStart": "2026-03-09T06:15:00.000Z",
+      "expectedEnd": "2026-03-09T07:15:00.000Z"
+    },
+    {
+      "id": "dst-fall-back-afternoon-keeps-wall-clock",
+      "timeZone": "America/New_York",
+      "startTime": "13:30",
+      "endTime": "14:30",
+      "days": [],
+      "now": "2026-11-01T05:00:00Z",
+      "expectedStart": "2026-11-01T18:30:00.000Z",
+      "expectedEnd": "2026-11-01T19:30:00.000Z"
+    }
+  ]
+}

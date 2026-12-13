@@ -1,0 +1,248 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "c39a787f0bed5aed41779f6b59cbd805f8f477ff",
+  "description": "FNV-1a 32-bit UTF-16 participant ordering, slugification, roll-call rebuilds, and active-leaf fallback.",
+  "hashVectors": [
+    { "input": "", "expectedHash": 2166136261 },
+    { "input": "a", "expectedHash": 3826002220 },
+    { "input": "run-1 retro alex", "expectedHash": 2322843052 },
+    { "input": "run-1 retro blair", "expectedHash": 1827379046 },
+    { "input": "run-1 retro casey", "expectedHash": 1255492299 },
+    { "input": "run-1 retro devon", "expectedHash": 1276751566 },
+    { "input": "run-2 retro alex", "expectedHash": 3626397395 },
+    { "input": "run-1 café", "expectedHash": 1480563877 }
+  ],
+  "slugifyCases": [
+    { "input": "Alex", "expected": "alex" },
+    { "input": "  Alex  Lee ", "expected": "alex-lee" },
+    { "input": "Emery Jr.", "expected": "emery-jr" },
+    { "input": "O'Neil-2", "expected": "o-neil-2" }
+  ],
+  "materializeCases": [
+    {
+      "id": "random-with-fixed-items-run-1",
+      "runId": "run-1",
+      "template": {
+        "title": "Sprint Retro",
+        "durationMinutes": 30,
+        "participants": ["Alex", "Blair", "Casey", "Devon"],
+        "sections": [
+          {
+            "slug": "retro",
+            "title": "Retro",
+            "weight": 1,
+            "participantOrder": "random",
+            "fixedPrefixTodos": [
+              { "slug": "venting", "title": "Open venting", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "expectedSectionItemSlugs": {
+        "retro": ["section", "venting", "casey", "devon", "blair", "alex"]
+      },
+      "expectedSectionItemPaths": {
+        "retro": [
+          "retro/section",
+          "retro/venting",
+          "retro/casey",
+          "retro/devon",
+          "retro/blair",
+          "retro/alex"
+        ]
+      }
+    },
+    {
+      "id": "random-with-fixed-items-run-2",
+      "runId": "run-2",
+      "template": {
+        "title": "Sprint Retro",
+        "durationMinutes": 30,
+        "participants": ["Alex", "Blair", "Casey", "Devon"],
+        "sections": [
+          {
+            "slug": "retro",
+            "title": "Retro",
+            "weight": 1,
+            "participantOrder": "random",
+            "fixedPrefixTodos": [
+              { "slug": "venting", "title": "Open venting", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "expectedSectionItemSlugs": {
+        "retro": ["section", "venting", "blair", "casey", "devon", "alex"]
+      },
+      "expectedSectionItemPaths": {
+        "retro": [
+          "retro/section",
+          "retro/venting",
+          "retro/blair",
+          "retro/casey",
+          "retro/devon",
+          "retro/alex"
+        ]
+      }
+    },
+    {
+      "id": "sequential-keeps-roster-order",
+      "runId": "run-1",
+      "template": {
+        "title": "Daily Standup",
+        "durationMinutes": 15,
+        "participants": ["Alex", "Blair", "Casey", "Devon"],
+        "sections": [
+          {
+            "slug": "standup",
+            "title": "Standup",
+            "weight": 1,
+            "participantOrder": "sequential",
+            "fixedPrefixTodos": []
+          }
+        ]
+      },
+      "expectedSectionItemSlugs": {
+        "standup": ["section", "alex", "blair", "casey", "devon"]
+      },
+      "expectedSectionItemPaths": {
+        "standup": [
+          "standup/section",
+          "standup/alex",
+          "standup/blair",
+          "standup/casey",
+          "standup/devon"
+        ]
+      }
+    },
+    {
+      "id": "multi-section-independent-shuffles",
+      "runId": "run-1",
+      "template": {
+        "title": "Sprint Retro",
+        "durationMinutes": 30,
+        "participants": ["Alex", "Blair", "Casey", "Devon"],
+        "sections": [
+          {
+            "slug": "wins",
+            "title": "Wins",
+            "weight": 1,
+            "participantOrder": "random",
+            "fixedPrefixTodos": []
+          },
+          {
+            "slug": "retro",
+            "title": "Retro",
+            "weight": 1,
+            "participantOrder": "random",
+            "fixedPrefixTodos": []
+          }
+        ]
+      },
+      "expectedSectionItemSlugs": {
+        "wins": ["section", "alex", "blair", "devon", "casey"],
+        "retro": ["section", "casey", "devon", "blair", "alex"]
+      },
+      "expectedSectionItemPaths": {
+        "wins": ["wins/section", "wins/alex", "wins/blair", "wins/devon", "wins/casey"],
+        "retro": ["retro/section", "retro/casey", "retro/devon", "retro/blair", "retro/alex"]
+      }
+    }
+  ],
+  "rollCallRebuildCases": [
+    {
+      "id": "absent-guest-and-active-leaf-fallback",
+      "runId": "run-rollcall-1",
+      "template": {
+        "title": "Sprint Retro",
+        "durationMinutes": 30,
+        "participants": ["Alex", "Blair", "Casey", "Devon"],
+        "sections": [
+          {
+            "slug": "retro",
+            "title": "Retro",
+            "weight": 1,
+            "participantOrder": "random"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "description": "Initial roster materializes with seeded random order; Alex becomes active.",
+          "rollCall": null,
+          "initialActivePath": "retro/alex",
+          "expectedParticipants": ["Alex", "Blair", "Casey", "Devon"],
+          "expectedSectionItemPaths": [
+            "retro/section",
+            "retro/blair",
+            "retro/alex",
+            "retro/devon",
+            "retro/casey"
+          ],
+          "expectedActivePath": "retro/alex",
+          "expectedFallbackTransition": null
+        },
+        {
+          "description": "Marking active participant Alex absent removes retro/alex and falls back to retro/section.",
+          "rollCall": {
+            "original": ["Alex", "Blair", "Casey", "Devon"],
+            "present": ["Blair", "Casey", "Devon"],
+            "additional": []
+          },
+          "previousActivePath": "retro/alex",
+          "expectedParticipants": ["Blair", "Casey", "Devon"],
+          "expectedSectionItemPaths": [
+            "retro/section",
+            "retro/blair",
+            "retro/devon",
+            "retro/casey"
+          ],
+          "expectedActivePath": "retro/section",
+          "expectedFallbackTransition": {
+            "deactivatedPath": "retro/alex",
+            "activatedPath": "retro/section"
+          }
+        },
+        {
+          "description": "Restoring Alex places retro/alex back in its exact original seeded slot.",
+          "rollCall": {
+            "original": ["Alex", "Blair", "Casey", "Devon"],
+            "present": ["Alex", "Blair", "Casey", "Devon"],
+            "additional": []
+          },
+          "previousActivePath": "retro/section",
+          "expectedParticipants": ["Alex", "Blair", "Casey", "Devon"],
+          "expectedSectionItemPaths": [
+            "retro/section",
+            "retro/blair",
+            "retro/alex",
+            "retro/devon",
+            "retro/casey"
+          ],
+          "expectedActivePath": "retro/section",
+          "expectedFallbackTransition": null
+        },
+        {
+          "description": "Marking Alex absent and adding guest Emery rebuilds seeded order with Emery.",
+          "rollCall": {
+            "original": ["Alex", "Blair", "Casey", "Devon"],
+            "present": ["Blair", "Casey", "Devon", "Emery"],
+            "additional": ["Emery"]
+          },
+          "previousActivePath": "retro/blair",
+          "expectedParticipants": ["Blair", "Casey", "Devon", "Emery"],
+          "expectedSectionItemPaths": [
+            "retro/section",
+            "retro/emery",
+            "retro/blair",
+            "retro/devon",
+            "retro/casey"
+          ],
+          "expectedActivePath": "retro/blair",
+          "expectedFallbackTransition": null
+        }
+      ],
+      "rejectedGuestAdditions": ["", "   ", "Alex", "blair", "!!!"]
+    }
+  ]
+}

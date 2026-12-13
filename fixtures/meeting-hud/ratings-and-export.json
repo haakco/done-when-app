@@ -1,0 +1,154 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "c39a787f0bed5aed41779f6b59cbd805f8f477ff",
+  "description": "Session ratings (1-10 per attending participant), item/section notes, spin-offs, and exact MarkdownExport.render output.",
+  "ratingValidationCases": [
+    { "score": 1, "valid": true },
+    { "score": 10, "valid": true },
+    { "score": 0, "valid": false },
+    { "score": 11, "valid": false },
+    { "score": -1, "valid": false },
+    { "score": null, "valid": true, "clearsExisting": true }
+  ],
+  "exportCases": [
+    {
+      "id": "sprint-review-with-ratings-notes-spinoffs",
+      "description": "Exports frontmatter, wall-clock header (UTC), section durations & ticks, trimmed notes, attending participant ratings, <=5s todo threshold, and spin-offs.",
+      "wallClockTimeZone": "UTC",
+      "run": {
+        "id": "run-export-1",
+        "templateId": "sprint-review",
+        "templateHash": "0123456789abcdef",
+        "startedAt": "2026-10-30T09:00:00.000Z",
+        "durationMinutes": 60,
+        "completedAt": null
+      },
+      "finishedAt": "2026-10-30T09:25:00.000Z",
+      "rollCall": {
+        "original": ["Alex", "Blair", "Casey"],
+        "present": ["Blair", "Casey", "Devon"],
+        "additional": ["Devon"]
+      },
+      "template": {
+        "title": "Sprint Review",
+        "participants": ["Blair", "Casey", "Devon"],
+        "durationMinutes": 60,
+        "sections": [
+          {
+            "slug": "demos",
+            "title": "Demos & Context",
+            "weight": 10,
+            "paragraphs": ["Review completed sprint deliverables."],
+            "items": [
+              { "slug": "section", "path": "demos/section", "title": "Section", "kind": "item" },
+              { "slug": "api-v2", "path": "demos/api-v2", "title": "API v2 endpoints", "kind": "todo" },
+              { "slug": "mobile-pass", "path": "demos/mobile-pass", "title": "Mobile offline pass", "kind": "todo" },
+              { "slug": "metrics", "path": "demos/metrics", "title": "Latency metrics", "kind": "item" }
+            ]
+          },
+          {
+            "slug": "close",
+            "title": "Close & Retro",
+            "weight": 2,
+            "paragraphs": [],
+            "items": [
+              { "slug": "section", "path": "close/section", "title": "Section", "kind": "item" },
+              { "slug": "rate", "path": "close/rate", "title": "Rate this session", "kind": "rating" }
+            ]
+          }
+        ]
+      },
+      "events": [
+        { "id": "e1", "runId": "run-export-1", "path": "demos/section", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" },
+        { "id": "e2", "runId": "run-export-1", "path": "demos/api-v2", "eventType": "activated", "timestamp": "2026-10-30T09:02:00.000Z" },
+        { "id": "e3", "runId": "run-export-1", "path": "demos/api-v2", "eventType": "completed", "timestamp": "2026-10-30T09:10:00.000Z" },
+        { "id": "e4", "runId": "run-export-1", "path": "demos/mobile-pass", "eventType": "activated", "timestamp": "2026-10-30T09:10:00.000Z" },
+        { "id": "e5", "runId": "run-export-1", "path": "demos/mobile-pass", "eventType": "deactivated", "timestamp": "2026-10-30T09:10:04.000Z" },
+        { "id": "e6", "runId": "run-export-1", "path": "demos/metrics", "eventType": "activated", "timestamp": "2026-10-30T09:10:04.000Z" },
+        { "id": "e7", "runId": "run-export-1", "path": "close/rate", "eventType": "activated", "timestamp": "2026-10-30T09:17:00.000Z" },
+        { "id": "e8", "runId": "run-export-1", "path": "close/rate", "eventType": "completed", "timestamp": "2026-10-30T09:25:00.000Z" }
+      ],
+      "notes": [
+        { "id": "n1", "runId": "run-export-1", "path": "demos/section", "kind": "item", "body": "Covered staging rollout first." },
+        { "id": "n2", "runId": "run-export-1", "path": "demos/api-v2", "kind": "item", "body": "Line one\nLine two" },
+        { "id": "n3", "runId": "run-export-1", "path": "demos/metrics", "kind": "item", "body": "  Latency stayed under 40ms.  " },
+        { "id": "n4", "runId": "run-export-1", "path": "demos/mobile-pass", "kind": "spin-off", "body": "Follow up on offline cache test" },
+        { "id": "n5", "runId": "run-export-1", "path": null, "kind": "spin-off", "body": "Schedule architecture review" }
+      ],
+      "ratings": {
+        "close/rate": {
+          "Blair": 8,
+          "Casey": 9,
+          "Devon": 7
+        }
+      },
+      "expectedRelativePath": "meetings/history/sprint-review-20261030T090000.md",
+      "expectedMarkdown": "---\ntitle: Sprint Review\nstartedAt: 2026-10-30T09:00:00.000Z\nfinishedAt: 2026-10-30T09:25:00.000Z\nplannedDurationMinutes: 60\nactualDurationMinutes: 25\n---\n\n**Sprint Review**  \nStarted: 09:00 · Finished: 09:25 · Planned: 60m · Actual: 25m\n\n---\n\n# Demos & Context (10) — 17m 0s\n\nReview completed sprint deliverables.\n\n**Notes:** Covered staging rollout first.\n\n- [x] API v2 endpoints — 8m 0s\n  > Line one\n  > Line two\n- [ ] Mobile offline pass\n- Latency metrics — 6m 56s\n  > Latency stayed under 40ms.\n\n# Close & Retro (2) — 8m 0s ✓\n\n- [x] Rate this session — 8m 0s\n  > Blair: 8/10, Casey: 9/10, Devon: 7/10\n\n---\n\n## Spin-offs\n\n- [demos/mobile-pass] Follow up on offline cache test\n- Schedule architecture review\n"
+    },
+    {
+      "id": "daily-standup-machine-action-and-thresholds",
+      "description": "Machine action section gets check mark with 0 duration; todo duration suffix triggers strictly above 5000ms.",
+      "wallClockTimeZone": "UTC",
+      "run": {
+        "id": "run-export-2",
+        "templateId": "daily-standup",
+        "templateHash": "fedcba9876543210",
+        "startedAt": "2026-10-30T14:00:00.000Z",
+        "durationMinutes": 15,
+        "completedAt": "2026-10-30T14:01:15.000Z"
+      },
+      "finishedAt": "2026-10-30T14:05:00.000Z",
+      "rollCall": null,
+      "template": {
+        "title": "Daily Standup",
+        "participants": ["Alex", "Blair"],
+        "durationMinutes": 15,
+        "sections": [
+          {
+            "slug": "setup",
+            "title": "Setup",
+            "weight": 0,
+            "machineAction": { "shortcut": "Standup Setup" },
+            "paragraphs": [],
+            "items": [
+              { "slug": "section", "path": "setup/section", "title": "Section", "kind": "item" }
+            ]
+          },
+          {
+            "slug": "standup",
+            "title": "Standup",
+            "weight": 1,
+            "paragraphs": [],
+            "items": [
+              { "slug": "section", "path": "standup/section", "title": "Section", "kind": "item" },
+              { "slug": "alex", "path": "standup/alex", "title": "Alex", "kind": "todo", "isParticipant": true },
+              { "slug": "blair", "path": "standup/blair", "title": "Blair", "kind": "todo", "isParticipant": true },
+              { "slug": "blockers", "path": "standup/blockers", "title": "Blockers", "kind": "todo" }
+            ]
+          },
+          {
+            "slug": "parking",
+            "title": "Parking lot",
+            "weight": 1,
+            "paragraphs": [],
+            "items": [
+              { "slug": "section", "path": "parking/section", "title": "Section", "kind": "item" }
+            ]
+          }
+        ]
+      },
+      "events": [
+        { "id": "e1", "runId": "run-export-2", "path": "standup/alex", "eventType": "activated", "timestamp": "2026-10-30T14:00:00.000Z" },
+        { "id": "e2", "runId": "run-export-2", "path": "standup/alex", "eventType": "completed", "timestamp": "2026-10-30T14:00:05.000Z" },
+        { "id": "e3", "runId": "run-export-2", "path": "standup/blair", "eventType": "activated", "timestamp": "2026-10-30T14:00:05.000Z" },
+        { "id": "e4", "runId": "run-export-2", "path": "standup/blair", "eventType": "completed", "timestamp": "2026-10-30T14:00:10.001Z" },
+        { "id": "e5", "runId": "run-export-2", "path": "standup/blockers", "eventType": "activated", "timestamp": "2026-10-30T14:00:10.001Z" },
+        { "id": "e6", "runId": "run-export-2", "path": "standup/blockers", "eventType": "completed", "timestamp": "2026-10-30T14:01:15.000Z" }
+      ],
+      "notes": [],
+      "ratings": {},
+      "expectedRelativePath": "meetings/history/daily-standup-20261030T140000.md",
+      "expectedMarkdown": "---\ntitle: Daily Standup\nstartedAt: 2026-10-30T14:00:00.000Z\nfinishedAt: 2026-10-30T14:01:15.000Z\nplannedDurationMinutes: 15\nactualDurationMinutes: 1\n---\n\n**Daily Standup**  \nStarted: 14:00 · Finished: 14:01 · Planned: 15m · Actual: 1m\n\n---\n\n# Setup (0) ✓\n\n\n# Standup (1) — 1m 15s ✓\n\n- [x] Alex\n- [x] Blair — 5s\n- [x] Blockers — 1m 4s\n\n# Parking lot (1)\n\n"
+    }
+  ]
+}

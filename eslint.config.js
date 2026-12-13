@@ -19,5 +19,5 @@ export default tseslint.config(
       "@typescript-eslint/restrict-template-expressions": ["error", { allowNumber: true }],
     },
   },
-  { files: ["eslint.config.js"], extends: [tseslint.configs.disableTypeChecked] },
+  { files: ["eslint.config.js", "fixtures/**/*.mjs"], extends: [tseslint.configs.disableTypeChecked] },
 );

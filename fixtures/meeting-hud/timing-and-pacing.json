@@ -1,0 +1,643 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "c39a787f0bed5aed41779f6b59cbd805f8f477ff",
+  "description": "Single-owner timeline replay, water-fill pacing, zero-weight capture sections, banked/borrowed time, pre-start clipping, overtime collapse, and pace statuses.",
+  "cases": [
+    {
+      "id": "waterfill-even-split",
+      "description": "In-progress todo holds steady at the waterline while elapsed is below it.",
+      "template": {
+        "title": "Daily Standup",
+        "durationMinutes": 30,
+        "sections": [
+          {
+            "slug": "s",
+            "title": "Discussion",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "s/section", "title": "Section", "kind": "item" },
+              { "slug": "a", "path": "s/a", "title": "First topic", "kind": "todo" },
+              { "slug": "b", "path": "s/b", "title": "Second topic", "kind": "todo" },
+              { "slug": "c", "path": "s/c", "title": "Third topic", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:00:00.000Z",
+      "now": "2026-10-30T09:02:00.000Z",
+      "events": [
+        { "id": "e1", "runId": "r1", "path": "s/a", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" }
+      ],
+      "expected": {
+        "totalMs": 1800000,
+        "elapsedMs": 120000,
+        "remainingMs": 1680000,
+        "bankedMs": 0,
+        "sections": [
+          {
+            "slug": "s",
+            "allocatedMs": 1800000,
+            "elapsedMs": 120000,
+            "fairShareMs": 1800000,
+            "isComplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null
+          }
+        ],
+        "todoAllocations": {
+          "s/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "s/a": { "allocatedMs": 600000, "originalAllocatedMs": 600000, "elapsedMs": 120000, "isComplete": false },
+          "s/b": { "allocatedMs": 600000, "originalAllocatedMs": 600000, "elapsedMs": 0, "isComplete": false },
+          "s/c": { "allocatedMs": 600000, "originalAllocatedMs": 600000, "elapsedMs": 0, "isComplete": false }
+        }
+      }
+    },
+    {
+      "id": "waterfill-overrun-compression",
+      "description": "A todo past the waterline keeps its elapsed time and compresses remaining incomplete todos.",
+      "template": {
+        "title": "Daily Standup",
+        "durationMinutes": 30,
+        "sections": [
+          {
+            "slug": "s",
+            "title": "Discussion",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "s/section", "title": "Section", "kind": "item" },
+              { "slug": "a", "path": "s/a", "title": "First topic", "kind": "todo" },
+              { "slug": "b", "path": "s/b", "title": "Second topic", "kind": "todo" },
+              { "slug": "c", "path": "s/c", "title": "Third topic", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:00:00.000Z",
+      "now": "2026-10-30T09:20:00.000Z",
+      "events": [
+        { "id": "e1", "runId": "r2", "path": "s/a", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" }
+      ],
+      "expected": {
+        "totalMs": 1800000,
+        "elapsedMs": 1200000,
+        "remainingMs": 600000,
+        "bankedMs": -600000,
+        "sections": [
+          {
+            "slug": "s",
+            "allocatedMs": 1800000,
+            "elapsedMs": 1200000,
+            "fairShareMs": 1800000,
+            "isComplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null
+          }
+        ],
+        "todoAllocations": {
+          "s/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "s/a": { "allocatedMs": 1200000, "originalAllocatedMs": 600000, "elapsedMs": 1200000, "isComplete": false },
+          "s/b": { "allocatedMs": 300000, "originalAllocatedMs": 600000, "elapsedMs": 0, "isComplete": false },
+          "s/c": { "allocatedMs": 300000, "originalAllocatedMs": 600000, "elapsedMs": 0, "isComplete": false }
+        }
+      }
+    },
+    {
+      "id": "banked-and-borrowed-under-waterline",
+      "description": "Completed fast section deposits +12m into bank; review/c spends 20m (>15m original, withdrawing 5m) while still under review's 21m waterline.",
+      "template": {
+        "title": "Sprint Review",
+        "durationMinutes": 60,
+        "sections": [
+          {
+            "slug": "prep",
+            "title": "Prep",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "prep/section", "title": "Section", "kind": "item" },
+              { "slug": "a", "path": "prep/a", "title": "Checklist A", "kind": "todo" },
+              { "slug": "b", "path": "prep/b", "title": "Checklist B", "kind": "todo" }
+            ]
+          },
+          {
+            "slug": "review",
+            "title": "Review",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "review/section", "title": "Section", "kind": "item" },
+              { "slug": "c", "path": "review/c", "title": "Demo C", "kind": "todo" },
+              { "slug": "d", "path": "review/d", "title": "Demo D", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:00:00.000Z",
+      "now": "2026-10-30T09:38:00.000Z",
+      "events": [
+        { "id": "e1", "runId": "r3", "path": "prep/a", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" },
+        { "id": "e2", "runId": "r3", "path": "prep/a", "eventType": "completed", "timestamp": "2026-10-30T09:06:00.000Z" },
+        { "id": "e3", "runId": "r3", "path": "prep/b", "eventType": "activated", "timestamp": "2026-10-30T09:06:00.000Z" },
+        { "id": "e4", "runId": "r3", "path": "prep/b", "eventType": "completed", "timestamp": "2026-10-30T09:18:00.000Z" },
+        { "id": "e5", "runId": "r3", "path": "review/c", "eventType": "activated", "timestamp": "2026-10-30T09:18:00.000Z" }
+      ],
+      "expected": {
+        "totalMs": 3600000,
+        "elapsedMs": 2280000,
+        "remainingMs": 1320000,
+        "bankedMs": 420000,
+        "sections": [
+          {
+            "slug": "prep",
+            "allocatedMs": 1080000,
+            "elapsedMs": 1080000,
+            "fairShareMs": 1800000,
+            "isComplete": true,
+            "isOverdue": false,
+            "completedWithinPace": true
+          },
+          {
+            "slug": "review",
+            "allocatedMs": 2520000,
+            "elapsedMs": 1200000,
+            "fairShareMs": 1800000,
+            "isComplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null
+          }
+        ],
+        "todoAllocations": {
+          "prep/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "prep/a": { "allocatedMs": 360000, "originalAllocatedMs": 900000, "elapsedMs": 360000, "isComplete": true },
+          "prep/b": { "allocatedMs": 720000, "originalAllocatedMs": 900000, "elapsedMs": 720000, "isComplete": true },
+          "review/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "review/c": { "allocatedMs": 1260000, "originalAllocatedMs": 900000, "elapsedMs": 1200000, "isComplete": false },
+          "review/d": { "allocatedMs": 1260000, "originalAllocatedMs": 900000, "elapsedMs": 0, "isComplete": false }
+        }
+      }
+    },
+    {
+      "id": "banked-and-borrowed-over-waterline",
+      "description": "Same run at 42m: review/c crosses review's waterline (24m > 21m), compressing review/d to 18m while net bank stays +3m.",
+      "template": {
+        "title": "Sprint Review",
+        "durationMinutes": 60,
+        "sections": [
+          {
+            "slug": "prep",
+            "title": "Prep",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "prep/section", "title": "Section", "kind": "item" },
+              { "slug": "a", "path": "prep/a", "title": "Checklist A", "kind": "todo" },
+              { "slug": "b", "path": "prep/b", "title": "Checklist B", "kind": "todo" }
+            ]
+          },
+          {
+            "slug": "review",
+            "title": "Review",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "review/section", "title": "Section", "kind": "item" },
+              { "slug": "c", "path": "review/c", "title": "Demo C", "kind": "todo" },
+              { "slug": "d", "path": "review/d", "title": "Demo D", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:00:00.000Z",
+      "now": "2026-10-30T09:42:00.000Z",
+      "events": [
+        { "id": "e1", "runId": "r3", "path": "prep/a", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" },
+        { "id": "e2", "runId": "r3", "path": "prep/a", "eventType": "completed", "timestamp": "2026-10-30T09:06:00.000Z" },
+        { "id": "e3", "runId": "r3", "path": "prep/b", "eventType": "activated", "timestamp": "2026-10-30T09:06:00.000Z" },
+        { "id": "e4", "runId": "r3", "path": "prep/b", "eventType": "completed", "timestamp": "2026-10-30T09:18:00.000Z" },
+        { "id": "e5", "runId": "r3", "path": "review/c", "eventType": "activated", "timestamp": "2026-10-30T09:18:00.000Z" }
+      ],
+      "expected": {
+        "totalMs": 3600000,
+        "elapsedMs": 2520000,
+        "remainingMs": 1080000,
+        "bankedMs": 180000,
+        "sections": [
+          {
+            "slug": "prep",
+            "allocatedMs": 1080000,
+            "elapsedMs": 1080000,
+            "fairShareMs": 1800000,
+            "isComplete": true,
+            "isOverdue": false,
+            "completedWithinPace": true
+          },
+          {
+            "slug": "review",
+            "allocatedMs": 2520000,
+            "elapsedMs": 1440000,
+            "fairShareMs": 1800000,
+            "isComplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null
+          }
+        ],
+        "todoAllocations": {
+          "prep/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "prep/a": { "allocatedMs": 360000, "originalAllocatedMs": 900000, "elapsedMs": 360000, "isComplete": true },
+          "prep/b": { "allocatedMs": 720000, "originalAllocatedMs": 900000, "elapsedMs": 720000, "isComplete": true },
+          "review/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "review/c": { "allocatedMs": 1440000, "originalAllocatedMs": 900000, "elapsedMs": 1440000, "isComplete": false },
+          "review/d": { "allocatedMs": 1080000, "originalAllocatedMs": 900000, "elapsedMs": 0, "isComplete": false }
+        }
+      }
+    },
+    {
+      "id": "zero-weight-capture-midrun",
+      "description": "Weight-0 capture section records elapsed time (35s) without claiming future budget.",
+      "template": {
+        "title": "Ops Sync",
+        "durationMinutes": 60,
+        "sections": [
+          {
+            "slug": "overhead",
+            "title": "Non-productive time",
+            "weight": 0,
+            "items": [
+              { "slug": "section", "path": "overhead/section", "title": "Section", "kind": "item" },
+              { "slug": "deliveries", "path": "overhead/deliveries", "title": "Interruptions", "kind": "item" }
+            ]
+          },
+          {
+            "slug": "work",
+            "title": "Work",
+            "weight": 3,
+            "items": [
+              { "slug": "section", "path": "work/section", "title": "Section", "kind": "item" },
+              { "slug": "a", "path": "work/a", "title": "First", "kind": "todo" }
+            ]
+          },
+          {
+            "slug": "close",
+            "title": "Close",
+            "weight": 5,
+            "items": [
+              { "slug": "section", "path": "close/section", "title": "Section", "kind": "item" },
+              { "slug": "b", "path": "close/b", "title": "Last", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:00:00.000Z",
+      "now": "2026-10-30T09:10:00.000Z",
+      "events": [
+        { "id": "e1", "runId": "r4", "path": "overhead/deliveries", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" },
+        { "id": "e2", "runId": "r4", "path": "overhead/deliveries", "eventType": "deactivated", "timestamp": "2026-10-30T09:00:35.000Z" },
+        { "id": "e3", "runId": "r4", "path": "work/a", "eventType": "activated", "timestamp": "2026-10-30T09:00:35.000Z" }
+      ],
+      "expected": {
+        "totalMs": 3600000,
+        "elapsedMs": 600000,
+        "remainingMs": 3000000,
+        "bankedMs": 0,
+        "sections": [
+          {
+            "slug": "overhead",
+            "allocatedMs": 35000,
+            "elapsedMs": 35000,
+            "fairShareMs": 0,
+            "isComplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null
+          },
+          {
+            "slug": "work",
+            "allocatedMs": 1690000,
+            "elapsedMs": 565000,
+            "fairShareMs": 1350000,
+            "isComplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null
+          },
+          {
+            "slug": "close",
+            "allocatedMs": 1875000,
+            "elapsedMs": 0,
+            "fairShareMs": 2250000,
+            "isComplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null
+          }
+        ],
+        "todoAllocations": {
+          "overhead/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "overhead/deliveries": { "allocatedMs": 35000, "originalAllocatedMs": 0, "elapsedMs": 35000, "isComplete": false },
+          "work/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "work/a": { "allocatedMs": 1690000, "originalAllocatedMs": 1350000, "elapsedMs": 565000, "isComplete": false },
+          "close/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "close/b": { "allocatedMs": 1875000, "originalAllocatedMs": 2250000, "elapsedMs": 0, "isComplete": false }
+        }
+      }
+    },
+    {
+      "id": "zero-weight-capture-all-positive-done",
+      "description": "When only weight-0 capture remains incomplete, unspent clock stays neutral instead of flowing to overhead.",
+      "template": {
+        "title": "Ops Sync",
+        "durationMinutes": 60,
+        "sections": [
+          {
+            "slug": "overhead",
+            "title": "Non-productive time",
+            "weight": 0,
+            "items": [
+              { "slug": "section", "path": "overhead/section", "title": "Section", "kind": "item" },
+              { "slug": "deliveries", "path": "overhead/deliveries", "title": "Interruptions", "kind": "item" }
+            ]
+          },
+          {
+            "slug": "work",
+            "title": "Work",
+            "weight": 3,
+            "items": [
+              { "slug": "section", "path": "work/section", "title": "Section", "kind": "item" },
+              { "slug": "a", "path": "work/a", "title": "First", "kind": "todo" }
+            ]
+          },
+          {
+            "slug": "close",
+            "title": "Close",
+            "weight": 5,
+            "items": [
+              { "slug": "section", "path": "close/section", "title": "Section", "kind": "item" },
+              { "slug": "b", "path": "close/b", "title": "Last", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:00:00.000Z",
+      "now": "2026-10-30T09:11:00.000Z",
+      "events": [
+        { "id": "e1", "runId": "r4", "path": "overhead/deliveries", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" },
+        { "id": "e2", "runId": "r4", "path": "overhead/deliveries", "eventType": "deactivated", "timestamp": "2026-10-30T09:00:35.000Z" },
+        { "id": "e3", "runId": "r4", "path": "work/a", "eventType": "activated", "timestamp": "2026-10-30T09:00:35.000Z" },
+        { "id": "e4", "runId": "r4", "path": "work/a", "eventType": "completed", "timestamp": "2026-10-30T09:10:00.000Z" },
+        { "id": "e5", "runId": "r4", "path": "close/b", "eventType": "activated", "timestamp": "2026-10-30T09:10:00.000Z" },
+        { "id": "e6", "runId": "r4", "path": "close/b", "eventType": "completed", "timestamp": "2026-10-30T09:11:00.000Z" }
+      ],
+      "expected": {
+        "totalMs": 3600000,
+        "elapsedMs": 660000,
+        "remainingMs": 2940000,
+        "bankedMs": 2975000,
+        "sections": [
+          {
+            "slug": "overhead",
+            "allocatedMs": 35000,
+            "elapsedMs": 35000,
+            "fairShareMs": 0,
+            "isComplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null
+          },
+          {
+            "slug": "work",
+            "allocatedMs": 565000,
+            "elapsedMs": 565000,
+            "fairShareMs": 1350000,
+            "isComplete": true,
+            "isOverdue": false,
+            "completedWithinPace": true
+          },
+          {
+            "slug": "close",
+            "allocatedMs": 60000,
+            "elapsedMs": 60000,
+            "fairShareMs": 2250000,
+            "isComplete": true,
+            "isOverdue": false,
+            "completedWithinPace": true
+          }
+        ],
+        "todoAllocations": {
+          "overhead/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "overhead/deliveries": { "allocatedMs": 35000, "originalAllocatedMs": 0, "elapsedMs": 35000, "isComplete": false },
+          "work/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "work/a": { "allocatedMs": 565000, "originalAllocatedMs": 1350000, "elapsedMs": 565000, "isComplete": true },
+          "close/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "close/b": { "allocatedMs": 60000, "originalAllocatedMs": 2250000, "elapsedMs": 60000, "isComplete": true }
+        }
+      }
+    },
+    {
+      "id": "deactivated-and-uncompleted-replay",
+      "description": "Completed and deactivated events return timeline ownership to section discussion; uncompleted returns todo to incomplete pool without changing timeline ownership.",
+      "template": {
+        "title": "Daily Standup",
+        "durationMinutes": 30,
+        "sections": [
+          {
+            "slug": "s",
+            "title": "Discussion",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "s/section", "title": "Section", "kind": "item" },
+              { "slug": "a", "path": "s/a", "title": "Topic A", "kind": "todo" },
+              { "slug": "b", "path": "s/b", "title": "Topic B", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:00:00.000Z",
+      "now": "2026-10-30T09:15:00.000Z",
+      "events": [
+        { "id": "e1", "runId": "r5", "path": "s/a", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" },
+        { "id": "e2", "runId": "r5", "path": "s/a", "eventType": "completed", "timestamp": "2026-10-30T09:04:00.000Z" },
+        { "id": "e3", "runId": "r5", "path": "s/b", "eventType": "activated", "timestamp": "2026-10-30T09:07:00.000Z" },
+        { "id": "e4", "runId": "r5", "path": "s/a", "eventType": "uncompleted", "timestamp": "2026-10-30T09:09:00.000Z" },
+        { "id": "e5", "runId": "r5", "path": "s/b", "eventType": "deactivated", "timestamp": "2026-10-30T09:12:00.000Z" }
+      ],
+      "expected": {
+        "totalMs": 1800000,
+        "elapsedMs": 900000,
+        "remainingMs": 900000,
+        "bankedMs": 0,
+        "sections": [
+          {
+            "slug": "s",
+            "allocatedMs": 1800000,
+            "elapsedMs": 900000,
+            "fairShareMs": 1800000,
+            "isComplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null
+          }
+        ],
+        "todoAllocations": {
+          "s/section": { "allocatedMs": 360000, "originalAllocatedMs": 0, "elapsedMs": 360000, "isComplete": false },
+          "s/a": { "allocatedMs": 720000, "originalAllocatedMs": 900000, "elapsedMs": 240000, "isComplete": false },
+          "s/b": { "allocatedMs": 720000, "originalAllocatedMs": 900000, "elapsedMs": 300000, "isComplete": false }
+        }
+      }
+    },
+    {
+      "id": "overtime-collapse",
+      "description": "In overtime (remainingMs == 0), waterline collapses to 0 and every allocation equals its elapsed time.",
+      "template": {
+        "title": "Daily Standup",
+        "durationMinutes": 30,
+        "sections": [
+          {
+            "slug": "s",
+            "title": "Discussion",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "s/section", "title": "Section", "kind": "item" },
+              { "slug": "a", "path": "s/a", "title": "Topic A", "kind": "todo" },
+              { "slug": "b", "path": "s/b", "title": "Topic B", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:00:00.000Z",
+      "now": "2026-10-30T09:36:00.000Z",
+      "events": [
+        { "id": "e1", "runId": "r6", "path": "s/a", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" },
+        { "id": "e2", "runId": "r6", "path": "s/b", "eventType": "activated", "timestamp": "2026-10-30T09:22:00.000Z" }
+      ],
+      "expected": {
+        "totalMs": 1800000,
+        "elapsedMs": 2160000,
+        "remainingMs": 0,
+        "bankedMs": -420000,
+        "sections": [
+          {
+            "slug": "s",
+            "allocatedMs": 2160000,
+            "elapsedMs": 2160000,
+            "fairShareMs": 1800000,
+            "isComplete": false,
+            "isOverdue": true,
+            "completedWithinPace": null
+          }
+        ],
+        "todoAllocations": {
+          "s/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "s/a": { "allocatedMs": 1320000, "originalAllocatedMs": 900000, "elapsedMs": 1320000, "isComplete": false },
+          "s/b": { "allocatedMs": 840000, "originalAllocatedMs": 900000, "elapsedMs": 840000, "isComplete": false }
+        }
+      }
+    },
+    {
+      "id": "prestart-edit-clipping",
+      "description": "When startedAt is moved forward past earlier events, timeline replay clips to [startedAt, now] while preserving active owner.",
+      "template": {
+        "title": "Daily Standup",
+        "durationMinutes": 30,
+        "sections": [
+          {
+            "slug": "s",
+            "title": "Discussion",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "s/section", "title": "Section", "kind": "item" },
+              { "slug": "a", "path": "s/a", "title": "Topic A", "kind": "todo" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:15:00.000Z",
+      "now": "2026-10-30T09:20:00.000Z",
+      "events": [
+        { "id": "e1", "runId": "r7", "path": "s/section", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" },
+        { "id": "e2", "runId": "r7", "path": "s/a", "eventType": "activated", "timestamp": "2026-10-30T09:10:00.000Z" }
+      ],
+      "expected": {
+        "totalMs": 1800000,
+        "elapsedMs": 300000,
+        "remainingMs": 1500000,
+        "bankedMs": 0,
+        "sections": [
+          {
+            "slug": "s",
+            "allocatedMs": 1800000,
+            "elapsedMs": 300000,
+            "fairShareMs": 1800000,
+            "isComplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null
+          }
+        ],
+        "todoAllocations": {
+          "s/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "s/a": { "allocatedMs": 1800000, "originalAllocatedMs": 1800000, "elapsedMs": 300000, "isComplete": false }
+        }
+      }
+    },
+    {
+      "id": "discussion-only-and-machine-action",
+      "description": "Machine action section has no checkable items (stays incomplete, weight 0); discussion-only section treats synthetic section leaf as checkable.",
+      "template": {
+        "title": "Daily Standup",
+        "durationMinutes": 30,
+        "sections": [
+          {
+            "slug": "setup",
+            "title": "Setup",
+            "weight": 0,
+            "machineAction": { "shortcut": "Standup Setup" },
+            "items": [
+              { "slug": "section", "path": "setup/section", "title": "Section", "kind": "item" }
+            ]
+          },
+          {
+            "slug": "discussion",
+            "title": "Discussion",
+            "weight": 1,
+            "items": [
+              { "slug": "section", "path": "discussion/section", "title": "Section", "kind": "item" }
+            ]
+          }
+        ]
+      },
+      "startedAt": "2026-10-30T09:00:00.000Z",
+      "now": "2026-10-30T09:10:00.000Z",
+      "events": [
+        { "id": "e1", "runId": "r8", "path": "discussion/section", "eventType": "activated", "timestamp": "2026-10-30T09:00:00.000Z" },
+        { "id": "e2", "runId": "r8", "path": "discussion/section", "eventType": "completed", "timestamp": "2026-10-30T09:10:00.000Z" }
+      ],
+      "expected": {
+        "totalMs": 1800000,
+        "elapsedMs": 600000,
+        "remainingMs": 1200000,
+        "bankedMs": 1200000,
+        "sections": [
+          {
+            "slug": "setup",
+            "allocatedMs": 0,
+            "elapsedMs": 0,
+            "fairShareMs": 0,
+            "isComplete": false,
+            "isOverdue": false,
+            "completedWithinPace": null
+          },
+          {
+            "slug": "discussion",
+            "allocatedMs": 600000,
+            "elapsedMs": 600000,
+            "fairShareMs": 1800000,
+            "isComplete": true,
+            "isOverdue": false,
+            "completedWithinPace": true
+          }
+        ],
+        "todoAllocations": {
+          "setup/section": { "allocatedMs": 0, "originalAllocatedMs": 0, "elapsedMs": 0, "isComplete": false },
+          "discussion/section": { "allocatedMs": 600000, "originalAllocatedMs": 1800000, "elapsedMs": 600000, "isComplete": true }
+        }
+      }
+    }
+  ],
+  "paceStatusCases": [
+    { "elapsedMs": 50000, "allocatedMs": 0, "isActive": true, "expected": "normal" },
+    { "elapsedMs": 100000, "allocatedMs": 100000, "isActive": true, "expected": "normal" },
+    { "elapsedMs": 125000, "allocatedMs": 100000, "isActive": true, "expected": "amber" },
+    { "elapsedMs": 125001, "allocatedMs": 100000, "isActive": false, "expected": "danger" },
+    { "elapsedMs": 125001, "allocatedMs": 100000, "isActive": true, "expected": "pulse" }
+  ]
+}
