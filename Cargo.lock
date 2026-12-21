@@ -497,6 +497,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "done-when-desktop-logic"
+version = "0.1.0"
+dependencies = [
+ "done-when-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
