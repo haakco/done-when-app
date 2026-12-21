@@ -23,7 +23,7 @@ struct FixtureConformanceTests {
             return parent
         }
         if let root = Workspace.walkUp(from: here) {
-            let candidate = root.root.appending(path: "fixtures/meeting-hud")
+            let candidate = root.appending(path: "fixtures/meeting-hud")
             if FileManager.default.fileExists(atPath: candidate.appending(path: "timing-and-pacing.json").path) {
                 return candidate
             }

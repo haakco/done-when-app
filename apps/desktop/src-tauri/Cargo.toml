@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+name = "done-when-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Tauri v2 desktop shell for Done When."
+
+[lib]
+name = "done_when_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+done-when-core = { path = "../../../core" }
+done-when-client = { path = "../../../client" }
+done-when-desktop-logic = { path = "../logic" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = "=2.13.1"
+
+[build-dependencies]
+tauri-build = "=2.8.1"

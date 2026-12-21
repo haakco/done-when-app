@@ -1,0 +1,23 @@
+alchemyst/meeting_hud@c39a787f0bed5aed41779f6b59cbd805f8f477ff
+
+Copied from /home/coder/Dev/HaakCo/AiProjects/carl/meeting_hud into apps/macos/.
+
+Included paths:
+- Package.swift
+- Package.resolved
+- .swift-format
+- .xcode-version
+- Sources/
+- Tests/ (plus FixtureConformanceTests.swift from fixtures/meeting-hud/swift/)
+- Resources/
+- Scripts/
+- docs/
+- README.md
+
+Excluded private, local, and hook paths:
+- meetings/ (private YAML agendas and meetings/history/ exports)
+- meeting-hud.db (local SQLite database)
+- .githooks/ (pre-push hook)
+- .git/
+- .vscode/
+- .github/ (replaced by repo-root .github/workflows/macos.yml)

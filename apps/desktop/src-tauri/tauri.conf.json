@@ -1,0 +1,26 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Done When",
+  "version": "0.1.0",
+  "identifier": "co.haak.donewhen",
+  "build": {
+    "frontendDist": "../../../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Done When",
+        "width": 440,
+        "height": 820,
+        "minWidth": 360,
+        "minHeight": 480,
+        "transparent": true,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  }
+}

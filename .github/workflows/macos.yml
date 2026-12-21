@@ -1,0 +1,59 @@
+name: macos
+
+on:
+  pull_request:
+    paths:
+      - apps/macos/**
+      - fixtures/meeting-hud/**
+      - .github/workflows/macos.yml
+  push:
+    branches: [main]
+    paths:
+      - apps/macos/**
+      - fixtures/meeting-hud/**
+      - .github/workflows/macos.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-swift:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 16+ / Swift 6 toolchain
+        run: |
+          best_dir=""
+          best_major=0
+          best_minor=0
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app/Contents/Developer" ] || continue
+            ver=$(DEVELOPER_DIR="$app/Contents/Developer" xcodebuild -version 2>/dev/null | sed -n 's/^Xcode \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p' | head -n 1)
+            [ -n "$ver" ] || continue
+            major=${ver%% *}
+            minor=${ver#* }
+            if [ "$major" -ge 16 ]; then
+              if [ "$major" -gt "$best_major" ] || { [ "$major" -eq "$best_major" ] && [ "$minor" -gt "$best_minor" ]; }; then
+                best_major=$major
+                best_minor=$minor
+                best_dir="$app/Contents/Developer"
+              fi
+            fi
+          done
+          if [ -n "$best_dir" ]; then
+            echo "DEVELOPER_DIR=$best_dir" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$best_dir"
+          fi
+          xcodebuild -version
+          swift --version
+          swift_major=$(swift --version | sed -n 's/.*Swift version \([0-9][0-9]*\)\..*/\1/p' | head -n 1)
+          if [ -z "$swift_major" ] || [ "$swift_major" -lt 6 ]; then
+            echo "Swift 6+ is required to build apps/macos" >&2
+            exit 1
+          fi
+      - name: Run Swift tests
+        run: cd apps/macos && MEETING_HUD_FIXTURES_DIR=../../fixtures/meeting-hud swift test
