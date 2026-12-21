@@ -33,6 +33,7 @@ type Config struct {
 	RealtimeAPIURL       string
 	RealtimeAppSlug      string
 	RealtimeToken        string
+	InternalToken        string
 	RunMigrationsOnStart bool
 }
 
@@ -74,6 +75,7 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		RealtimeAPIURL:    strings.TrimRight(strings.TrimSpace(getString(lookup, "CUSTD_REALTIME_API_URL", "")), "/"),
 		RealtimeAppSlug:   strings.TrimSpace(getString(lookup, "CUSTD_REALTIME_APP_SLUG", "")),
 		RealtimeToken:     strings.TrimSpace(getString(lookup, "CUSTD_REALTIME_TOKEN", "")),
+		InternalToken:     strings.TrimSpace(getString(lookup, "INTERNAL_TOKEN", "")),
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, errors.New("config: DATABASE_URL is required")
