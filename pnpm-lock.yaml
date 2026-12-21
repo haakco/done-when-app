@@ -171,11 +171,11 @@ importers:
   .:
     dependencies:
       '@haakco/custd-react':
-        specifier: github:haakco/custd-sdk#v3.168.0&path:/sdk-react
-        version: https://codeload.github.com/haakco/custd-sdk/tar.gz/44f2710c1f657855789dfea9a10296254169aec9#path:/sdk-react(@haakco/custd-sdk@https://codeload.github.com/haakco/custd-sdk/tar.gz/44f2710c1f657855789dfea9a10296254169aec9#path:/sdk-js)(@tanstack/react-query@5.107.1(@types/react@19.3.0)(react@19.3.1))(react@19.3.1)
+        specifier: github:haakco/custd-sdk#v3.173.0&path:/sdk-react
+        version: https://codeload.github.com/haakco/custd-sdk/tar.gz/0511151aa514a6948f19bb868cec71698fe16383#path:/sdk-react(@haakco/custd-sdk@https://codeload.github.com/haakco/custd-sdk/tar.gz/0511151aa514a6948f19bb868cec71698fe16383#path:/sdk-js)(@tanstack/react-query@5.107.1(@types/react@19.3.0)(react@19.3.1))(react@19.3.1)
       '@haakco/custd-sdk':
-        specifier: github:haakco/custd-sdk#v3.168.0&path:/sdk-js
-        version: https://codeload.github.com/haakco/custd-sdk/tar.gz/44f2710c1f657855789dfea9a10296254169aec9#path:/sdk-js
+        specifier: github:haakco/custd-sdk#v3.173.0&path:/sdk-js
+        version: https://codeload.github.com/haakco/custd-sdk/tar.gz/0511151aa514a6948f19bb868cec71698fe16383#path:/sdk-js
       '@tanstack/react-query':
         specifier: ^5.107.1
         version: 5.107.1(@types/react@19.3.0)(react@19.3.1)
@@ -379,18 +379,18 @@ packages:
       '@noble/hashes':
         optional: true
 
-  '@haakco/custd-react@https://codeload.github.com/haakco/custd-sdk/tar.gz/44f2710c1f657855789dfea9a10296254169aec9#path:/sdk-react':
-    resolution: {gitHosted: true, integrity: sha512-nFdYdotWwNYSA7AVfPnXf6I6NwhYPtJ0b6Ep9TYL19Nlb9LDSYh5ttQl+1B7Zo6fd5RDSzJUhBOFw3+9HY9F1A==, path: /sdk-react, tarball: https://codeload.github.com/haakco/custd-sdk/tar.gz/44f2710c1f657855789dfea9a10296254169aec9}
-    version: 3.168.0
+  '@haakco/custd-react@https://codeload.github.com/haakco/custd-sdk/tar.gz/0511151aa514a6948f19bb868cec71698fe16383#path:/sdk-react':
+    resolution: {gitHosted: true, integrity: sha512-uFKRXT0H2RLZF65lhuDvNhrA0A5/3gJk+mx0BQvJezu01cmaM3M5ezxEWgftsg92DZelyEZPkhuP28cTQOpsfQ==, path: /sdk-react, tarball: https://codeload.github.com/haakco/custd-sdk/tar.gz/0511151aa514a6948f19bb868cec71698fe16383}
+    version: 3.173.0
     engines: {node: '>=24 <27'}
     peerDependencies:
       '@haakco/custd-sdk': '>=3.103.0 <4'
       '@tanstack/react-query': '>=5 <6'
       react: '>=18 <20'
 
-  '@haakco/custd-sdk@https://codeload.github.com/haakco/custd-sdk/tar.gz/44f2710c1f657855789dfea9a10296254169aec9#path:/sdk-js':
-    resolution: {gitHosted: true, integrity: sha512-nFdYdotWwNYSA7AVfPnXf6I6NwhYPtJ0b6Ep9TYL19Nlb9LDSYh5ttQl+1B7Zo6fd5RDSzJUhBOFw3+9HY9F1A==, path: /sdk-js, tarball: https://codeload.github.com/haakco/custd-sdk/tar.gz/44f2710c1f657855789dfea9a10296254169aec9}
-    version: 3.168.0
+  '@haakco/custd-sdk@https://codeload.github.com/haakco/custd-sdk/tar.gz/0511151aa514a6948f19bb868cec71698fe16383#path:/sdk-js':
+    resolution: {gitHosted: true, integrity: sha512-uFKRXT0H2RLZF65lhuDvNhrA0A5/3gJk+mx0BQvJezu01cmaM3M5ezxEWgftsg92DZelyEZPkhuP28cTQOpsfQ==, path: /sdk-js, tarball: https://codeload.github.com/haakco/custd-sdk/tar.gz/0511151aa514a6948f19bb868cec71698fe16383}
+    version: 3.173.0
     engines: {node: '>=24 <27'}
 
   '@humanfs/core@0.19.2':
@@ -2332,13 +2332,13 @@ snapshots:
 
   '@exodus/bytes@1.16.0': {}
 
-  '@haakco/custd-react@https://codeload.github.com/haakco/custd-sdk/tar.gz/44f2710c1f657855789dfea9a10296254169aec9#path:/sdk-react(@haakco/custd-sdk@https://codeload.github.com/haakco/custd-sdk/tar.gz/44f2710c1f657855789dfea9a10296254169aec9#path:/sdk-js)(@tanstack/react-query@5.107.1(@types/react@19.3.0)(react@19.3.1))(react@19.3.1)':
+  '@haakco/custd-react@https://codeload.github.com/haakco/custd-sdk/tar.gz/0511151aa514a6948f19bb868cec71698fe16383#path:/sdk-react(@haakco/custd-sdk@https://codeload.github.com/haakco/custd-sdk/tar.gz/0511151aa514a6948f19bb868cec71698fe16383#path:/sdk-js)(@tanstack/react-query@5.107.1(@types/react@19.3.0)(react@19.3.1))(react@19.3.1)':
     dependencies:
-      '@haakco/custd-sdk': https://codeload.github.com/haakco/custd-sdk/tar.gz/44f2710c1f657855789dfea9a10296254169aec9#path:/sdk-js
+      '@haakco/custd-sdk': https://codeload.github.com/haakco/custd-sdk/tar.gz/0511151aa514a6948f19bb868cec71698fe16383#path:/sdk-js
       '@tanstack/react-query': 5.107.1(@types/react@19.3.0)(react@19.3.1)
       react: 19.3.1
 
-  '@haakco/custd-sdk@https://codeload.github.com/haakco/custd-sdk/tar.gz/44f2710c1f657855789dfea9a10296254169aec9#path:/sdk-js':
+  '@haakco/custd-sdk@https://codeload.github.com/haakco/custd-sdk/tar.gz/0511151aa514a6948f19bb868cec71698fe16383#path:/sdk-js':
     dependencies:
       '@napi-rs/keyring': 2.1.3
 

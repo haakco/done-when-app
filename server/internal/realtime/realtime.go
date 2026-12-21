@@ -19,7 +19,23 @@ const (
 	DefaultGrantTTLSeconds = 300
 	// DefaultPublishTimeout caps best-effort publish calls so writes never stall.
 	DefaultPublishTimeout = 2 * time.Second
+	// DefaultAPIAudience is the default Custd API audience for app server credentials.
+	DefaultAPIAudience = "custd"
+	// RealtimePublishScope is the OAuth2 scope required for app realtime publishing and grants.
+	RealtimePublishScope = "apps.realtime.publish"
 )
+
+// CustdPublisherConfig configures a CustdPublisher using either an OAuth2 client credential
+// (preferred for Custd Hosting) or a static bearer token (local dev/tests).
+type CustdPublisherConfig struct {
+	BaseURL      string
+	AppSlug      string
+	Token        string
+	TokenURL     string
+	Audience     string
+	ClientID     string
+	ClientSecret string
+}
 
 // Publisher announces run revision changes and mints listen-only channel grants.
 type Publisher interface {
@@ -51,13 +67,51 @@ type CustdPublisher struct {
 	appSlug string
 }
 
-// NewCustdPublisher constructs a CustdPublisher targeting baseURL and appSlug.
+// NewCustdPublisher constructs a CustdPublisher targeting baseURL and appSlug with a static token.
 func NewCustdPublisher(baseURL, appSlug, token string) (*CustdPublisher, error) {
-	cleanURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	cleanSlug := strings.TrimSpace(appSlug)
-	cleanToken := strings.TrimSpace(token)
-	if cleanURL == "" || cleanSlug == "" || cleanToken == "" {
-		return nil, errors.New("realtime: base URL, app slug, and token are required")
+	return NewCustdPublisherFromConfig(CustdPublisherConfig{
+		BaseURL: baseURL,
+		AppSlug: appSlug,
+		Token:   token,
+	})
+}
+
+// NewCustdPublisherFromConfig constructs a CustdPublisher using OAuth2 client credentials when
+// present or a static bearer token otherwise.
+func NewCustdPublisherFromConfig(cfg CustdPublisherConfig) (*CustdPublisher, error) {
+	cleanURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	cleanSlug := strings.TrimSpace(cfg.AppSlug)
+	cleanToken := strings.TrimSpace(cfg.Token)
+	cleanClientID := strings.TrimSpace(cfg.ClientID)
+	cleanClientSecret := strings.TrimSpace(cfg.ClientSecret)
+	cleanTokenURL := strings.TrimSpace(cfg.TokenURL)
+	cleanAudience := strings.TrimSpace(cfg.Audience)
+	if cleanURL == "" || cleanSlug == "" {
+		return nil, errors.New("realtime: base URL and app slug are required")
+	}
+	if cleanClientID != "" || cleanClientSecret != "" || cleanTokenURL != "" {
+		if cleanClientID == "" || cleanClientSecret == "" || cleanTokenURL == "" {
+			return nil, errors.New("realtime: client ID, client secret, and token URL are all required for OAuth2")
+		}
+		if cleanAudience == "" {
+			cleanAudience = DefaultAPIAudience
+		}
+		client := custd.NewClient(&custd.ClientConfig{
+			BaseURL:       cleanURL,
+			ClientID:      cleanClientID,
+			ClientSecret:  cleanClientSecret,
+			TokenURL:      cleanTokenURL,
+			Audience:      cleanAudience,
+			Scopes:        []string{RealtimePublishScope},
+			FlushInterval: time.Hour,
+		})
+		return &CustdPublisher{
+			client:  client,
+			appSlug: cleanSlug,
+		}, nil
+	}
+	if cleanToken == "" {
+		return nil, errors.New("realtime: base URL, app slug, and credentials are required")
 	}
 	client := custd.NewClient(&custd.ClientConfig{
 		BaseURL:       cleanURL,

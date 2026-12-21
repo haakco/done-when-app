@@ -98,4 +98,86 @@ func TestNewCustdPublisherValidation(t *testing.T) {
 	if strings.Contains(err.Error(), "secret-token") {
 		t.Fatalf("error leaked token: %v", err)
 	}
+	_, err = NewCustdPublisherFromConfig(CustdPublisherConfig{
+		BaseURL:      "https://custd.com",
+		AppSlug:      "done-when",
+		ClientID:     "client-1",
+		ClientSecret: "super-secret-oauth",
+	})
+	if err == nil {
+		t.Fatal("expected error for incomplete OAuth2 config")
+	}
+	if strings.Contains(err.Error(), "super-secret-oauth") {
+		t.Fatalf("error leaked client secret: %v", err)
+	}
+}
+
+func TestCustdPublisherClientCredentialsWireContract(t *testing.T) {
+	expiresAt := time.Date(2026, 12, 21, 12, 5, 0, 0, time.UTC)
+	var tokenGrantType string
+	var tokenScope string
+	var tokenAudience string
+	var publishAuth string
+	var grantAuth string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/oauth2/token":
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("parse token form: %v", err)
+			}
+			tokenGrantType = r.FormValue("grant_type")
+			tokenScope = r.FormValue("scope")
+			tokenAudience = r.FormValue("audience")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "minted-bearer-token",
+				"token_type":   "bearer",
+				"expires_in":   3600,
+			})
+		case "/api/v1/app-realtime/done-when/changes":
+			publishAuth = r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(custd.AppRealtimePublishResult{Accepted: 1})
+		case "/api/v1/app-realtime/done-when/grants":
+			grantAuth = r.Header.Get("Authorization")
+			_ = json.NewEncoder(w).Encode(custd.AppRealtimeGrant{
+				Token:     "v1.oauth.grant",
+				ExpiresAt: expiresAt,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	pub, err := NewCustdPublisherFromConfig(CustdPublisherConfig{
+		BaseURL:      srv.URL,
+		AppSlug:      "done-when",
+		TokenURL:     srv.URL + "/oauth2/token",
+		Audience:     "custd",
+		ClientID:     "app-server-client",
+		ClientSecret: "app-server-secret",
+	})
+	if err != nil {
+		t.Fatalf("NewCustdPublisherFromConfig: %v", err)
+	}
+	t.Cleanup(func() { _ = pub.Close(context.Background()) })
+
+	if err := pub.PublishRunChange(t.Context(), "run-99", 3); err != nil {
+		t.Fatalf("PublishRunChange: %v", err)
+	}
+	grant, err := pub.CreateRunGrant(t.Context(), "run-99")
+	if err != nil {
+		t.Fatalf("CreateRunGrant: %v", err)
+	}
+	if tokenGrantType != "client_credentials" || tokenScope != RealtimePublishScope || tokenAudience != "custd" {
+		t.Fatalf("unexpected token request: grant=%q scope=%q aud=%q", tokenGrantType, tokenScope, tokenAudience)
+	}
+	if publishAuth != "Bearer minted-bearer-token" || grantAuth != "Bearer minted-bearer-token" {
+		t.Fatalf("unexpected bearer headers: publish=%q grant=%q", publishAuth, grantAuth)
+	}
+	if grant.Token != "v1.oauth.grant" {
+		t.Fatalf("unexpected grant token: %q", grant.Token)
+	}
 }

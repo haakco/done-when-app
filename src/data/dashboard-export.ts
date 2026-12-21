@@ -43,16 +43,6 @@ export async function dashboardRow(items: DoneWhenItemsClient, access: AppItemAc
       const summary = projectSummary(project);
       return { name: project.name, kind, status: project.status, headline: summary.headline, detail: summary.detail ?? "", updatedAt };
     }
-    if (kind === "meeting") {
-      return {
-        name: read.meeting?.name || "Meeting",
-        kind,
-        status: "legacy",
-        headline: "Legacy block meeting",
-        detail: "Use /meet for the Meeting HUD.",
-        updatedAt,
-      };
-    }
     if (kind === "model") {
       const model = toModel(read);
       const run = await latestOrNull(items.latestModelRun(access, options), APP_MODEL_ERROR_CODES.runMissing);

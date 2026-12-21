@@ -16,6 +16,7 @@ const (
 	defaultDBMaxConnLifetime = 30 * time.Minute
 	defaultDBMaxConnIdleTime = 5 * time.Minute
 	defaultAuthAudiences     = "app,app-native"
+	defaultRealtimeAudience  = "custd"
 )
 
 // Config holds runtime configuration parsed from environment variables.
@@ -33,28 +34,39 @@ type Config struct {
 	RealtimeAPIURL       string
 	RealtimeAppSlug      string
 	RealtimeToken        string
+	RealtimeTokenURL     string
+	RealtimeAPIAudience  string
+	RealtimeClientID     string
+	RealtimeClientSecret string
 	InternalToken        string
 	RunMigrationsOnStart bool
 }
 
-// RealtimeEnabled reports whether all three Custd realtime settings are configured.
+// RealtimeClientCredsConfigured reports whether all OAuth2 client-credentials settings are present.
+func (c Config) RealtimeClientCredsConfigured() bool {
+	return c.RealtimeClientID != "" && c.RealtimeClientSecret != "" && c.RealtimeTokenURL != ""
+}
+
+// RealtimeEnabled reports whether Custd realtime settings are complete (either via static token
+// or via the Custd app server OAuth2 client credential).
 func (c Config) RealtimeEnabled() bool {
-	return c.RealtimeAPIURL != "" && c.RealtimeAppSlug != "" && c.RealtimeToken != ""
+	if c.RealtimeAPIURL == "" || c.RealtimeAppSlug == "" {
+		return false
+	}
+	return c.RealtimeToken != "" || c.RealtimeClientCredsConfigured()
 }
 
 // RealtimePartiallyConfigured reports whether only some realtime settings were provided.
 func (c Config) RealtimePartiallyConfigured() bool {
-	set := 0
-	if c.RealtimeAPIURL != "" {
-		set++
+	if c.RealtimeEnabled() {
+		return false
 	}
-	if c.RealtimeAppSlug != "" {
-		set++
-	}
-	if c.RealtimeToken != "" {
-		set++
-	}
-	return set > 0 && set < 3
+	return c.RealtimeAPIURL != "" ||
+		c.RealtimeAppSlug != "" ||
+		c.RealtimeToken != "" ||
+		c.RealtimeClientID != "" ||
+		c.RealtimeClientSecret != "" ||
+		c.RealtimeTokenURL != ""
 }
 
 // Load parses and validates server configuration from environment variables.
@@ -65,17 +77,24 @@ func Load() (Config, error) {
 // LoadFrom parses and validates server configuration using the provided lookup function.
 func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	cfg := Config{
-		Port:              getString(lookup, "PORT", defaultPort),
-		DatabaseURL:       strings.TrimSpace(getString(lookup, "DATABASE_URL", "")),
-		DBMaxConnLifetime: defaultDBMaxConnLifetime,
-		DBMaxConnIdleTime: defaultDBMaxConnIdleTime,
-		AuthIssuer:        strings.TrimRight(strings.TrimSpace(getString(lookup, "CUSTD_AUTH_ISSUER", "")), "/"),
-		AuthEnvironmentID: strings.TrimSpace(getString(lookup, "CUSTD_AUTH_ENVIRONMENT_ID", "")),
-		AuthJWKSURL:       strings.TrimSpace(getString(lookup, "CUSTD_AUTH_JWKS_URL", "")),
-		RealtimeAPIURL:    strings.TrimRight(strings.TrimSpace(getString(lookup, "CUSTD_REALTIME_API_URL", "")), "/"),
-		RealtimeAppSlug:   strings.TrimSpace(getString(lookup, "CUSTD_REALTIME_APP_SLUG", "")),
-		RealtimeToken:     strings.TrimSpace(getString(lookup, "CUSTD_REALTIME_TOKEN", "")),
-		InternalToken:     strings.TrimSpace(getString(lookup, "INTERNAL_TOKEN", "")),
+		Port:                 getString(lookup, "PORT", defaultPort),
+		DatabaseURL:          strings.TrimSpace(getString(lookup, "DATABASE_URL", "")),
+		DBMaxConnLifetime:    defaultDBMaxConnLifetime,
+		DBMaxConnIdleTime:    defaultDBMaxConnIdleTime,
+		AuthIssuer:           strings.TrimRight(firstNonEmpty(lookup, "CUSTD_ISSUER", "CUSTD_AUTH_ISSUER"), "/"),
+		AuthEnvironmentID:    firstNonEmpty(lookup, "CUSTD_ENVIRONMENT_ID", "CUSTD_AUTH_ENVIRONMENT_ID"),
+		AuthJWKSURL:          strings.TrimSpace(getString(lookup, "CUSTD_AUTH_JWKS_URL", "")),
+		RealtimeAPIURL:       strings.TrimRight(firstNonEmpty(lookup, "CUSTD_API_URL", "CUSTD_REALTIME_API_URL"), "/"),
+		RealtimeAppSlug:      firstNonEmpty(lookup, "CUSTD_APP_SLUG", "CUSTD_REALTIME_APP_SLUG"),
+		RealtimeToken:        strings.TrimSpace(getString(lookup, "CUSTD_REALTIME_TOKEN", "")),
+		RealtimeTokenURL:     strings.TrimSpace(getString(lookup, "CUSTD_TOKEN_URL", "")),
+		RealtimeAPIAudience:  strings.TrimSpace(getString(lookup, "CUSTD_API_AUDIENCE", "")),
+		RealtimeClientID:     strings.TrimSpace(getString(lookup, "CUSTD_APP_CLIENT_ID", "")),
+		RealtimeClientSecret: strings.TrimSpace(getString(lookup, "CUSTD_APP_CLIENT_SECRET", "")),
+		InternalToken:        strings.TrimSpace(getString(lookup, "INTERNAL_TOKEN", "")),
+	}
+	if cfg.RealtimeClientCredsConfigured() && cfg.RealtimeAPIAudience == "" {
+		cfg.RealtimeAPIAudience = defaultRealtimeAudience
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, errors.New("config: DATABASE_URL is required")
@@ -131,7 +150,11 @@ func loadAuthSettings(lookup func(string) (string, bool), cfg *Config) error {
 		return nil
 	}
 	if cfg.AuthEnvironmentID == "" {
-		return errors.New("config: CUSTD_AUTH_ENVIRONMENT_ID is required when CUSTD_AUTH_ISSUER is set")
+		return errors.New("config: CUSTD_ENVIRONMENT_ID or CUSTD_AUTH_ENVIRONMENT_ID is required when issuer is set")
+	}
+	if audiences := loadHostingAudiences(lookup); len(audiences) > 0 {
+		cfg.AuthAudiences = audiences
+		return nil
 	}
 	rawAudiences := getString(lookup, "CUSTD_AUTH_AUDIENCES", defaultAuthAudiences)
 	audiences := parseCSV(rawAudiences)
@@ -140,6 +163,32 @@ func loadAuthSettings(lookup func(string) (string, bool), cfg *Config) error {
 	}
 	cfg.AuthAudiences = audiences
 	return nil
+}
+
+func loadHostingAudiences(lookup func(string) (string, bool)) []string {
+	var out []string
+	seen := make(map[string]struct{}, 2)
+	for _, key := range []string{"CUSTD_APPLICATION_AUDIENCE", "CUSTD_APPLICATION_NATIVE_AUDIENCE"} {
+		val := strings.TrimSpace(getString(lookup, key, ""))
+		if val == "" {
+			continue
+		}
+		if _, dup := seen[val]; dup {
+			continue
+		}
+		seen[val] = struct{}{}
+		out = append(out, val)
+	}
+	return out
+}
+
+func firstNonEmpty(lookup func(string) (string, bool), keys ...string) string {
+	for _, key := range keys {
+		if val := strings.TrimSpace(getString(lookup, key, "")); val != "" {
+			return val
+		}
+	}
+	return ""
 }
 
 func getString(lookup func(string) (string, bool), key, fallback string) string {
