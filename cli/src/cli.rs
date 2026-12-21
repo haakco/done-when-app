@@ -22,6 +22,12 @@ pub struct Cli {
     /// The Done When site to talk to.
     #[arg(long, global = true, env = "DONE_WHEN_HOST", default_value = crate::context::DEFAULT_HOST)]
     pub host: String,
+    /// Base URL for the Meeting HUD `/api/v1/*` API (defaults to --host).
+    #[arg(long, global = true, env = "DONE_WHEN_API_URL")]
+    pub api_url: Option<String>,
+    /// Owner-link capability token for the Meeting HUD API.
+    #[arg(long, global = true, env = "DONE_WHEN_OWNER_TOKEN")]
+    pub owner_token: Option<String>,
     /// Print the result as JSON for scripts.
     #[arg(long, global = true)]
     pub json: bool,
@@ -58,6 +64,9 @@ pub enum Command {
     /// Run a model or read its stored results.
     #[command(subcommand)]
     Model(ModelCommand),
+    /// Manage, run, import, and sync Meeting HUD templates and sessions.
+    #[command(subcommand)]
+    Meeting(MeetingCommand),
     /// Open a live view of a counter's forecast.
     Watch(WatchArgs),
     /// Browse and update counters and projects in the terminal.
@@ -76,6 +85,98 @@ pub enum ModelCommand {
         #[arg(long)]
         seed: Option<i64>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MeetingCommand {
+    /// List, inspect, save, export, or delete meeting types.
+    Types(MeetingTypesArgs),
+    /// Start a new meeting run from a meeting type.
+    Start(MeetingStartArgs),
+    /// Open the interactive Ratatui HUD for a meeting run.
+    Run(MeetingRunArgs),
+    /// Finish a meeting run and record its elapsed summary.
+    Finish(MeetingFinishArgs),
+    /// Render the Markdown summary for a meeting run.
+    Summary(MeetingSummaryArgs),
+    /// Import an existing Meeting HUD workspace folder idempotently.
+    Import(MeetingImportArgs),
+    /// Flush pending offline changes and pull library state.
+    Sync(MeetingSyncArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MeetingTypesArgs {
+    /// Show full details of one meeting type.
+    #[arg(long, conflicts_with_all = ["save", "export", "delete", "file"])]
+    pub show: Option<String>,
+    /// Create or update a meeting type from --file.
+    #[arg(long, requires = "file", conflicts_with_all = ["show", "export", "delete"])]
+    pub save: Option<String>,
+    /// Path to the YAML template file used with --save.
+    #[arg(long, requires = "save")]
+    pub file: Option<PathBuf>,
+    /// Export raw YAML for a meeting type.
+    #[arg(long, conflicts_with_all = ["show", "save", "delete", "file"])]
+    pub export: Option<String>,
+    /// Delete a meeting type.
+    #[arg(long, conflicts_with_all = ["show", "save", "export", "file"])]
+    pub delete: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct MeetingStartArgs {
+    /// Meeting type ID to start.
+    pub type_id: String,
+    /// Override planned duration in minutes.
+    #[arg(long)]
+    pub duration: Option<u32>,
+    /// Start timestamp in RFC 3339 format (default now).
+    #[arg(long)]
+    pub started: Option<String>,
+    /// IANA timezone used for conditional agenda resolution (default UTC).
+    #[arg(long)]
+    pub tz: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct MeetingRunArgs {
+    /// Run ID to open (defaults to the current/latest run).
+    pub run_id: Option<String>,
+    /// IANA timezone used for display (default UTC).
+    #[arg(long)]
+    pub tz: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct MeetingFinishArgs {
+    /// Run ID to finish (defaults to the current/latest run).
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct MeetingSummaryArgs {
+    /// Run ID to summarize (defaults to the current/latest run).
+    pub run_id: Option<String>,
+    /// IANA timezone used for wall-clock times (default UTC).
+    #[arg(long)]
+    pub tz: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct MeetingImportArgs {
+    /// Path to the Meeting HUD workspace folder containing `meetings/` (and optional `meeting-hud.db`).
+    pub folder: PathBuf,
+    /// IANA timezone used to resolve conditional agendas during import.
+    #[arg(long, default_value = "UTC")]
+    pub tz: String,
+}
+
+#[derive(Debug, Args)]
+pub struct MeetingSyncArgs {
+    /// Optional run ID to pull incrementally after flushing the outbox.
+    #[arg(long)]
+    pub run: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -188,7 +289,9 @@ pub fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let ctx = Context::new(&cli.host, config_dir);
+    let ctx = Context::new(&cli.host, config_dir)
+        .with_api_url(cli.api_url)
+        .with_owner_token(cli.owner_token);
     match dispatch(&ctx, cli.command, cli.json, input, out, err) {
         Ok(()) => 0,
         Err(error) => {
@@ -260,6 +363,7 @@ pub fn dispatch(
             let item = read_write_item(&item, input)?;
             print(out, json, &ops::run_model(ctx, &item, seed)?)
         }
+        Command::Meeting(command) => dispatch_meeting(ctx, command, json, out),
         Command::Watch(args) => crate::watch::run(
             ctx,
             &args.item,
@@ -268,6 +372,63 @@ pub fn dispatch(
         ),
         Command::Tui => crate::tui::run(ctx),
         Command::Mcp => crate::mcp::serve(ctx, input, out),
+    }
+}
+
+fn dispatch_meeting(
+    ctx: &Context,
+    command: MeetingCommand,
+    json: bool,
+    out: &mut dyn Write,
+) -> CliResult<()> {
+    match command {
+        MeetingCommand::Types(args) => {
+            if let Some(id) = args.show {
+                print(out, json, &crate::meeting::show_type(ctx, &id)?)
+            } else if let (Some(id), Some(file)) = (args.save, args.file) {
+                print(out, json, &crate::meeting::save_type(ctx, &id, &file)?)
+            } else if let Some(id) = args.export {
+                print(out, json, &crate::meeting::export_type(ctx, &id)?)
+            } else if let Some(id) = args.delete {
+                print(out, json, &crate::meeting::delete_type(ctx, &id)?)
+            } else {
+                print(out, json, &crate::meeting::list_types(ctx)?)
+            }
+        }
+        MeetingCommand::Start(args) => print(
+            out,
+            json,
+            &crate::meeting::start_run(
+                ctx,
+                &args.type_id,
+                args.duration,
+                args.started.as_deref(),
+                args.tz.as_deref(),
+            )?,
+        ),
+        MeetingCommand::Run(args) => {
+            crate::meeting_tui::run(ctx, args.run_id.as_deref(), args.tz.as_deref())
+        }
+        MeetingCommand::Finish(args) => print(
+            out,
+            json,
+            &crate::meeting::finish_run(ctx, args.run_id.as_deref())?,
+        ),
+        MeetingCommand::Summary(args) => print(
+            out,
+            json,
+            &crate::meeting::summary(ctx, args.run_id.as_deref(), args.tz.as_deref())?,
+        ),
+        MeetingCommand::Import(args) => print(
+            out,
+            json,
+            &crate::meeting::import(ctx, &args.folder, &args.tz)?,
+        ),
+        MeetingCommand::Sync(args) => print(
+            out,
+            json,
+            &crate::meeting::sync_now(ctx, args.run.as_deref())?,
+        ),
     }
 }
 

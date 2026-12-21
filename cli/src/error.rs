@@ -6,6 +6,8 @@ use std::io;
 pub enum CliError {
     /// The Custd API refused or could not be reached.
     Sdk(custd_sdk::Error),
+    /// The Meeting HUD client, local cache or workspace importer failed.
+    Client(done_when_client::ClientError),
     /// A share card could not be read, or an answer made no sense.
     Fetch(String),
     /// The local store, a file or the terminal could not be read or written.
@@ -24,6 +26,7 @@ impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CliError::Sdk(error) => write!(f, "{error}"),
+            CliError::Client(error) => write!(f, "{error}"),
             CliError::Fetch(message) => write!(f, "{message}"),
             CliError::Io(error) => write!(f, "{error}"),
             CliError::Usage(message) => write!(f, "{message}"),
@@ -43,6 +46,12 @@ impl std::error::Error for CliError {}
 impl From<custd_sdk::Error> for CliError {
     fn from(error: custd_sdk::Error) -> Self {
         CliError::Sdk(error)
+    }
+}
+
+impl From<done_when_client::ClientError> for CliError {
+    fn from(error: done_when_client::ClientError) -> Self {
+        CliError::Client(error)
     }
 }
 

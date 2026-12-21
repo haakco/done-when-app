@@ -2,30 +2,25 @@
 //! file (`/.well-known/custd.json`, which names its API origin, Site key and sign-in) and the
 //! signed-in session, if any.
 
-use std::cell::OnceCell;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
-use custd_sdk::{
-    AppClient, HostedAppDiscovery, KeyringTokenStore, NativeSignIn, TokenStore,
-    read_hosted_app_discovery,
-};
+use custd_sdk::{AppClient, HostedAppDiscovery, KeyringTokenStore, NativeSignIn, TokenStore};
+use done_when_client::{ClientSession, LocalStore, MeetingApiClient, SyncClient};
 
 use crate::error::{CliError, CliResult};
 use crate::store::Store;
 
 /// The production environment of the Done When app.
-pub const DEFAULT_HOST: &str = "https://done-when.custd.dev";
-const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_CARD_BYTES: u64 = 4 << 20;
+pub use done_when_client::DEFAULT_HOST;
 
 pub struct Context {
     /// The app's origin, for example `https://done-when.custd.dev`.
     pub host: String,
     pub config_dir: PathBuf,
-    token_store: Arc<dyn TokenStore>,
-    discovery: OnceCell<HostedAppDiscovery>,
+    api_url: Option<String>,
+    owner_token: Option<String>,
+    session: ClientSession,
 }
 
 impl Context {
@@ -38,12 +33,39 @@ impl Context {
         config_dir: PathBuf,
         token_store: Arc<dyn TokenStore>,
     ) -> Self {
+        let host = host.into().trim_end_matches('/').to_owned();
+        let session = ClientSession::with_token_store(&host, token_store);
         Self {
-            host: host.into().trim_end_matches('/').to_owned(),
+            host,
             config_dir,
-            token_store,
-            discovery: OnceCell::new(),
+            api_url: None,
+            owner_token: None,
+            session,
         }
+    }
+
+    /// Override the Meeting HUD `/api/v1/*` base URL (independent of Custd discovery host).
+    pub fn with_api_url(mut self, api_url: Option<String>) -> Self {
+        let cleaned = api_url
+            .map(|u| u.trim().trim_end_matches('/').to_owned())
+            .filter(|u| !u.is_empty());
+        if let Some(ref url) = cleaned {
+            self.session = self.session.with_api_base_url(url.clone());
+        }
+        self.api_url = cleaned;
+        self
+    }
+
+    /// Attach an owner-link capability token for Meeting HUD API requests.
+    pub fn with_owner_token(mut self, owner_token: Option<String>) -> Self {
+        let cleaned = owner_token
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        if let Some(ref tok) = cleaned {
+            self.session = self.session.with_owner_token(tok.clone());
+        }
+        self.owner_token = cleaned;
+        self
     }
 
     pub fn load_store(&self) -> CliResult<Store> {
@@ -62,68 +84,70 @@ impl Context {
     }
 
     pub fn discovery(&self) -> CliResult<&HostedAppDiscovery> {
-        if let Some(discovery) = self.discovery.get() {
-            return Ok(discovery);
-        }
-        let discovery = read_hosted_app_discovery(&self.host)?;
-        Ok(self.discovery.get_or_init(|| discovery))
+        self.session.discovery().map_err(Into::into)
     }
 
     /// Native sign-in session backed by the app's published `nativeSignIn` client and the
     /// configured credential store (OS keychain by default).
     pub fn native_sign_in(&self) -> CliResult<NativeSignIn> {
-        let native = self.discovery()?.native_sign_in.clone().ok_or_else(|| {
-            CliError::Usage(format!("{} does not offer native sign-in", self.host))
-        })?;
-        Ok(NativeSignIn::from_native(
-            native,
-            Arc::clone(&self.token_store),
-        ))
+        self.session.native_sign_in().map_err(Into::into)
     }
 
     /// The current access token for this host, refreshed automatically when expiring, or `None`
     /// when nobody is signed in (or the host has no native sign-in / no keyring is present).
     pub fn access_token(&self) -> CliResult<Option<String>> {
-        let Some(native) = self.discovery()?.native_sign_in.clone() else {
-            return Ok(None);
-        };
-        let session = NativeSignIn::from_native(native, Arc::clone(&self.token_store));
-        Ok(session.access_token().ok())
+        self.session.access_token().map_err(Into::into)
     }
 
     /// Whether a live signed-in session is available for this host.
     pub fn signed_in(&self) -> CliResult<bool> {
-        Ok(self.access_token()?.is_some())
+        self.session.signed_in().map_err(Into::into)
     }
 
     /// The SDK's app client, with the signed-in user's token while the session is valid. It is
     /// built per call, so a session that expires during `watch` or `mcp` refreshes or stops being
     /// sent: the API refuses a request whose user token it cannot verify, even beside a valid link.
     pub fn app(&self) -> CliResult<AppClient> {
-        let app = AppClient::from_discovery(self.discovery()?, &self.host);
-        Ok(match self.access_token()? {
-            Some(token) => app.with_user_token(token),
-            None => app,
-        })
+        self.session.app_client().map_err(Into::into)
+    }
+
+    /// HTTP client for the Meeting HUD `/api/v1/*` API.
+    /// Does not fail when Custd discovery is unreachable if an explicit `api_url` or
+    /// `owner_token` was supplied.
+    pub fn meeting_api_client(&self) -> CliResult<MeetingApiClient> {
+        if let Some(api_url) = &self.api_url {
+            let bearer = if self.owner_token.is_some() {
+                None
+            } else {
+                self.session.access_token().ok().flatten()
+            };
+            return Ok(MeetingApiClient::new(
+                api_url.clone(),
+                bearer,
+                self.owner_token.clone(),
+            ));
+        }
+        let bearer = match self.session.access_token() {
+            Ok(token) => token,
+            Err(_) if self.owner_token.is_some() => None,
+            Err(err) => return Err(err.into()),
+        };
+        Ok(MeetingApiClient::new(
+            self.session.api_base_url(),
+            bearer,
+            self.owner_token.clone(),
+        ))
+    }
+
+    /// Offline-first sync client backed by `<config_dir>/meetings.db`.
+    pub fn meeting_sync_client(&self) -> CliResult<SyncClient> {
+        let store = LocalStore::open(self.config_dir.join("meetings.db"))?;
+        let api = self.meeting_api_client()?;
+        Ok(SyncClient::new(store, api))
     }
 }
 
 /// One GET of a share-card PNG the app's host serves.
 pub fn fetch_card(url: &str) -> CliResult<Vec<u8>> {
-    let config = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(FETCH_TIMEOUT))
-        .user_agent(custd_sdk::SDK_IDENTITY)
-        .build();
-    let agent = ureq::Agent::new_with_config(config);
-    let mut response = agent
-        .get(url)
-        .call()
-        .map_err(|e| CliError::Fetch(format!("GET {url}: {e}")))?;
-    response
-        .body_mut()
-        .with_config()
-        .limit(MAX_CARD_BYTES)
-        .read_to_vec()
-        .map_err(|e| CliError::Fetch(format!("GET {url}: {e}")))
+    done_when_client::fetch_card(url).map_err(|e| CliError::Fetch(e.to_string()))
 }

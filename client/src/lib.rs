@@ -1,0 +1,28 @@
+//! Client library for Done When: Custd session discovery, `/api/v1/*` HTTP client,
+//! local SQLite cache with FIFO outbox sync, and idempotent Meeting HUD workspace importer.
+
+pub mod api;
+pub mod dto;
+pub mod error;
+pub mod import;
+pub mod local_store;
+pub mod session;
+pub mod sync;
+
+pub use api::{MeetingApiClient, OWNER_TOKEN_HEADER};
+pub use dto::{
+    AppendEventItem, AppendEventsRequest, AppendEventsResponse, ClaimOwnerLinkResponse,
+    ClaimResult, CreateRunRequest, CreateRunResponse, ErrorResponse, FinishRunRequest,
+    FinishRunResponse, FinishSummary, ImportMeetingTypeItem, ImportMeetingTypesRequest,
+    ImportMeetingTypesResponse, LibraryTypeSummary, LibraryView, MeetingRun, MeetingType,
+    MeetingTypeListResponse, MeetingTypeResponse, MeetingTypeSummary, NoteResponse,
+    OwnerLinkResponse, RatingUpdate, RatingsResponse, RollCallData, RollCallResponse, RunNote,
+    RunRating, RunResponse, RunRollCall, RunSnapshot, RunSummary, SaveMeetingTypeRequest,
+    ShareLinkResponse, StatusResponse, TimingEvent, UpdateBoundsRequest, UpdateRatingsRequest,
+    UpsertNoteRequest, UpsertRollCallRequest,
+};
+pub use error::{ClientError, ClientResult};
+pub use import::{ImportReport, import_workspace};
+pub use local_store::{LocalRunSnapshot, LocalStore, OutboxOp, OutboxOpKind};
+pub use session::{ClientSession, DEFAULT_HOST, fetch_card};
+pub use sync::{FlushReport, SyncClient};
