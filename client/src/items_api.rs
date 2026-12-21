@@ -16,7 +16,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use ureq::http::StatusCode;
 
-use crate::api::{DEFAULT_TIMEOUT, encode_segment, map_transport_error, normalize_token, read_body};
+use crate::api::{
+    DEFAULT_TIMEOUT, encode_segment, map_transport_error, normalize_token, read_body,
+};
 use crate::error::{ClientError, ClientResult};
 
 /// HTTP header carrying the signed-in user's access token beside (or instead of) a link token.
@@ -236,7 +238,10 @@ impl DoneWhenItemLink<'_> {
         validate_import(import, request.rows.len())
     }
 
-    pub fn create_estimate(&self, request: &ProjectEstimateCreate) -> ClientResult<ProjectEstimate> {
+    pub fn create_estimate(
+        &self,
+        request: &ProjectEstimateCreate,
+    ) -> ClientResult<ProjectEstimate> {
         self.write("POST", "/estimates", Some(request))
     }
 
@@ -297,7 +302,10 @@ impl DoneWhenItemLink<'_> {
         decode_json(&mut resp)
     }
 
-    pub fn latest_model_run(&self, options: &AppReadOptions) -> ClientResult<Conditional<AppModelRun>> {
+    pub fn latest_model_run(
+        &self,
+        options: &AppReadOptions,
+    ) -> ClientResult<Conditional<AppModelRun>> {
         self.read_conditional(&format!("{MODEL_RUNS_PATH}/latest"), options)
     }
 
@@ -447,7 +455,10 @@ mod tests {
         let err = map_problem_error(StatusCode::CONFLICT, body);
         assert_eq!(err.http_status(), Some(409));
         assert_eq!(err.problem_code(), Some("app_item_claimed"));
-        assert!(err.to_string().contains("Already claimed: owned by another account"));
+        assert!(
+            err.to_string()
+                .contains("Already claimed: owned by another account")
+        );
     }
 
     #[test]

@@ -11,7 +11,6 @@ pub mod session;
 pub mod sync;
 
 pub use api::{MeetingApiClient, OWNER_TOKEN_HEADER};
-pub use items_api::{DoneWhenItemLink, DoneWhenItemsClient, USER_TOKEN_HEADER};
 pub use dto::{
     AppendEventItem, AppendEventsRequest, AppendEventsResponse, ClaimOwnerLinkResponse,
     ClaimResult, CreateRunRequest, CreateRunResponse, ErrorResponse, FinishRunRequest,
@@ -25,6 +24,7 @@ pub use dto::{
 };
 pub use error::{ClientError, ClientResult};
 pub use import::{ImportReport, import_workspace};
+pub use items_api::{DoneWhenItemLink, DoneWhenItemsClient, USER_TOKEN_HEADER};
 pub use local_store::{LocalRunSnapshot, LocalStore, OutboxOp, OutboxOpKind};
 pub use session::{ClientSession, DEFAULT_HOST, fetch_card};
 pub use sync::{FlushReport, SyncClient};
