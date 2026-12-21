@@ -8,12 +8,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/haakco/done-when-app/server/internal/api"
 	"github.com/haakco/done-when-app/server/internal/auth"
 	"github.com/haakco/done-when-app/server/internal/config"
+	"github.com/haakco/done-when-app/server/internal/items"
 	"github.com/haakco/done-when-app/server/internal/realtime"
 	"github.com/haakco/done-when-app/server/internal/service"
 	"github.com/haakco/done-when-app/server/internal/store"
@@ -21,8 +23,9 @@ import (
 )
 
 const (
-	startupTimeout  = 15 * time.Second
-	shutdownTimeout = 10 * time.Second
+	startupTimeout      = 15 * time.Second
+	shutdownTimeout     = 10 * time.Second
+	idleExpiryInterval  = 5 * time.Minute
 )
 
 func main() {
@@ -103,15 +106,54 @@ func runServe(cfg config.Config, logger *slog.Logger) error {
 
 	repo := store.New(pool)
 	svc := service.New(repo, nil, service.WithPublisher(publisher), service.WithLogger(logger))
+	hudHandler := api.NewServer(svc, auth.NewMiddleware(verifier), repo, logger).Handler()
+
+	itemStore := items.NewStore(pool)
+	itemSvc := items.NewService(itemStore, forecastAdapter{}, modelCalcAdapter{}, nil)
+	itemMux := http.NewServeMux()
+	items.NewHandler(itemSvc, items.HandlerConfig{
+		VerifyAccount: buildAccountVerifier(verifier),
+		InternalToken: cfg.InternalToken,
+	}).Register(itemMux)
+
+	go runIdleExpiryLoop(rootCtx, itemSvc, logger)
+
+	rootHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/app/") || r.URL.Path == "/api/v1/internal/expire" {
+			itemMux.ServeHTTP(w, r)
+			return
+		}
+		hudHandler.ServeHTTP(w, r)
+	})
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           api.NewServer(svc, auth.NewMiddleware(verifier), repo, logger).Handler(),
+		Handler:           rootHandler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 	return serveGracefully(rootCtx, httpServer, logger)
+}
+
+func runIdleExpiryLoop(ctx context.Context, svc *items.Service, logger *slog.Logger) {
+	ticker := time.NewTicker(idleExpiryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			deleted, err := svc.ExpireIdle(ctx, now.UTC())
+			if err != nil {
+				logger.Error("idle_expiry_failed", "err", err)
+				continue
+			}
+			if deleted > 0 {
+				logger.Info("idle_expiry_completed", "deleted", deleted)
+			}
+		}
+	}
 }
 
 func buildPublisher(cfg config.Config, logger *slog.Logger) (realtime.Publisher, func(), error) {
