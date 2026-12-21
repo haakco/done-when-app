@@ -1,11 +1,6 @@
 #!/usr/bin/env bash
 # Build MeetingHUD and wrap the binary in a .app bundle.
-#
-# The bundle lands in dist/ inside the checkout on purpose: the app walks up
-# from its own location to find the workspace (meetings/ + meeting-hud.db), so a
-# build that lives in the repo finds meeting data without configuration.
-# Moving it elsewhere (/Applications) still works — set MEETING_HUD_ROOT or
-# pick the folder from the HUD menu.
+# Local storage lives in Application Support (DoneWhen/) and syncs with Done When.
 set -euo pipefail
 
 CONFIGURATION="${1:-release}"

@@ -34,25 +34,29 @@ Choose a meeting type in the sidebar to see its agenda, previous instances, and 
 
 The workspace has one current instance across all meeting types. For existing databases, the most recently created instance is current if unfinished. Older unfinished instances remain available for inspection and are excluded from timing averages.
 
-## Workspace and saved meetings
+## Account sync and local cache
 
-A workspace is a folder containing `meetings/`. The app resolves it from:
+The app signs in to Done When using OAuth 2.0 Authorization Code + PKCE
+(`donewhen://callback`) and stores tokens in the macOS Keychain. Meeting types,
+runs, timing events, notes, roll calls, and ratings sync in the background via
+an ordered SQLite outbox (`sync_outbox`), so typing and pacing never block on
+the network. If the session expires or returns `401`, tokens are cleared and the
+app returns to the signed-out screen without deleting local SQLite data.
 
-1. `MEETING_HUD_ROOT`, if set;
-2. a folder previously selected through **File → Choose Workspace Folder…**;
-3. the app bundle's or executable's parent directories;
-4. the current working directory and its parents.
+Local storage lives in Application Support (`DoneWhen/meeting-hud.db`,
+`DoneWhen/meetings/*.yaml`, and `DoneWhen/meetings/history/`).
 
-The default bundle at `dist/MeetingHUD.app` finds this checkout automatically.
-If you move it elsewhere, choose the workspace through the File menu.
+Use **Import folder…** in the Meetings library to import a legacy workspace
+folder containing `meetings/*.yaml` (`.yaml` wins over `.yml` for the same stem)
+and an optional `meeting-hud.db`. Imports preserve exact run IDs, filename type
+IDs, and FNV-1a participant ordering, and can be re-run idempotently. Use
+**Export meeting type…** to save a meeting type definition back to YAML.
 
-Meeting definitions live in `meetings/*.yaml`; `meetings/meeting.schema.json`
-provides editor completion and schema validation. New runs read the current YAML.
-Existing runs use their saved YAML snapshot, duration, participant order, notes and timing events. Runs whose snapshot is missing or unreadable, including pre-YAML Markdown snapshots, use the current definition for their agenda. Finishing a run stops the clock and exports Markdown to
-`meetings/history/`. New export filenames include the run ID so runs with the same start have distinct archives. Database files and exported history are ignored by Git.
+## macOS Shortcuts
 
-The native-only restructure keeps the existing `meeting-hud.db` and history
-format. It does not migrate or rewrite saved meetings.
+Template-declared `machineAction` shortcuts never run automatically on load,
+preview, or restore. Clicking a shortcut button prompts **Run once**,
+**Always allow this**, or **Don't allow**, stored per device in `UserDefaults`.
 
 ## Date-conditional agenda items
 
@@ -128,10 +132,9 @@ locally, and run `just verify` before pushing.
 
 See [AGENTS.md](AGENTS.md) for the domain map and focused test commands, and the [native Swift review](docs/design/SWIFT_REVIEW.md) for findings and remaining gaps.
 
-`just snapshot` builds and renders the HUD offscreen. It loads a workspace as the
-app normally does, so use `MEETING_HUD_ROOT` pointing at a disposable workspace
-for diagnostic snapshots. ImageRenderer does not exercise keyboard/focus and
-cannot render every AppKit control; live interaction checks remain separate.
+`just snapshot` builds and renders the HUD offscreen using local cached data
+or a disposable sample meeting. ImageRenderer does not exercise keyboard/focus
+and cannot render every AppKit control; live interaction checks remain separate.
 
 Current behavior is recorded in [CURRENT_STATE.md](CURRENT_STATE.md), with deferred
 work in [TODO.md](TODO.md) and the [native roadmap](docs/design/NATIVE_ROADMAP.md).

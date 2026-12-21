@@ -28,7 +28,7 @@ public enum SQLValue: Sendable {
 }
 
 /// One row, keyed by column name. Columns the query didn't select are absent.
-public struct Row {
+public struct Row: Sendable {
     private let values: [String: SQLValue]
 
     init(values: [String: SQLValue]) { self.values = values }
@@ -56,10 +56,13 @@ public struct Row {
     }
 }
 
-/// A minimal SQLite3 wrapper. Existing databases retain their schema; a new
-/// workspace creates the same tables with `IF NOT EXISTS`.
-public final class Database {
+/// A minimal SQLite3 wrapper. Existing databases retain their schema; new
+/// databases create the same tables with `IF NOT EXISTS`.
+public final class Database: @unchecked Sendable {
     private let handle: OpaquePointer
+    private let lock = NSRecursiveLock()
+    private var transactionDepth = 0
+    private let isReadOnly: Bool
 
     public init(path: URL) throws {
         var db: OpaquePointer?
@@ -70,6 +73,7 @@ public final class Database {
             throw DatabaseError.open(message)
         }
         handle = db
+        isReadOnly = false
         // WAL permits concurrent readers. The busy timeout lets a brief write
         // lock clear instead of immediately failing.
         sqlite3_busy_timeout(db, 3000)
@@ -78,9 +82,26 @@ public final class Database {
         try transaction { try execute(Self.schemaSQL) }
     }
 
+    /// Open an existing SQLite database strictly read-only without modifying
+    /// schema or WAL state. Used for importing legacy workspaces.
+    public init(readOnlyPath path: URL) throws {
+        var db: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+        guard sqlite3_open_v2(path.path(percentEncoded: false), &db, flags, nil) == SQLITE_OK, let db else {
+            let message = db.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown error"
+            sqlite3_close_v2(db)
+            throw DatabaseError.open(message)
+        }
+        handle = db
+        isReadOnly = true
+        sqlite3_busy_timeout(db, 3000)
+    }
+
     deinit { sqlite3_close_v2(handle) }
 
     public func execute(_ sql: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         var errorPointer: UnsafeMutablePointer<CChar>?
         guard sqlite3_exec(handle, sql, nil, nil, &errorPointer) == SQLITE_OK else {
             let message = errorPointer.map { String(cString: $0) } ?? "unknown error"
@@ -90,8 +111,20 @@ public final class Database {
     }
 
     /// Own the writer lock before reading state used by a compound command.
+    /// Re-entrant calls join the outermost transaction so nested repository
+    /// helpers remain atomic without issuing nested `BEGIN IMMEDIATE`.
     func transaction<T>(_ body: () throws -> T) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        precondition(!isReadOnly, "Cannot start a write transaction on a read-only database")
+        if transactionDepth > 0 {
+            transactionDepth += 1
+            defer { transactionDepth -= 1 }
+            return try body()
+        }
         try execute("BEGIN IMMEDIATE")
+        transactionDepth = 1
+        defer { transactionDepth = 0 }
         do {
             let value = try body()
             try execute("COMMIT")
@@ -104,6 +137,8 @@ public final class Database {
 
     @discardableResult
     public func run(_ sql: String, _ params: [SQLValue] = []) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
         let statement = try prepare(sql, params)
         defer { sqlite3_finalize(statement) }
         let result = sqlite3_step(statement)
@@ -114,6 +149,8 @@ public final class Database {
     }
 
     public func query(_ sql: String, _ params: [SQLValue] = []) throws -> [Row] {
+        lock.lock()
+        defer { lock.unlock() }
         let statement = try prepare(sql, params)
         defer { sqlite3_finalize(statement) }
 
@@ -244,6 +281,32 @@ public final class Database {
           template_id TEXT NOT NULL,
           content TEXT NOT NULL,
           saved_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_outbox (
+          id TEXT PRIMARY KEY,
+          seq INTEGER NOT NULL,
+          run_id TEXT,
+          operation_type TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          synced_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sync_outbox_pending ON sync_outbox(synced_at, seq);
+
+        CREATE TABLE IF NOT EXISTS sync_state (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_revisions (
+          scope TEXT NOT NULL,
+          item_key TEXT NOT NULL,
+          revision INTEGER NOT NULL,
+          PRIMARY KEY (scope, item_key)
         );
         """
 }

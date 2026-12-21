@@ -184,19 +184,4 @@ struct TemplateParserTests {
         }
         #expect(failure.errors.contains { $0.message.contains(field) })
     }
-
-    @Test("The repo's own templates parse")
-    func realTemplates() throws {
-        // Private `meetings/` templates are intentionally excluded from this repository.
-        guard let root = Workspace.walkUp(from: URL(filePath: #filePath)) else { return }
-        let workspace = Workspace(root: root)
-        let ids = try workspace.templateIds()
-        guard !ids.isEmpty else { return }
-        for id in ids {
-            let content = try workspace.readTemplate(id)
-            if case .failure(let failure) = parseMeetingYaml(content) {
-                Issue.record("\(id).yaml: \(failure.errors)")
-            }
-        }
-    }
 }
