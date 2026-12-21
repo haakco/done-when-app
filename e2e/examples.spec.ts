@@ -72,15 +72,16 @@ for (const device of ["desktop", "phone"] as const) {
 
       await page.goto("/");
       await openFromHome(meeting);
+      await expect(page.getByRole("heading", { level: 1, name: "Launch review" })).toBeVisible();
       await activate(page.getByRole("button", { name: "Start sample meeting" }));
-      await activate(page.getByRole("button", { name: "Finish check-in after 3 min" }));
-      await expect(page.getByText(/Check-in finished 2:00 early/)).toBeVisible();
-      await activate(page.getByRole("button", { name: "Run decisions to 7 min" }));
-      await expect(page.getByRole("timer")).toContainText("Over");
-      await activate(page.getByRole("button", { name: "Finish decisions and confirm the timing" }));
-      await expect(page.getByText(/1:00 removed from 1 upcoming block/)).toBeVisible();
-      await activate(page.getByRole("button", { name: "Finish follow-up after 5 min" }));
-      await expect(page.getByRole("heading", { name: "Meeting history" })).toBeVisible();
+      await activate(page.getByRole("button", { name: "Complete check-in" }));
+      await expect(page.getByText(/Check-in/i).first()).toBeVisible();
+      await activate(page.getByRole("button", { name: "Capture note and spin-off" }));
+      await expect(page.getByText("Finish editing the remaining pages")).toBeVisible();
+      await activate(page.getByRole("button", { name: "Finish meeting" }));
+      await activate(page.getByRole("button", { name: "View summary" }));
+      await expect(page.getByRole("heading", { name: "Meeting summary" })).toBeVisible();
+      await expect(page.getByText("Keep the launch date and trim secondary polish.")).toBeVisible();
       await activate(page.getByRole("button", { name: "Show read-only view" }));
       await expect(page.getByRole("button", { name: "Reset sample meeting" })).toHaveCount(0);
       await activate(page.getByRole("link", { name: "Finish editing the remaining pages" }));
@@ -89,7 +90,8 @@ for (const device of ["desktop", "phone"] as const) {
       await page.goBack();
       await activate(page.getByRole("link", { name: "Use this agenda" }));
       await expect(page).toHaveURL(/\/new\/meeting\?example=launch-review$/);
-      await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+      await expect(page.getByRole("heading", { level: 1, name: "New meeting" })).toBeVisible();
+      await expect(page.getByLabel("Meeting name")).toHaveValue("Launch review");
 
       await page.goto("/");
       await activate(page.getByRole("link", { name: "See the sample dashboard" }));

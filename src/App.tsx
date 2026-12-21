@@ -72,7 +72,6 @@ export function App() {
         <Route path="meet" element={<Suspense fallback={<p role="status">Loading meetings…</p>}><MeetingLibraryPage /></Suspense>} />
         <Route path="meet/types/:typeId" element={<Suspense fallback={<p role="status">Loading meeting type…</p>}><MeetingTypePage /></Suspense>} />
         <Route path="meet/summary/:runId" element={<Suspense fallback={<p role="status">Loading summary…</p>}><MeetingSummaryPage /></Suspense>} />
-        <Route path="meet/:token" element={<SharePage />} />
         <Route path="d/:token" element={<SharePage />} />
         <Route path="edit/:kind" element={<OwnerPage />} />
         <Route path="mine" element={<MyItemsPage />} />

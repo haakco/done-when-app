@@ -177,3 +177,11 @@ type ShareLinkResponse struct {
 	ShareToken string    `json:"shareToken"`
 	ServerTime time.Time `json:"serverTime"`
 }
+
+// RealtimeGrantResponse returns a short-lived listen-only token for a run channel.
+type RealtimeGrantResponse struct {
+	Channel    string    `json:"channel"`
+	Token      string    `json:"token"`
+	ExpiresAt  time.Time `json:"expiresAt"`
+	ServerTime time.Time `json:"serverTime"`
+}

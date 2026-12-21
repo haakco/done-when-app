@@ -65,9 +65,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/meeting-runs/{id}/ratings", s.auth.RequireOwner(s.handleUpdateRatings))
 	mux.HandleFunc("POST /api/v1/meeting-runs/{id}/finish", s.auth.RequireOwner(s.handleFinishRun))
 	mux.HandleFunc("POST /api/v1/meeting-runs/{id}/share-link", s.auth.RequireOwner(s.handleCreateShareLink))
+	mux.HandleFunc("POST /api/v1/meeting-runs/{id}/realtime-grant", s.auth.RequireOwner(s.handleCreateRunRealtimeGrant))
 	mux.HandleFunc("DELETE /api/v1/meeting-runs/{id}", s.auth.RequireOwner(s.handleDeleteRun))
 
 	mux.HandleFunc("GET /api/v1/share/{token}", s.handleGetSharedRun)
+	mux.HandleFunc("POST /api/v1/share/{token}/realtime-grant", s.handleCreateSharedRunRealtimeGrant)
 	return s.withRequestLog(mux)
 }
 
@@ -160,6 +162,8 @@ func (s *Server) writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "run_finished", err.Error())
 	case errors.Is(err, model.ErrConflict):
 		writeError(w, http.StatusConflict, "conflict", err.Error())
+	case errors.Is(err, model.ErrRealtimeUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "realtime_unavailable", err.Error())
 	default:
 		s.logger.Error("internal_error", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")

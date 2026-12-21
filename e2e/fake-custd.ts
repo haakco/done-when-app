@@ -31,7 +31,7 @@ import type {
   HostedAppDiscovery,
 } from "@haakco/custd-sdk/browser";
 import type { CurrentAppProfile } from "@haakco/custd-sdk";
-import type { AppMeetingMinutes, AppMeetingMinutesUpdate, AppPlan, AppPlanUpdate } from "@haakco/custd-sdk/browser";
+import type { AppPlan, AppPlanUpdate } from "@haakco/custd-sdk/browser";
 import type { AppAlertDelivery, AppAlertRule, AppAlertRuleSpec, AppAlertSettings, AppAlertWebhook } from "@haakco/custd-sdk/browser";
 
 export type FakeRequest = { method: string; url: string; headers: Record<string, string>; body: string | null };
@@ -58,7 +58,6 @@ type Stored = {
   ownerUser: string | null;
   project?: AppMeasurementProject;
   plan?: AppPlan;
-  meetingMinutes?: AppMeetingMinutes;
   model?: AppUncertaintyModel;
   meeting?: AppMeeting & { lastFinished: string | null };
   modelRuns: AppModelRun[];
@@ -218,8 +217,6 @@ export class FakeCustd {
         return this.conditional(request, `"${caller.item.version}"`, () => this.read(caller));
       case "PATCH /api/v1/app/item":
         return json(200, this.change(caller, () => { this.settings(caller.item, body); }));
-      case "PATCH /api/v1/app/item/meeting/minutes":
-        return json(200, this.change(caller, () => { this.updateMeetingMinutes(caller.item, body as AppMeetingMinutesUpdate); }));
       case "PATCH /api/v1/app/item/plan":
         return json(200, this.change(caller, () => { this.updatePlan(caller, body as AppPlanUpdate); }));
       case "GET /api/v1/app/item/plan/forecast": {
@@ -439,24 +436,6 @@ export class FakeCustd {
     return { link: { linkUuid: link?.linkUuid ?? "", role: old.role, createdAt: link?.createdAt ?? "" }, token };
   }
 
-  private updateMeetingMinutes(item: Stored, request: AppMeetingMinutesUpdate): void {
-    if (!item.meeting || request.expectedRevision !== item.version) throw new Problem(409, "app_plan_revision_conflict");
-    if (request.planUuid) {
-      const link = request.planLinkToken ? this.links.get(request.planLinkToken) : null;
-      const plan = this.items.get(request.planUuid)?.plan;
-      if (!plan || (link?.itemUuid !== request.planUuid && item.meetingMinutes?.planUuid !== request.planUuid)) {
-        throw new Problem(404, "app_item_not_found");
-      }
-      for (const action of request.actions) {
-        if (action.partUuid && !plan.parts.some((part) => part.itemUuid === action.partUuid)) {
-          throw new Problem(404, "app_item_not_found");
-        }
-      }
-    }
-    const { minutes, decisions, actions, planUuid, sharedSummary } = request;
-    item.meetingMinutes = { minutes, decisions, actions, ...(planUuid ? { planUuid } : {}), ...(sharedSummary ? { sharedSummary } : {}) };
-  }
-
   private updatePlan({ item, user }: Caller, request: AppPlanUpdate): void {
     if (!item.plan || request.expectedRevision !== item.plan.revision) {
       throw new Problem(409, "app_plan_revision_conflict");
@@ -488,7 +467,6 @@ export class FakeCustd {
       },
     };
     if (caller.role === "owner") {
-      if (item.meetingMinutes) read.meetingMinutes = structuredClone(item.meetingMinutes);
       read.links = [...this.links.values()]
         .filter((link) => link.itemUuid === item.uuid)
         .map(({ linkUuid, role, createdAt }) => ({ linkUuid, role, createdAt }));
@@ -501,11 +479,7 @@ export class FakeCustd {
     if (item.kind === "link_collection") read.linkCollection = { entries: item.entries };
     if (item.plan) {
       read.plan = structuredClone(item.plan);
-      read.planMeetingSummaries = [...this.items.values()].flatMap((meeting) => {
-        const notes = meeting.meetingMinutes;
-        return notes?.planUuid === item.uuid && notes.sharedSummary && meeting.meeting
-          ? [{ meetingUuid: meeting.uuid, name: meeting.meeting.name, summary: notes.sharedSummary }] : [];
-      });
+      read.planMeetingSummaries = [];
     }
     if (item.model) read.uncertaintyModel = structuredClone(item.model);
     if (item.meeting) read.meeting = meetingRead(item.meeting);

@@ -31,6 +31,7 @@ import {
 export interface HudViewProps {
   readonly runId: string;
   readonly template: MeetingTemplate;
+  readonly headingTag?: "h1" | "h2";
   readonly startedAt: string;
   readonly durationMinutes: number;
   readonly nowMs: number;
@@ -62,6 +63,7 @@ export interface HudViewProps {
 export function HudView({
   runId,
   template,
+  headingTag = "h1",
   startedAt,
   durationMinutes,
   nowMs,
@@ -353,6 +355,7 @@ export function HudView({
       <div className="hud-shell">
         <HudHeader
           title={template.title}
+          headingTag={headingTag}
           startedAt={startedAt}
           durationMinutes={durationMinutes}
           nowMs={effectiveNowMs}

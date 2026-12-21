@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { createFakeRealtimeChannel } from "@haakco/custd-sdk/testing";
+import {
+  MeetingHudApiClient,
+  type RunSnapshotDto,
+} from "../../data/meeting-hud-api";
+import { MeetingHudPage } from "../../pages/MeetingHudPage";
+import { MeetingShareHudPage } from "../../pages/MeetingShareHudPage";
 import {
   computePacing,
   computeRailLayout,
@@ -368,5 +376,227 @@ describe("ProgressRail", () => {
     ).toBeTruthy();
     expect(container.querySelector('[data-rail-now="true"]')).toBeTruthy();
     expect(container.querySelector('[data-rail-overtime="true"]')).toBeTruthy();
+  });
+});
+
+function makeRunSnapshot(completed: boolean): RunSnapshotDto {
+  return {
+    run: {
+      id: "run-rt-1",
+      templateId: "weekly-sync",
+      templateHash: "abc123",
+      resolvedTemplateYaml: SAMPLE_YAML,
+      startedAt: STARTED_AT,
+      durationMinutes: 30,
+      activePath: "check-in/alice",
+      changeSeq: completed ? 2 : 1,
+      createdAt: STARTED_AT,
+      updatedAt: STARTED_AT,
+    },
+    events: completed
+      ? [
+          {
+            id: "ev-1",
+            runId: "run-rt-1",
+            seq: 1,
+            path: "check-in/alice",
+            eventType: "activated",
+            timestamp: STARTED_AT,
+            createdAt: STARTED_AT,
+          },
+          {
+            id: "ev-2",
+            runId: "run-rt-1",
+            seq: 2,
+            path: "check-in/alice",
+            eventType: "completed",
+            timestamp: STARTED_AT,
+            createdAt: STARTED_AT,
+          },
+        ]
+      : [
+          {
+            id: "ev-1",
+            runId: "run-rt-1",
+            seq: 1,
+            path: "check-in/alice",
+            eventType: "activated",
+            timestamp: STARTED_AT,
+            createdAt: STARTED_AT,
+          },
+        ],
+    notes: [],
+    ratings: [],
+    serverTime: STARTED_AT,
+  };
+}
+
+describe("MeetingHudPage and MeetingShareHudPage realtime channel", () => {
+  it("refetches on push notification and displays Live in owner view", async () => {
+    let completed = false;
+    const fakeChannel = createFakeRealtimeChannel({ initialMode: "live" });
+    const mockFetch = vi.fn((input: RequestInfo | URL) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (url.endsWith("/realtime-grant")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              channel: "run.run-rt-1",
+              token: "grant-1",
+              expiresAt: "2026-12-21T12:00:00.000Z",
+              serverTime: STARTED_AT,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(makeRunSnapshot(completed)), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+    const client = new MeetingHudApiClient({ fetchImpl: mockFetch });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/meet/run/run-rt-1"]}>
+          <Routes>
+            <Route
+              path="/meet/run/:runId"
+              element={
+                <MeetingHudPage
+                  client={client}
+                  watchChannel={fakeChannel.watchChannel}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Weekly Sync")).toBeTruthy();
+    });
+    expect(fakeChannel.watchedChannels()).toEqual(["run.run-rt-1"]);
+    await waitFor(() => {
+      const status = document.querySelector(".hud-sync-status");
+      expect(status?.getAttribute("data-sync-status")).toBe("live");
+      expect(status?.textContent).toBe("Live");
+    });
+
+    const toggle = screen.getByRole("button", { name: "Mark Alice complete" });
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+
+    completed = true;
+    await act(async () => {
+      await fakeChannel.emitChange("run.run-rt-1", 2);
+    });
+
+    await waitFor(() => {
+      expect(
+        screen
+          .getByRole("button", { name: "Mark Alice incomplete" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+    });
+  });
+
+  it("switches share view between Live and Checking every few seconds on fallback", async () => {
+    let completed = false;
+    const fakeChannel = createFakeRealtimeChannel({ initialMode: "polling" });
+    const mockFetch = vi.fn((input: RequestInfo | URL) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (url.endsWith("/realtime-grant")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              channel: "run.run-rt-1",
+              token: "share-grant-1",
+              expiresAt: "2026-12-21T12:00:00.000Z",
+              serverTime: STARTED_AT,
+            }),
+            { status: 503, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(makeRunSnapshot(completed)), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+    const client = new MeetingHudApiClient({ fetchImpl: mockFetch });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/meet/share/tok-123"]}>
+          <Routes>
+            <Route
+              path="/meet/share/:token"
+              element={
+                <MeetingShareHudPage
+                  client={client}
+                  watchChannel={fakeChannel.watchChannel}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Weekly Sync")).toBeTruthy();
+    });
+    await waitFor(() => {
+      const status = document.querySelector(".hud-sync-status");
+      expect(status?.getAttribute("data-sync-status")).toBe("polling");
+      expect(status?.textContent).toBe("Checking every few seconds");
+    });
+
+    // Polling fallback picks up changes
+    completed = true;
+    await act(async () => {
+      await fakeChannel.drop("run.run-rt-1");
+    });
+
+    await waitFor(() => {
+      expect(
+        screen
+          .getByRole("button", { name: "Mark Alice incomplete" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+    });
+
+    // Reconnecting transitions cleanly back to Live
+    await act(async () => {
+      await fakeChannel.reconnect("run.run-rt-1", 3);
+    });
+
+    await waitFor(() => {
+      const status = document.querySelector(".hud-sync-status");
+      expect(status?.getAttribute("data-sync-status")).toBe("live");
+      expect(status?.textContent).toBe("Live");
+    });
   });
 });

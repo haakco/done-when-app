@@ -399,6 +399,27 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ShareLinkResponse"
+  /api/v1/meeting-runs/{id}/realtime-grant:
+    post:
+      summary: Mint a short-lived listen-only Custd realtime grant for a run
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RunID"
+      responses:
+        "200":
+          description: Listen-only grant scoped to run.{id}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RealtimeGrantResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /api/v1/share/{token}:
     get:
       summary: Public read-only view of a shared run (omits owner metadata)
@@ -418,6 +439,26 @@ paths:
                 $ref: "#/components/schemas/RunSnapshot"
         "404":
           $ref: "#/components/responses/NotFound"
+  /api/v1/share/{token}/realtime-grant:
+    post:
+      summary: Mint a short-lived listen-only Custd realtime grant for a shared run
+      parameters:
+        - in: path
+          name: token
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Listen-only grant scoped to run.{id}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RealtimeGrantResponse"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 components:
   securitySchemes:
     bearerAuth:
@@ -800,6 +841,14 @@ components:
       properties:
         runId: { type: string }
         shareToken: { type: string }
+        serverTime: { type: string, format: date-time }
+    RealtimeGrantResponse:
+      type: object
+      required: [channel, token, expiresAt, serverTime]
+      properties:
+        channel: { type: string }
+        token: { type: string }
+        expiresAt: { type: string, format: date-time }
         serverTime: { type: string, format: date-time }
     RunSummary:
       type: object

@@ -5,25 +5,79 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/haakco/done-when-app/server/internal/auth"
 	"github.com/haakco/done-when-app/server/internal/model"
+	"github.com/haakco/done-when-app/server/internal/realtime"
 )
+
+const realtimePublishTimeout = 2 * time.Second
+
+// Option configures optional dependencies on a Service instance.
+type Option func(*Service)
+
+// WithPublisher configures the realtime publisher used for run change hints and grants.
+func WithPublisher(p realtime.Publisher) Option {
+	return func(s *Service) {
+		if p != nil {
+			s.publisher = p
+		}
+	}
+}
+
+// WithLogger configures the structured logger used for non-fatal warnings.
+func WithLogger(l *slog.Logger) Option {
+	return func(s *Service) {
+		if l != nil {
+			s.logger = l
+		}
+	}
+}
 
 // Service enforces all Meeting HUD domain invariants over a Repository.
 type Service struct {
-	repo Repository
-	now  func() time.Time
+	repo      Repository
+	now       func() time.Time
+	publisher realtime.Publisher
+	logger    *slog.Logger
 }
 
 // New constructs a Service using repo and an optional clock (defaults to UTC wall clock).
-func New(repo Repository, now func() time.Time) *Service {
+func New(repo Repository, now func() time.Time, opts ...Option) *Service {
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
-	return &Service{repo: repo, now: now}
+	s := &Service{
+		repo:      repo,
+		now:       now,
+		publisher: realtime.NoopPublisher{},
+		logger:    slog.Default(),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+func (s *Service) publishRunChange(ctx context.Context, runID string, revision int64) {
+	if s.publisher == nil || revision <= 0 {
+		return
+	}
+	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), realtimePublishTimeout)
+	defer cancel()
+	if err := s.publisher.PublishRunChange(pubCtx, runID, revision); err != nil {
+		s.logger.Warn("realtime_publish_failed",
+			"run_id", runID,
+			"channel", realtime.ChannelForRun(runID),
+			"revision", revision,
+			"err", err,
+		)
+	}
 }
 
 // ServerTime returns the current UTC timestamp from the service clock.

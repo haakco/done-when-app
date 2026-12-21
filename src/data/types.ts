@@ -1,6 +1,6 @@
 /** Typed shapes the pages render, mapped from Custd's app item reads in `mappers.ts`. */
 
-import type { AppForecastMethod, AppItemAccess, AppItemLink, AppItemOwnership, AppLinkRole, AppMeeting, AppModelQuantity, AppModelVersion } from "@haakco/custd-sdk/browser";
+import type { AppForecastMethod, AppItemAccess, AppItemLink, AppItemOwnership, AppLinkRole, AppModelQuantity, AppModelVersion } from "@haakco/custd-sdk/browser";
 
 export type ItemKind = "counter" | "project" | "model" | "meeting" | "dashboard" | "plan";
 
@@ -102,13 +102,6 @@ export type Model = ItemMeta & {
 };
 
 export type ModelDraft = { name: string; description: string; expiresAfterSeconds: number; quantities?: AppModelQuantity[] };
-
-/** A meeting item: its agenda as Custd runs it. */
-export type Meeting = ItemMeta & { meeting: AppMeeting };
-
-export type AgendaBlockDraft = { title: string; minutes: number };
-
-export type MeetingDraft = { name: string; blocks: AgendaBlockDraft[]; expiresAfterSeconds: number };
 
 export type DashboardEntry = { entryUuid: string; itemUuid: string; shareToken?: string };
 

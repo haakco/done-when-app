@@ -25,7 +25,7 @@ export const PUBLIC_ROUTES: readonly PublicRoute[] = [
   {
     path: "/examples/meeting",
     title: "Sample meeting example — Done When",
-    description: "Step through a timed 15-minute launch review and see how early finishes and overruns adjust the agenda.",
+    description: "Step through a timed 15-minute launch review in the Meeting HUD, capture notes and spin-offs, and review the summary.",
     outputFile: "examples/meeting/index.html",
   },
   {

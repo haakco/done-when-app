@@ -415,6 +415,11 @@ async function handleApiRequest(
     return;
   }
 
+  if (method === "POST" && /^\/api\/v1\/share\/[^/]+\/realtime-grant$/.test(path)) {
+    sendError(res, 503, "realtime_unavailable", "Realtime push unavailable.");
+    return;
+  }
+
   const tokenHeader = req.headers[OWNER_HEADER];
   if (typeof tokenHeader !== "string" || tokenHeader.trim() !== OWNER_TOKEN) {
     sendError(res, 401, "unauthorized", "Missing or invalid owner token.");
@@ -689,6 +694,11 @@ async function handleApiRequest(
       stored.shareToken = shareToken;
       state.shareTokens.set(shareToken, runId);
       sendJson(res, 200, { runId, shareToken, serverTime: nowIso });
+      return;
+    }
+
+    if (method === "POST" && subPath === "realtime-grant") {
+      sendError(res, 503, "realtime_unavailable", "Realtime push unavailable.");
       return;
     }
   }
@@ -1221,7 +1231,7 @@ test.describe("Meeting HUD Milestones W1a–W6 (real SSR server)", () => {
     }
   });
 
-  test("W6: two-context share viewer is read-only and updates via polling", async ({ browser }) => {
+  test("W6: two-context share viewer falls back to polling when WebSocket is blocked", async ({ browser }) => {
     const runId = `share-run-${randomUUID()}`;
     const { shareToken } = createActiveRun(state, runId, Date.now() - 30_000, 15);
 
@@ -1229,14 +1239,23 @@ test.describe("Meeting HUD Milestones W1a–W6 (real SSR server)", () => {
     const viewerContext = await browser.newContext({ reducedMotion: "reduce" });
     try {
       await seedOwnerContext(ownerContext, ssrUrl);
+      await viewerContext.route("**/api/v1/realtime*", async (route) => {
+        await route.abort("connectionfailed");
+      });
       const ownerPage = await ownerContext.newPage();
       const viewerPage = await viewerContext.newPage();
+      await viewerPage.routeWebSocket(/\/api\/v1\/realtime/, (ws) => {
+        void ws.close({ code: 1006, reason: "blocked" });
+      });
 
       await ownerPage.goto(`${ssrUrl}/meet/run/${runId}`);
       await viewerPage.goto(`${ssrUrl}/meet/share/${shareToken}`);
 
       await expect(ownerPage.getByRole("heading", { level: 1, name: "Daily Standup" })).toBeVisible();
       await expect(viewerPage.getByRole("heading", { level: 1, name: "Daily Standup" })).toBeVisible();
+
+      await expect(viewerPage.locator(".hud-sync-status")).toHaveAttribute("data-sync-status", "polling");
+      await expect(viewerPage.locator(".hud-sync-status")).toHaveText("Checking every few seconds");
 
       await expect(viewerPage.getByRole("button", { name: "Cancel" })).toHaveCount(0);
       await expect(viewerPage.getByRole("button", { name: /Done/ })).toHaveCount(0);
@@ -1259,6 +1278,31 @@ test.describe("Meeting HUD Milestones W1a–W6 (real SSR server)", () => {
     } finally {
       await ownerContext.close();
       await viewerContext.close();
+    }
+  });
+
+  test("W7: /new/meeting quick-start form creates a HUD meeting type and opens /meet/run/<id>", async ({ browser }) => {
+    const context = await browser.newContext({ reducedMotion: "reduce" });
+    try {
+      await seedOwnerContext(context, ssrUrl);
+      const page = await context.newPage();
+
+      await page.goto(`${ssrUrl}/new/meeting?example=launch-review`);
+      await expect(page.getByRole("heading", { level: 1, name: "New meeting" })).toBeVisible();
+      await expect(page.getByLabel("Meeting name")).toHaveValue("Launch review");
+      await expect(page.getByLabel("Block 1 title")).toHaveValue("Check-in");
+      await expect(page.getByLabel("Block 2 title")).toHaveValue("Decide next steps");
+      await expect(page.getByLabel("Block 3 title")).toHaveValue("Assign follow-up");
+
+      await page.getByRole("button", { name: "Add block" }).click();
+      await page.getByLabel("Block 4 title").fill("Q&A");
+      await page.getByRole("button", { name: "Create meeting" }).click();
+
+      await expect(page).toHaveURL(/\/meet\/run\/[^/]+$/);
+      await expect(page.getByRole("heading", { level: 1, name: "Launch review" })).toBeVisible();
+      await expect(page.getByText("Q&A")).toBeVisible();
+    } finally {
+      await context.close();
     }
   });
 });

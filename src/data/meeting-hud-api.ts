@@ -25,7 +25,7 @@ export const OWNER_TOKEN_HEADER = "X-DoneWhen-Owner-Token";
 export const OWNER_TOKEN_STORAGE_KEY = "done-when:owner-token";
 const NOTE_DRAFTS_STORAGE_KEY = "done-when:meeting-note-drafts";
 const PENDING_OPS_STORAGE_KEY = "done-when:meeting-pending-ops";
-const DEFAULT_SHARED_POLL_MS = 2000;
+export const DEFAULT_SHARED_POLL_MS = 2000;
 
 // ── Server DTOs (mirroring model.go & dto.go) ────────────────────────────────
 
@@ -295,6 +295,13 @@ export interface FinishRunResponseDto {
 export interface ShareLinkResponseDto {
   readonly runId: string;
   readonly shareToken: string;
+  readonly serverTime: string;
+}
+
+export interface RealtimeGrantResponseDto {
+  readonly channel: string;
+  readonly token: string;
+  readonly expiresAt: string;
   readonly serverTime: string;
 }
 
@@ -630,6 +637,22 @@ export class MeetingHudApiClient {
     );
   }
 
+  async createRunRealtimeGrant(runId: string): Promise<RealtimeGrantResponseDto> {
+    return this.request<RealtimeGrantResponseDto>(
+      `/api/v1/meeting-runs/${encodeURIComponent(runId)}/realtime-grant`,
+      { method: "POST" },
+    );
+  }
+
+  async createSharedRunRealtimeGrant(
+    shareToken: string,
+  ): Promise<RealtimeGrantResponseDto> {
+    return this.request<RealtimeGrantResponseDto>(
+      `/api/v1/share/${encodeURIComponent(shareToken)}/realtime-grant`,
+      { method: "POST", omitAuth: true },
+    );
+  }
+
   async deleteRun(runId: string): Promise<void> {
     await this.request<undefined>(
       `/api/v1/meeting-runs/${encodeURIComponent(runId)}`,
@@ -917,12 +940,13 @@ export function useSharedMeetingRun(
   client: MeetingHudApiClient,
   token: string | undefined,
   sinceSeq?: number,
+  refetchInterval: number | false = DEFAULT_SHARED_POLL_MS,
 ): UseQueryResult<RunSnapshotDto, MeetingApiError> {
   return useQuery<RunSnapshotDto, MeetingApiError>({
     queryKey: meetingQueryKeys.sharedRun(token ?? ""),
     queryFn: () => client.getSharedRun(token ?? "", sinceSeq),
     enabled: Boolean(token),
-    refetchInterval: DEFAULT_SHARED_POLL_MS,
+    refetchInterval,
   });
 }
 

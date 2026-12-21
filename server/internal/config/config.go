@@ -30,7 +30,30 @@ type Config struct {
 	AuthEnvironmentID    string
 	AuthAudiences        []string
 	AuthJWKSURL          string
+	RealtimeAPIURL       string
+	RealtimeAppSlug      string
+	RealtimeToken        string
 	RunMigrationsOnStart bool
+}
+
+// RealtimeEnabled reports whether all three Custd realtime settings are configured.
+func (c Config) RealtimeEnabled() bool {
+	return c.RealtimeAPIURL != "" && c.RealtimeAppSlug != "" && c.RealtimeToken != ""
+}
+
+// RealtimePartiallyConfigured reports whether only some realtime settings were provided.
+func (c Config) RealtimePartiallyConfigured() bool {
+	set := 0
+	if c.RealtimeAPIURL != "" {
+		set++
+	}
+	if c.RealtimeAppSlug != "" {
+		set++
+	}
+	if c.RealtimeToken != "" {
+		set++
+	}
+	return set > 0 && set < 3
 }
 
 // Load parses and validates server configuration from environment variables.
@@ -48,6 +71,9 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		AuthIssuer:        strings.TrimRight(strings.TrimSpace(getString(lookup, "CUSTD_AUTH_ISSUER", "")), "/"),
 		AuthEnvironmentID: strings.TrimSpace(getString(lookup, "CUSTD_AUTH_ENVIRONMENT_ID", "")),
 		AuthJWKSURL:       strings.TrimSpace(getString(lookup, "CUSTD_AUTH_JWKS_URL", "")),
+		RealtimeAPIURL:    strings.TrimRight(strings.TrimSpace(getString(lookup, "CUSTD_REALTIME_API_URL", "")), "/"),
+		RealtimeAppSlug:   strings.TrimSpace(getString(lookup, "CUSTD_REALTIME_APP_SLUG", "")),
+		RealtimeToken:     strings.TrimSpace(getString(lookup, "CUSTD_REALTIME_TOKEN", "")),
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, errors.New("config: DATABASE_URL is required")

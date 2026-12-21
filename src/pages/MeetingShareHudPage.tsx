@@ -1,8 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { useParams } from "react-router";
+import { useChannel, type UseChannelOptions } from "@haakco/custd-react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
+  DEFAULT_SHARED_POLL_MS,
+  MeetingHudApiClient,
   createBrowserMeetingClient,
+  meetingQueryKeys,
   useSharedMeetingRun,
+  type RunSnapshotDto,
 } from "../data/meeting-hud-api";
 import {
   applyingRollCall,
@@ -17,10 +23,36 @@ import {
 } from "../components/hud/hud-helpers";
 import "../styles/hud.css";
 
-export function MeetingShareHudPage() {
+export interface MeetingShareHudPageProps {
+  readonly watchChannel?: UseChannelOptions<RunSnapshotDto>["watchChannel"];
+  readonly client?: MeetingHudApiClient;
+}
+
+export function MeetingShareHudPage({
+  watchChannel,
+  client: providedClient,
+}: MeetingShareHudPageProps = {}) {
   const { token } = useParams<{ token: string }>();
-  const client = useMemo(() => createBrowserMeetingClient(), []);
-  const query = useSharedMeetingRun(client, token);
+  const queryClient = useQueryClient();
+  const client = useMemo(
+    () => providedClient ?? createBrowserMeetingClient(),
+    [providedClient],
+  );
+  const query = useSharedMeetingRun(client, token, undefined, false);
+  const channelName = token && query.data ? `run.${query.data.run.id}` : null;
+  const channel = useChannel<RunSnapshotDto>(channelName, {
+    load: async () => {
+      const snapshot = await client.getSharedRun(token ?? "");
+      queryClient.setQueryData(meetingQueryKeys.sharedRun(token ?? ""), snapshot);
+      return snapshot;
+    },
+    getGrant: async () => {
+      const grant = await client.createSharedRunRealtimeGrant(token ?? "");
+      return { token: grant.token, expiresAt: grant.expiresAt };
+    },
+    pollIntervalMs: DEFAULT_SHARED_POLL_MS,
+    ...(watchChannel ? { watchChannel } : {}),
+  });
   const [nowMs, setNowMs] = useState(() => client.serverNow().getTime());
   const [isOffline, setIsOffline] = useState(() =>
     typeof navigator !== "undefined" ? !navigator.onLine : false,
@@ -137,6 +169,7 @@ export function MeetingShareHudPage() {
     isOffline,
     isStale: query.isRefetchError,
     pendingCount: 0,
+    channelStatus: channel.status,
   });
 
   return (

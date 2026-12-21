@@ -15,6 +15,7 @@ import { RollCallPopover } from "./RollCallPopover";
 
 export interface HudHeaderProps {
   readonly title: string;
+  readonly headingTag?: "h1" | "h2";
   readonly startedAt: string;
   readonly durationMinutes: number;
   readonly nowMs: number;
@@ -33,6 +34,7 @@ export interface HudHeaderProps {
 
 export function HudHeader({
   title,
+  headingTag = "h1",
   startedAt,
   durationMinutes,
   nowMs,
@@ -80,7 +82,11 @@ export function HudHeader({
     <>
       <header className="hud-header">
         <div className="hud-header-top">
-          <h1 className="hud-title">{title}</h1>
+          {headingTag === "h2" ? (
+            <h2 className="hud-title">{title}</h2>
+          ) : (
+            <h1 className="hud-title">{title}</h1>
+          )}
           <span className="hud-date">{formatShortDate(startedAt)}</span>
           <div className="hud-header-actions">
             {hasParticipants && !readOnly && !isCompleted ? (
