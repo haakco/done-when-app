@@ -1,0 +1,141 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/haakco/done-when-app/server/internal/api"
+	"github.com/haakco/done-when-app/server/internal/auth"
+	"github.com/haakco/done-when-app/server/internal/config"
+	"github.com/haakco/done-when-app/server/internal/service"
+	"github.com/haakco/done-when-app/server/internal/store"
+	"github.com/haakco/done-when-app/server/migrations"
+)
+
+const (
+	startupTimeout  = 15 * time.Second
+	shutdownTimeout = 10 * time.Second
+)
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := run(os.Args[1:], logger); err != nil {
+		logger.Error("server_exit", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string, logger *slog.Logger) error {
+	cmd := "serve"
+	if len(args) > 0 {
+		cmd = args[0]
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	switch cmd {
+	case "migrate":
+		return runMigrate(cfg, logger)
+	case "serve":
+		return runServe(cfg, logger)
+	default:
+		return fmt.Errorf("unknown subcommand %q (expected serve or migrate)", cmd)
+	}
+}
+
+func runMigrate(cfg config.Config, logger *slog.Logger) error {
+	ctx, cancel := context.WithTimeout(context.Background(), startupTimeout)
+	defer cancel()
+
+	pool, err := store.OpenPool(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	applied, err := migrations.Apply(ctx, pool, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	logger.Info("migrations_applied", "count", applied)
+	return nil
+}
+
+func runServe(cfg config.Config, logger *slog.Logger) error {
+	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	startupCtx, cancel := context.WithTimeout(rootCtx, startupTimeout)
+	defer cancel()
+
+	pool, err := store.OpenPool(startupCtx, cfg)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	if cfg.RunMigrationsOnStart {
+		applied, err := migrations.Apply(startupCtx, pool, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		logger.Info("migrations_applied", "count", applied)
+	}
+
+	verifier, err := buildVerifier(cfg)
+	if err != nil {
+		return err
+	}
+	repo := store.New(pool)
+	svc := service.New(repo, nil)
+	httpServer := &http.Server{
+		Addr:              ":" + cfg.Port,
+		Handler:           api.NewServer(svc, auth.NewMiddleware(verifier), repo, logger).Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	return serveGracefully(rootCtx, httpServer, logger)
+}
+
+func buildVerifier(cfg config.Config) (*auth.MultiAudienceVerifier, error) {
+	if cfg.AuthIssuer == "" {
+		return nil, nil
+	}
+	return auth.NewMultiAudienceVerifier(auth.VerifierConfig{
+		Issuer:        cfg.AuthIssuer,
+		EnvironmentID: cfg.AuthEnvironmentID,
+		Audiences:     cfg.AuthAudiences,
+		JWKSURL:       cfg.AuthJWKSURL,
+	})
+}
+
+func serveGracefully(ctx context.Context, srv *http.Server, logger *slog.Logger) error {
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("server_listening", "addr", srv.Addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		logger.Info("server_shutting_down")
+		shutCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		return srv.Shutdown(shutCtx)
+	}
+}

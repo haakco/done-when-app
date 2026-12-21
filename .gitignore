@@ -3,4 +3,6 @@ dist/
 test-results/
 playwright-report/
 *.tsbuildinfo
+target/
+core/target/
 cli/target/
