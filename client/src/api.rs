@@ -23,7 +23,7 @@ use crate::session::ClientSession;
 /// HTTP header carrying an opaque owner-link capability token.
 pub const OWNER_TOKEN_HEADER: &str = "X-DoneWhen-Owner-Token";
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE_BYTES: u64 = 16 << 20;
 
 enum AuthMode<'a> {
@@ -373,11 +373,11 @@ impl MeetingApiClient {
     }
 }
 
-fn normalize_token(raw: Option<String>) -> Option<String> {
+pub(crate) fn normalize_token(raw: Option<String>) -> Option<String> {
     raw.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty())
 }
 
-fn read_body(resp: &mut ureq::http::Response<ureq::Body>) -> ClientResult<Vec<u8>> {
+pub(crate) fn read_body(resp: &mut ureq::http::Response<ureq::Body>) -> ClientResult<Vec<u8>> {
     resp.body_mut()
         .with_config()
         .limit(MAX_RESPONSE_BYTES)
@@ -400,7 +400,7 @@ fn decode_json_response<T: DeserializeOwned>(
     })
 }
 
-fn map_transport_error(err: ureq::Error) -> ClientError {
+pub(crate) fn map_transport_error(err: ureq::Error) -> ClientError {
     ClientError::Network(err.to_string())
 }
 
@@ -437,7 +437,7 @@ fn map_http_error(status: StatusCode, body: &[u8]) -> ClientError {
     }
 }
 
-fn encode_segment(raw: &str) -> String {
+pub(crate) fn encode_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         let is_unreserved =

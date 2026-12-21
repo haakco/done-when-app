@@ -22,7 +22,7 @@ pub struct Cli {
     /// The Done When site to talk to.
     #[arg(long, global = true, env = "DONE_WHEN_HOST", default_value = crate::context::DEFAULT_HOST)]
     pub host: String,
-    /// Base URL for the Meeting HUD `/api/v1/*` API (defaults to --host).
+    /// Base URL for Done When's `/api/v1/*` API (defaults to --host).
     #[arg(long, global = true, env = "DONE_WHEN_API_URL")]
     pub api_url: Option<String>,
     /// Owner-link capability token for the Meeting HUD API.

@@ -1,5 +1,5 @@
 //! Done When on the command line: commands, a live terminal view (`watch`) and a stdio MCP
-//! server (`mcp`), all through the released Custd Rust SDK's app item routes.
+//! server (`mcp`), calling Done When's own `/api/v1/app/*` server with Custd native sign-in.
 
 pub mod cli;
 pub mod context;

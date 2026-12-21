@@ -5,11 +5,13 @@ pub mod api;
 pub mod dto;
 pub mod error;
 pub mod import;
+pub mod items_api;
 pub mod local_store;
 pub mod session;
 pub mod sync;
 
 pub use api::{MeetingApiClient, OWNER_TOKEN_HEADER};
+pub use items_api::{DoneWhenItemLink, DoneWhenItemsClient, USER_TOKEN_HEADER};
 pub use dto::{
     AppendEventItem, AppendEventsRequest, AppendEventsResponse, ClaimOwnerLinkResponse,
     ClaimResult, CreateRunRequest, CreateRunResponse, ErrorResponse, FinishRunRequest,

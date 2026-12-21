@@ -17,7 +17,8 @@ const TENANT_ADMIN: Coverage = Deferred(
 );
 const MEETING_STEP: Coverage =
     Deferred("meetings are read-only here (show, list); the web meeting page runs them live");
-const ALERTS: Coverage = Deferred("alerts are set up on the web owner page");
+const OWN_SERVER: Coverage =
+    Deferred("served by Done When's own Go server via done_when_client::DoneWhenItemsClient");
 
 pub const OPERATIONS: &[(&str, Coverage)] = &[
     ("BrowserLogin::run", Command("login")),
@@ -37,21 +38,12 @@ pub const OPERATIONS: &[(&str, Coverage)] = &[
         "read_hosted_app_discovery",
         Command("every command that calls the API, once per run"),
     ),
-    (
-        "AppClient::list_my_items",
-        Command("list, mcp list_items, and name or UUID lookup while signed in"),
-    ),
-    ("AppLink::claim", Command("claim")),
-    (
-        "AppLink::forecast_story",
-        Command("watch (measurement history)"),
-    ),
-    ("AppLink::plan_forecast", Command("show")),
-    ("AppLink::run_model", Command("model run, mcp run_model")),
-    (
-        "AppLink::latest_model_run",
-        Command("model show, mcp read_model_run, TUI model details"),
-    ),
+    ("AppClient::list_my_items", OWN_SERVER),
+    ("AppLink::claim", OWN_SERVER),
+    ("AppLink::forecast_story", OWN_SERVER),
+    ("AppLink::plan_forecast", OWN_SERVER),
+    ("AppLink::run_model", OWN_SERVER),
+    ("AppLink::latest_model_run", OWN_SERVER),
     ("AppLink::update_meeting_minutes", MEETING_STEP),
     (
         "AppLink::update_plan",
@@ -60,35 +52,26 @@ pub const OPERATIONS: &[(&str, Coverage)] = &[
     ("AppLink::start_meeting", MEETING_STEP),
     ("AppLink::advance_meeting", MEETING_STEP),
     ("AppLink::end_meeting", MEETING_STEP),
-    ("AppLink::alert_settings", ALERTS),
-    ("AppLink::alert_deliveries", ALERTS),
-    ("AppLink::add_alert_rule", ALERTS),
-    ("AppLink::remove_alert_rule", ALERTS),
-    ("AppLink::add_alert_webhook", ALERTS),
-    ("AppLink::add_alert_slack", ALERTS),
-    ("AppLink::remove_alert_webhook", ALERTS),
-    ("AppLink::subscribe_alert_email", ALERTS),
-    ("AppLink::unsubscribe_alert_email", ALERTS),
-    (
-        "AppClient::create_item",
-        Command("new counter, dashboard create, mcp create_counter"),
-    ),
-    (
-        "AppLink::read",
-        Command("show, watch, share, and the role check before every write"),
-    ),
-    (
-        "AppLink::add_measurements",
-        Command("add, add --csv, new counter --start, mcp add_measurement"),
-    ),
+    ("AppLink::alert_settings", OWN_SERVER),
+    ("AppLink::alert_deliveries", OWN_SERVER),
+    ("AppLink::add_alert_rule", OWN_SERVER),
+    ("AppLink::remove_alert_rule", OWN_SERVER),
+    ("AppLink::add_alert_webhook", OWN_SERVER),
+    ("AppLink::add_alert_slack", OWN_SERVER),
+    ("AppLink::remove_alert_webhook", OWN_SERVER),
+    ("AppLink::subscribe_alert_email", OWN_SERVER),
+    ("AppLink::unsubscribe_alert_email", OWN_SERVER),
+    ("AppClient::create_item", OWN_SERVER),
+    ("AppLink::read", OWN_SERVER),
+    ("AppLink::add_measurements", OWN_SERVER),
     (
         "AppLink::import_measurements_csv",
         Deferred(
             "add --csv reads the app's timestamp,value CSV and sends add_measurements; the server CSV needs seriesUuid,observedAt,value headers",
         ),
     ),
-    ("AppLink::create_estimate", Command("estimate")),
-    ("AppLink::complete", Command("complete")),
+    ("AppLink::create_estimate", OWN_SERVER),
+    ("AppLink::complete", OWN_SERVER),
     (
         "AppLink::cancel",
         Deferred("not in the B7 command set; the web owner page cancels"),
@@ -97,8 +80,8 @@ pub const OPERATIONS: &[(&str, Coverage)] = &[
         "AppLink::reopen",
         Deferred("not in the B7 command set; the web owner page reopens"),
     ),
-    ("AppLink::add_entry", Command("dashboard add")),
-    ("AppLink::remove_entry", Command("dashboard remove")),
+    ("AppLink::add_entry", OWN_SERVER),
+    ("AppLink::remove_entry", OWN_SERVER),
     (
         "AppLink::revoke_link",
         Deferred("link management stays on the web owner page"),
@@ -107,14 +90,8 @@ pub const OPERATIONS: &[(&str, Coverage)] = &[
         "AppLink::rotate_link",
         Deferred("link management stays on the web owner page"),
     ),
-    (
-        "AppLink::run_forecast",
-        Command("add (after every measurement write), mcp add_measurement"),
-    ),
-    (
-        "AppLink::latest_forecast",
-        Command("show, watch, mcp read_forecast"),
-    ),
+    ("AppLink::run_forecast", OWN_SERVER),
+    ("AppLink::latest_forecast", OWN_SERVER),
     (
         "AppLink::forecast_run",
         Deferred("the commands read the latest run only"),

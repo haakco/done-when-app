@@ -152,12 +152,18 @@ export class FakeCustd {
       if (url.pathname === "/.well-known/custd.json") return json(200, this.discovery());
       if (url.pathname.startsWith(AUTH_PATH)) return this.auth(request, url);
       if (request.method === "OPTIONS") return { status: 204, headers: {} };
-      if (!url.pathname.startsWith(FAKE_API_PATH)) return json(404, { code: "not_found" });
-      const path = url.pathname.slice(FAKE_API_PATH.length);
-      // The profile is read with the member's own bearer, not the site key.
-      if (path.startsWith(APP_PROFILE_PATH)) return this.profile(request, path);
-      if (request.headers["x-custd-site-key"] !== FAKE_SITE_KEY) throw new Problem(401, "app_key_refused");
-      return this.route(request, url, path);
+      if (url.pathname.startsWith(FAKE_API_PATH)) {
+        const path = url.pathname.slice(FAKE_API_PATH.length);
+        // The profile is read with the member's own bearer, not the site key.
+        if (path.startsWith(APP_PROFILE_PATH)) return this.profile(request, path);
+        if (request.headers["x-custd-site-key"] !== FAKE_SITE_KEY) throw new Problem(401, "app_key_refused");
+        return this.route(request, url, path);
+      }
+      // Done When's own Go server serves /api/v1/app/* without X-Custd-Site-Key.
+      if (url.pathname.startsWith("/api/v1/app/") && !url.pathname.startsWith(APP_PROFILE_PATH)) {
+        return this.route(request, url, url.pathname);
+      }
+      return json(404, { code: "not_found" });
     } catch (error) {
       if (error instanceof Problem) return json(error.status, { status: error.status, code: error.code, title: error.code });
       throw error;
@@ -292,8 +298,8 @@ export class FakeCustd {
         return json(201, this.addRule(this.owner(caller), body as AppAlertRuleSpec));
       case "POST /api/v1/app/item/alerts/webhooks":
         return json(201, this.addWebhook(this.owner(caller), body.endpoint as string));
-      case "PUT /api/v1/app/item/alerts/subscription":
-        return json(200, this.subscribe(caller));
+      case "POST /api/v1/app/item/alerts/subscription":
+        return json(201, this.subscribe(caller));
       case "DELETE /api/v1/app/item/alerts/subscription":
         this.owner(caller).alerts.subscribers.delete(caller.user ?? "");
         return { status: 204, headers: {} };

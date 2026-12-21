@@ -85,7 +85,7 @@ export function ModelView({ data, access, read, live, showOwnerTools, ownerRoute
               version={model.version}
               inputs={modelInputs(model)}
               outputs={outputs}
-              access={access}
+              calculate={(request) => data.calculateModel(access, request)}
               {...(result?.versionNumber === model.latestVersion ? { baseline: result } : {})}
             />
           </div>

@@ -1,5 +1,5 @@
 import { test as base, type BrowserContext, type Page } from "@playwright/test";
-import { APP_PROFILE_PATH, FAKE_API_PATH, FakeCustd, type FakeCustdOptions } from "./fake-custd";
+import { FAKE_API_PATH, FakeCustd, type FakeCustdOptions } from "./fake-custd";
 
 export const ORIGIN = `http://127.0.0.1:${process.env.E2E_PORT ?? "4173"}`;
 
@@ -16,7 +16,7 @@ function corsHeaders(requestHeaders: Record<string, string>): Record<string, str
 /** Sends the discovery file, Custd API and sign-in requests of a context to the fake. */
 export async function routeToFake(context: BrowserContext, fake: FakeCustd): Promise<void> {
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: ORIGIN });
-  for (const pattern of ["**/.well-known/custd.json", `**${FAKE_API_PATH}/**`, `**${APP_PROFILE_PATH}**`, "**/__auth/**"]) {
+  for (const pattern of ["**/.well-known/custd.json", `**${FAKE_API_PATH}/**`, "**/api/v1/app/**", "**/__auth/**"]) {
     await context.route(pattern, async (route) => {
       const request = route.request();
       const headers = await request.allHeaders();

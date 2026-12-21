@@ -1,7 +1,8 @@
 // One-shot reads of a dashboard's items for its download. The tiles use live hooks; a download
 // needs every item at once, so it reads each one here instead.
 
-import { APP_ITEM_ERROR_CODES, APP_MODEL_ERROR_CODES, APP_MODEL_QUANTITY_KINDS, AppItemError, type AppConditionalRead, type AppItemAccess, type AppItemsClient } from "@haakco/custd-sdk/browser";
+import { APP_ITEM_ERROR_CODES, APP_MODEL_ERROR_CODES, APP_MODEL_QUANTITY_KINDS, AppItemError, type AppConditionalRead, type AppItemAccess } from "@haakco/custd-sdk/browser";
+import type { DoneWhenItemsClient } from "./items-client";
 import { formatDate } from "../lib/dates";
 import type { DashboardRow } from "../lib/exports";
 import { counterSummary, modelHeadline, projectSummary } from "../lib/forecast-text";
@@ -23,7 +24,7 @@ async function latestOrNull<T>(read: Promise<AppConditionalRead<T>>, missing: st
   }
 }
 
-export async function dashboardRow(items: AppItemsClient, access: AppItemAccess, itemUuid: string): Promise<DashboardRow> {
+export async function dashboardRow(items: DoneWhenItemsClient, access: AppItemAccess, itemUuid: string): Promise<DashboardRow> {
   const options = { item: itemUuid };
   try {
     const read = dataOf(await items.readItem(access, options));

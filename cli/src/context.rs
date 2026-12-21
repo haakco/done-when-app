@@ -1,12 +1,14 @@
-//! What every command needs: the app's host, the local store directory, the app's discovery
-//! file (`/.well-known/custd.json`, which names its API origin, Site key and sign-in) and the
-//! signed-in session, if any.
+//! What every command needs: the app's host, the local store directory, optional `--api-url`
+//! for Done When's own `/api/v1/*` server, the Custd discovery file (`/.well-known/custd.json`
+//! for native sign-in), and the signed-in session, if any.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use custd_sdk::{AppClient, HostedAppDiscovery, KeyringTokenStore, NativeSignIn, TokenStore};
-use done_when_client::{ClientSession, LocalStore, MeetingApiClient, SyncClient};
+use custd_sdk::{HostedAppDiscovery, KeyringTokenStore, NativeSignIn, TokenStore};
+use done_when_client::{
+    ClientSession, DoneWhenItemsClient, LocalStore, MeetingApiClient, SyncClient,
+};
 
 use crate::error::{CliError, CliResult};
 use crate::store::Store;
@@ -100,15 +102,19 @@ impl Context {
     }
 
     /// Whether a live signed-in session is available for this host.
+    /// Does not fail when Custd discovery is unreachable if an explicit `api_url` was supplied.
     pub fn signed_in(&self) -> CliResult<bool> {
+        if self.api_url.is_some() {
+            return Ok(self.session.access_token().ok().flatten().is_some());
+        }
         self.session.signed_in().map_err(Into::into)
     }
 
-    /// The SDK's app client, with the signed-in user's token while the session is valid. It is
-    /// built per call, so a session that expires during `watch` or `mcp` refreshes or stops being
-    /// sent: the API refuses a request whose user token it cannot verify, even beside a valid link.
-    pub fn app(&self) -> CliResult<AppClient> {
-        self.session.app_client().map_err(Into::into)
+    /// HTTP client for Done When's own `/api/v1/app/*` API, with the signed-in user's token
+    /// while the session is valid. Built per call so an expiring session refreshes or stops
+    /// being sent: the API refuses an unverifiable user token even beside a valid link.
+    pub fn items_client(&self) -> CliResult<DoneWhenItemsClient> {
+        self.session.items_client().map_err(Into::into)
     }
 
     /// HTTP client for the Meeting HUD `/api/v1/*` API.

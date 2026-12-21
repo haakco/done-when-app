@@ -20,8 +20,7 @@ fn counter_journey_keeps_the_owner_link_private() {
     assert_eq!(created["startMeasurementAdded"], true);
     assert!(!out.contains("own-0"));
     let create = &api.requests()[1];
-    assert_eq!(create.header("x-custd-site-key"), Some("site_pk_test"));
-    assert_eq!(create.header("origin"), Some(base));
+    assert_eq!(create.header("x-custd-site-key"), None);
 
     let store = std::fs::read_to_string(dir.join("store.json")).unwrap();
     assert!(store.contains("own-0"));
@@ -421,4 +420,50 @@ fn a_keyed_measurement_replays_and_a_partial_import_reports_rejected_rows() {
         "the replay does not add to the measurement count"
     );
     assert!(done_when::ops::parse_csv("bad date,1\n2026-11-01,1").is_err());
+}
+
+#[test]
+fn api_url_routes_items_to_own_server_without_discovery_or_site_key() {
+    let api = FakeApi::start();
+    let dir = temp_config_dir();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let cli = <done_when::cli::Cli as clap::Parser>::try_parse_from([
+        "done-when",
+        "--host",
+        "http://127.0.0.1:9",
+        "--api-url",
+        &api.base_url,
+        "new",
+        "counter",
+        "--name",
+        "OwnServer",
+        "--target",
+        "10",
+        "--start",
+        "1",
+        "--json",
+    ])
+    .unwrap();
+    let code = done_when::cli::execute(
+        cli,
+        dir.to_path_buf(),
+        &mut std::io::empty(),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let requests = api.requests();
+    assert!(!requests.is_empty());
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.header("x-custd-site-key").is_none()),
+        "own-server requests must never send X-Custd-Site-Key"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.method == "POST" && r.target == "/api/v1/app/items")
+    );
 }

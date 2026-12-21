@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use custd_sdk::{
-    AppClient, HostedAppDiscovery, KeyringTokenStore, NativeSignIn, TokenStore,
-    read_hosted_app_discovery,
+    HostedAppDiscovery, KeyringTokenStore, NativeSignIn, TokenStore, read_hosted_app_discovery,
 };
 
 use crate::error::{ClientError, ClientResult};
+use crate::items_api::DoneWhenItemsClient;
 
 /// The production environment of the Done When app.
 pub const DEFAULT_HOST: &str = "https://done-when.custd.dev";
@@ -119,12 +119,19 @@ impl ClientSession {
         Ok(self.access_token()?.is_some())
     }
 
-    /// The SDK's app client, built per call so an expired token refreshes or stops being sent.
-    pub fn app_client(&self) -> ClientResult<AppClient> {
-        let app = AppClient::from_discovery(self.discovery()?, &self.host);
-        Ok(match self.access_token()? {
-            Some(token) => app.with_user_token(token),
-            None => app,
+    /// Client for Done When's own `/api/v1/app/*` routes (`api_base_url()`), attaching the
+    /// signed-in user's access token when available. When an explicit `api_base_url` is set,
+    /// an unreachable Custd discovery endpoint does not block link-token or anonymous requests.
+    pub fn items_client(&self) -> ClientResult<DoneWhenItemsClient> {
+        let client = DoneWhenItemsClient::new(self.api_base_url());
+        let user_token = if self.api_base_url.is_some() {
+            self.access_token().ok().flatten()
+        } else {
+            self.access_token()?
+        };
+        Ok(match user_token {
+            Some(token) => client.with_user_token(token),
+            None => client,
         })
     }
 }

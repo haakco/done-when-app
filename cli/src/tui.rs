@@ -126,8 +126,8 @@ fn counter_progress(
     item: &ItemReport,
 ) -> CliResult<Option<String>> {
     let resolved = ops::resolve(ctx, reference)?;
-    let app = ctx.app()?;
-    let Some(story) = ops::read_forecast_story(&resolved.link(&app))? else {
+    let client = ctx.items_client()?;
+    let Some(story) = ops::read_forecast_story(&resolved.link(&client))? else {
         return Ok(None);
     };
     let latest = story

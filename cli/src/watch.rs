@@ -5,8 +5,7 @@
 use std::time::{Duration, Instant};
 
 use custd_sdk::{
-    ApiError, AppForecastStoryObservation, AppItemRead, AppReadOptions, Conditional, Error,
-    MeasurementForecastRun,
+    AppForecastStoryObservation, AppItemRead, AppReadOptions, Conditional, MeasurementForecastRun,
 };
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -109,8 +108,8 @@ impl Poller {
     }
 
     fn refresh(&mut self, ctx: &Context, item: &Resolved, model: &mut WatchModel) -> CliResult<()> {
-        let app = ctx.app()?;
-        let link = item.link(&app);
+        let client = ctx.items_client()?;
+        let link = item.link(&client);
         if let Conditional::Modified { etag, value } = link.read(&since(&self.item_etag))? {
             self.item_etag = etag;
             model.apply_item(&value);
@@ -148,10 +147,10 @@ fn since(etag: &Option<String>) -> AppReadOptions {
 }
 
 /// No forecast or story yet is an empty state, not an error.
-fn empty_when_missing<T>(result: custd_sdk::Result<T>) -> CliResult<Option<T>> {
+fn empty_when_missing<T>(result: done_when_client::ClientResult<T>) -> CliResult<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(Error::Api(ApiError { status: 404, .. })) => Ok(None),
+        Err(error) if error.http_status() == Some(404) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
