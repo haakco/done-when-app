@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
+import {
+  useChannel,
+  type CustdChannelStatus,
+  type UseChannelOptions,
+} from "@haakco/custd-react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  DEFAULT_SHARED_POLL_MS,
   MeetingApiError,
+  MeetingHudApiClient,
   clearNoteDraft,
   createBrowserMeetingClient,
   enqueuePendingOp,
@@ -73,10 +80,12 @@ function HudRunWorkspace({
   runId,
   snapshot,
   client,
+  channelStatus,
 }: {
   readonly runId: string;
   readonly snapshot: RunSnapshotDto;
-  readonly client: ReturnType<typeof createBrowserMeetingClient>;
+  readonly client: MeetingHudApiClient;
+  readonly channelStatus: CustdChannelStatus;
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -632,6 +641,7 @@ function HudRunWorkspace({
     isOffline,
     isSaving,
     pendingCount,
+    channelStatus,
   });
 
   return (
@@ -663,10 +673,35 @@ function HudRunWorkspace({
   );
 }
 
-export function MeetingHudPage() {
+export interface MeetingHudPageProps {
+  readonly watchChannel?: UseChannelOptions<RunSnapshotDto>["watchChannel"];
+  readonly client?: MeetingHudApiClient;
+}
+
+export function MeetingHudPage({
+  watchChannel,
+  client: providedClient,
+}: MeetingHudPageProps = {}) {
   const { runId } = useParams<{ runId: string }>();
-  const client = useMemo(() => createBrowserMeetingClient(), []);
+  const queryClient = useQueryClient();
+  const client = useMemo(
+    () => providedClient ?? createBrowserMeetingClient(),
+    [providedClient],
+  );
   const query = useMeetingRun(client, runId);
+  const channel = useChannel<RunSnapshotDto>(runId ? `run.${runId}` : null, {
+    load: async () => {
+      const snapshot = await client.getRun(runId ?? "");
+      queryClient.setQueryData(meetingQueryKeys.run(runId ?? ""), snapshot);
+      return snapshot;
+    },
+    getGrant: async () => {
+      const grant = await client.createRunRealtimeGrant(runId ?? "");
+      return { token: grant.token, expiresAt: grant.expiresAt };
+    },
+    pollIntervalMs: DEFAULT_SHARED_POLL_MS,
+    ...(watchChannel ? { watchChannel } : {}),
+  });
 
   if (!runId) {
     return (
@@ -736,6 +771,7 @@ export function MeetingHudPage() {
       runId={runId}
       snapshot={query.data}
       client={client}
+      channelStatus={channel.status}
     />
   );
 }

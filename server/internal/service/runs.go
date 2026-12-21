@@ -103,7 +103,12 @@ func (s *Service) CreateRun(ctx context.Context, owner model.Owner, input Create
 			CreatedAt: now,
 		},
 	}
-	return s.repo.CreateRun(ctx, owner, params)
+	run, events, err := s.repo.CreateRun(ctx, owner, params)
+	if err != nil {
+		return model.MeetingRun{}, nil, err
+	}
+	s.publishRunChange(ctx, run.ID, run.ChangeSeq)
+	return run, events, nil
 }
 
 func validateCreateRunInput(owner model.Owner, input CreateRunInput) error {
@@ -183,12 +188,17 @@ func (s *Service) UpdateBounds(ctx context.Context, owner model.Owner, input Upd
 	if input.StartedAt.IsZero() {
 		return model.MeetingRun{}, fmt.Errorf("%w: startedAt is required", model.ErrInvalidInput)
 	}
-	return s.repo.UpdateRunBounds(ctx, owner, UpdateBoundsParams{
+	run, err := s.repo.UpdateRunBounds(ctx, owner, UpdateBoundsParams{
 		RunID:           strings.TrimSpace(input.RunID),
 		StartedAt:       input.StartedAt.UTC(),
 		DurationMinutes: input.DurationMinutes,
 		Now:             s.ServerTime(),
 	})
+	if err != nil {
+		return model.MeetingRun{}, err
+	}
+	s.publishRunChange(ctx, run.ID, run.ChangeSeq)
+	return run, nil
 }
 
 // AppendEvents appends timing events atomically with server-assigned monotonic seqs.
@@ -210,7 +220,13 @@ func (s *Service) AppendEvents(ctx context.Context, owner model.Owner, runID str
 		}
 		items = append(items, item)
 	}
-	return s.repo.AppendEvents(ctx, owner, strings.TrimSpace(runID), items, s.ServerTime())
+	trimmedRunID := strings.TrimSpace(runID)
+	events, changeSeq, err := s.repo.AppendEvents(ctx, owner, trimmedRunID, items, s.ServerTime())
+	if err != nil {
+		return nil, 0, err
+	}
+	s.publishRunChange(ctx, trimmedRunID, changeSeq)
+	return events, changeSeq, nil
 }
 
 func validateEventInput(ev AppendEventInput) (EventBatchItem, error) {
@@ -267,15 +283,21 @@ func (s *Service) UpsertNote(ctx context.Context, owner model.Owner, input Upser
 			path = &trimmed
 		}
 	}
-	return s.repo.UpsertNote(ctx, owner, UpsertNoteParams{
+	trimmedRunID := strings.TrimSpace(input.RunID)
+	note, changeSeq, err := s.repo.UpsertNote(ctx, owner, UpsertNoteParams{
 		ID:       strings.TrimSpace(input.NoteID),
-		RunID:    strings.TrimSpace(input.RunID),
+		RunID:    trimmedRunID,
 		Path:     path,
 		Kind:     input.Kind,
 		Body:     input.Body,
 		Revision: input.Revision,
 		Now:      s.ServerTime(),
 	})
+	if err != nil {
+		return model.RunNote{}, 0, err
+	}
+	s.publishRunChange(ctx, trimmedRunID, changeSeq)
+	return note, changeSeq, nil
 }
 
 func isValidNoteKind(kind string) bool {
@@ -298,12 +320,18 @@ func (s *Service) UpsertRollCall(ctx context.Context, owner model.Owner, input U
 	if input.Revision < 1 {
 		return model.RunRollCall{}, 0, fmt.Errorf("%w: revision must be >= 1", model.ErrInvalidInput)
 	}
-	return s.repo.UpsertRollCall(ctx, owner, UpsertRollCallParams{
-		RunID:    strings.TrimSpace(input.RunID),
+	trimmedRunID := strings.TrimSpace(input.RunID)
+	rc, changeSeq, err := s.repo.UpsertRollCall(ctx, owner, UpsertRollCallParams{
+		RunID:    trimmedRunID,
 		Data:     normalizeRollCall(input.Data),
 		Revision: input.Revision,
 		Now:      s.ServerTime(),
 	})
+	if err != nil {
+		return model.RunRollCall{}, 0, err
+	}
+	s.publishRunChange(ctx, trimmedRunID, changeSeq)
+	return rc, changeSeq, nil
 }
 
 func normalizeRollCall(d model.RollCallData) model.RollCallData {
@@ -338,7 +366,13 @@ func (s *Service) UpdateRatings(ctx context.Context, owner model.Owner, runID st
 		}
 		cleaned = append(cleaned, item)
 	}
-	return s.repo.UpdateRatings(ctx, owner, strings.TrimSpace(runID), cleaned, s.ServerTime())
+	trimmedRunID := strings.TrimSpace(runID)
+	ratings, changeSeq, err := s.repo.UpdateRatings(ctx, owner, trimmedRunID, cleaned, s.ServerTime())
+	if err != nil {
+		return nil, 0, err
+	}
+	s.publishRunChange(ctx, trimmedRunID, changeSeq)
+	return ratings, changeSeq, nil
 }
 
 func validateRatingUpdate(u model.RatingUpdate) (model.RatingUpdate, error) {
@@ -375,12 +409,19 @@ func (s *Service) FinishRun(ctx context.Context, owner model.Owner, input Finish
 	if summary.ActualDurationSeconds < 0 {
 		return model.MeetingRun{}, false, fmt.Errorf("%w: actualDurationSeconds cannot be negative", model.ErrInvalidInput)
 	}
-	return s.repo.FinishRun(ctx, owner, FinishRunParams{
+	run, didComplete, err := s.repo.FinishRun(ctx, owner, FinishRunParams{
 		RunID:       strings.TrimSpace(input.RunID),
 		CompletedAt: completedAt,
 		Summary:     summary,
 		Now:         now,
 	})
+	if err != nil {
+		return model.MeetingRun{}, false, err
+	}
+	if didComplete {
+		s.publishRunChange(ctx, run.ID, run.ChangeSeq)
+	}
+	return run, didComplete, nil
 }
 
 func normalizeFinishSummary(s model.FinishSummary) model.FinishSummary {
@@ -409,6 +450,24 @@ func (s *Service) CreateShareLink(ctx context.Context, owner model.Owner, runID 
 		return "", err
 	}
 	return token, nil
+}
+
+// CreateRunRealtimeGrant verifies owner access to runID and mints a listen-only realtime grant.
+func (s *Service) CreateRunRealtimeGrant(ctx context.Context, owner model.Owner, runID string) (model.RealtimeGrant, error) {
+	snap, err := s.GetRun(ctx, owner, runID, 0)
+	if err != nil {
+		return model.RealtimeGrant{}, err
+	}
+	return s.publisher.CreateRunGrant(ctx, snap.Run.ID)
+}
+
+// CreateSharedRunRealtimeGrant verifies a read-only share token and mints a listen-only realtime grant.
+func (s *Service) CreateSharedRunRealtimeGrant(ctx context.Context, shareToken string) (model.RealtimeGrant, error) {
+	snap, err := s.GetRunByShareToken(ctx, shareToken, 0)
+	if err != nil {
+		return model.RealtimeGrant{}, err
+	}
+	return s.publisher.CreateRunGrant(ctx, snap.Run.ID)
 }
 
 // DeleteRun removes a run and all dependent records in one transaction.

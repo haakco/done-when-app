@@ -1,4 +1,4 @@
-import { APP_MEETING_STATUSES, type AppItemRead } from "@haakco/custd-sdk/browser";
+import type { AppItemRead } from "@haakco/custd-sdk/browser";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router";
@@ -11,17 +11,14 @@ import { Progress } from "../components/Progress";
 import { ItemHeader } from "../components/ItemHeader";
 import { StatusBadge } from "../components/StatusBadge";
 import { explainError, isGone, type DashboardEntry, type DoneWhenData, type ItemAccess } from "../data";
-import { dashboardOf, meetingOf, modelOf, projectOf, useCounter, useItemRead, useModelRun } from "../data/live";
+import { dashboardOf, modelOf, projectOf, useCounter, useItemRead, useModelRun } from "../data/live";
 import { itemKindOf, itemNameOf } from "../data/mappers";
-import { MeetingStatus } from "./MeetingView";
 import { modelOutputs } from "./ModelView";
 import { dashboardWorkbook } from "../lib/exports";
 import { counterSummary, modelHeadline, projectSummary } from "../lib/forecast-text";
 import { recentItems, savedShareToken } from "../lib/device";
 import { sharePath, tokenFromPaste } from "../lib/links";
 import { formatDate } from "../lib/dates";
-import { meetingLine } from "../lib/meeting";
-import { useNow } from "../lib/use-now";
 import type { ItemViewProps } from "./view-props";
 
 export function DashboardView({ data, access, read, live, showOwnerTools, ownerRoute, tv }: ItemViewProps) {
@@ -93,11 +90,11 @@ function EntryCard({ data, access, entry, owner }: EntryProps) {
     const kind = itemKindOf(read.data);
     kindLabel = { plan: "Plan", project: "Project estimate", model: "Model", meeting: "Meeting", counter: "Counter", dashboard: "Dashboard" }[kind];
     const token = entry.shareToken ?? savedShareToken(entry.itemUuid);
-    detailPath = token ? sharePath(kind, token) : null;
+    detailPath = token && kind !== "meeting" ? sharePath(kind, token) : null;
     if (kind === "plan") body = <PlanEntry data={data} access={access} read={read.data} />;
     else if (kind === "project") body = <ProjectEntry read={read.data} />;
     else if (kind === "model") body = <ModelEntry access={access} read={read.data} item={entry.itemUuid} />;
-    else if (kind === "meeting") body = <MeetingEntry read={read.data} />;
+    else if (kind === "meeting") body = <LegacyMeetingEntry />;
     else body = <CounterEntry access={access} read={read.data} item={entry.itemUuid} />;
   }
   return (
@@ -198,17 +195,11 @@ function ModelEntry({ access, read, item }: { access: ItemAccess; read: AppItemR
   );
 }
 
-function MeetingEntry({ read }: { read: AppItemRead }) {
-  const { meeting } = meetingOf(read);
-  const running = meeting.status === APP_MEETING_STATUSES.running;
-  const now = useNow(running);
-  const line = meetingLine(meeting, now);
+function LegacyMeetingEntry() {
   return (
-    <>
-      <MeetingStatus meeting={meeting} />
-      <p className="entry__headline numeric">{line.headline}</p>
-      {line.detail ? <p className="small">{line.detail}</p> : null}
-    </>
+    <p className="small muted">
+      Open <Link to="/meet">Meetings</Link> to run timed agendas in the Meeting HUD.
+    </p>
   );
 }
 

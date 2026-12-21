@@ -446,3 +446,41 @@
 .meeting-paper .badge {
   margin-bottom: 0;
 }
+
+.meeting-quick-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-3);
+}
+
+.meeting-quick-fieldset legend {
+  font-weight: 700;
+  margin-bottom: var(--space-2);
+}
+
+.meeting-quick-blocks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.meeting-quick-block-actions {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: var(--space-1);
+}
+
+.meeting-quick-block-error {
+  grid-column: 1 / -1;
+}
+
+.meeting-example-hud .hud-root,
+.meeting-example-hud .hud-shell {
+  min-height: auto;
+}
+
+.meeting-example-hud .hud-shell {
+  border: var(--hud-rule);
+}

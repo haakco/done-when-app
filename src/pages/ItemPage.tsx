@@ -11,12 +11,11 @@ import { ownerAccessFromHash } from "../lib/links";
 import { useTvMode } from "../lib/use-motion";
 import { CounterView } from "./CounterView";
 import { DashboardView } from "./DashboardView";
-import { MeetingView } from "./MeetingView";
 import { ModelEmbed, ModelView } from "./ModelView";
 import { PlanView } from "./PlanView";
 import { ProjectView } from "./ProjectView";
 
-/** `/c/<share token>`, `/p/…`, `/m/…`, `/meet/…`, `/d/…`: the read-only page. */
+/** `/c/<share token>`, `/p/…`, `/m/…`, `/d/…`: the read-only page. */
 export function SharePage() {
   const { token = "" } = useParams();
   return <WithData>{({ data }) => <ItemPage data={data} access={token} route="share" />}</WithData>;
@@ -87,6 +86,8 @@ function ItemPage({ data, access, route }: ItemPageProps) {
   if (kind === "dashboard") return <DashboardView {...view} />;
   if (kind === "project") return <ProjectView {...view} />;
   if (kind === "model") return <ModelView {...view} />;
-  if (kind === "meeting") return <MeetingView {...view} />;
+  if (kind === "meeting") {
+    return <ItemFailed error={new AppItemError(404, APP_ITEM_ERROR_CODES.notFound)} what="meeting" />;
+  }
   return <CounterView {...view} />;
 }

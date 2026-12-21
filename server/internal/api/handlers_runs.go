@@ -240,6 +240,38 @@ func (s *Server) handleCreateShareLink(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleCreateRunRealtimeGrant(w http.ResponseWriter, r *http.Request) {
+	owner, ok := ownerOrFail(w, r)
+	if !ok {
+		return
+	}
+	grant, err := s.svc.CreateRunRealtimeGrant(r.Context(), owner, r.PathValue("id"))
+	if err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, RealtimeGrantResponse{
+		Channel:    grant.Channel,
+		Token:      grant.Token,
+		ExpiresAt:  grant.ExpiresAt,
+		ServerTime: s.svc.ServerTime(),
+	})
+}
+
+func (s *Server) handleCreateSharedRunRealtimeGrant(w http.ResponseWriter, r *http.Request) {
+	grant, err := s.svc.CreateSharedRunRealtimeGrant(r.Context(), r.PathValue("token"))
+	if err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, RealtimeGrantResponse{
+		Channel:    grant.Channel,
+		Token:      grant.Token,
+		ExpiresAt:  grant.ExpiresAt,
+		ServerTime: s.svc.ServerTime(),
+	})
+}
+
 func (s *Server) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
 	owner, ok := ownerOrFail(w, r)
 	if !ok {

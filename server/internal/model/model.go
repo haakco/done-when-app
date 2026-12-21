@@ -181,3 +181,10 @@ type ClaimResult struct {
 	MovedRuns            int `json:"movedRuns"`
 	UpdatedSessionState  bool `json:"updatedSessionState"`
 }
+
+// RealtimeGrant is a short-lived listen-only token scoped to one run channel.
+type RealtimeGrant struct {
+	Channel   string    `json:"channel"`
+	Token     string    `json:"token"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}

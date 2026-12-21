@@ -5,8 +5,7 @@ import { APP_ITEM_ERROR_CODES, APP_MODEL_ERROR_CODES, APP_MODEL_QUANTITY_KINDS, 
 import { formatDate } from "../lib/dates";
 import type { DashboardRow } from "../lib/exports";
 import { counterSummary, modelHeadline, projectSummary } from "../lib/forecast-text";
-import { meetingLine } from "../lib/meeting";
-import { itemKindOf, toCounter, toMeeting, toModel, toProject } from "./mappers";
+import { itemKindOf, toCounter, toModel, toProject } from "./mappers";
 import { explainError } from "./source";
 
 function dataOf<T>(read: AppConditionalRead<T>): T {
@@ -44,9 +43,14 @@ export async function dashboardRow(items: AppItemsClient, access: AppItemAccess,
       return { name: project.name, kind, status: project.status, headline: summary.headline, detail: summary.detail ?? "", updatedAt };
     }
     if (kind === "meeting") {
-      const { meeting } = toMeeting(read);
-      const line = meetingLine(meeting, Date.now());
-      return { name: meeting.name, kind, status: meeting.status, headline: line.headline, detail: line.detail ?? "", updatedAt };
+      return {
+        name: read.meeting?.name || "Meeting",
+        kind,
+        status: "legacy",
+        headline: "Legacy block meeting",
+        detail: "Use /meet for the Meeting HUD.",
+        updatedAt,
+      };
     }
     if (kind === "model") {
       const model = toModel(read);

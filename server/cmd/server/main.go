@@ -14,6 +14,7 @@ import (
 	"github.com/haakco/done-when-app/server/internal/api"
 	"github.com/haakco/done-when-app/server/internal/auth"
 	"github.com/haakco/done-when-app/server/internal/config"
+	"github.com/haakco/done-when-app/server/internal/realtime"
 	"github.com/haakco/done-when-app/server/internal/service"
 	"github.com/haakco/done-when-app/server/internal/store"
 	"github.com/haakco/done-when-app/server/migrations"
@@ -94,8 +95,14 @@ func runServe(cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	publisher, closePublisher, err := buildPublisher(cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer closePublisher()
+
 	repo := store.New(pool)
-	svc := service.New(repo, nil)
+	svc := service.New(repo, nil, service.WithPublisher(publisher), service.WithLogger(logger))
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           api.NewServer(svc, auth.NewMiddleware(verifier), repo, logger).Handler(),
@@ -105,6 +112,32 @@ func runServe(cfg config.Config, logger *slog.Logger) error {
 		IdleTimeout:       60 * time.Second,
 	}
 	return serveGracefully(rootCtx, httpServer, logger)
+}
+
+func buildPublisher(cfg config.Config, logger *slog.Logger) (realtime.Publisher, func(), error) {
+	if !cfg.RealtimeEnabled() {
+		if cfg.RealtimePartiallyConfigured() {
+			logger.Warn("realtime_partially_configured",
+				"has_api_url", cfg.RealtimeAPIURL != "",
+				"has_app_slug", cfg.RealtimeAppSlug != "",
+				"has_token", cfg.RealtimeToken != "",
+			)
+		}
+		return realtime.NoopPublisher{}, func() {}, nil
+	}
+	pub, err := realtime.NewCustdPublisher(cfg.RealtimeAPIURL, cfg.RealtimeAppSlug, cfg.RealtimeToken)
+	if err != nil {
+		return nil, nil, err
+	}
+	logger.Info("realtime_enabled", "app_slug", cfg.RealtimeAppSlug)
+	cleanup := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := pub.Close(ctx); err != nil {
+			logger.Warn("realtime_close_failed", "err", err)
+		}
+	}
+	return pub, cleanup, nil
 }
 
 func buildVerifier(cfg config.Config) (*auth.MultiAudienceVerifier, error) {

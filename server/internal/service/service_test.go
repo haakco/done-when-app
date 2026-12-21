@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,26 +11,28 @@ import (
 )
 
 type fakeRepo struct {
-	types    map[string]model.MeetingType
-	runs     map[string]model.MeetingRun
-	events   map[string][]model.TimingEvent
-	notes    map[string]model.RunNote
-	rollCall map[string]model.RunRollCall
-	ratings  map[string][]model.RunRating
-	latest   map[string]*string
-	shares   map[string]string
+	types     map[string]model.MeetingType
+	runs      map[string]model.MeetingRun
+	runOwners map[string]model.Owner
+	events    map[string][]model.TimingEvent
+	notes     map[string]model.RunNote
+	rollCall  map[string]model.RunRollCall
+	ratings   map[string][]model.RunRating
+	latest    map[string]*string
+	shares    map[string]string
 }
 
 func newFakeRepo() *fakeRepo {
 	return &fakeRepo{
-		types:    map[string]model.MeetingType{},
-		runs:     map[string]model.MeetingRun{},
-		events:   map[string][]model.TimingEvent{},
-		notes:    map[string]model.RunNote{},
-		rollCall: map[string]model.RunRollCall{},
-		ratings:  map[string][]model.RunRating{},
-		latest:   map[string]*string{},
-		shares:   map[string]string{},
+		types:     map[string]model.MeetingType{},
+		runs:      map[string]model.MeetingRun{},
+		runOwners: map[string]model.Owner{},
+		events:    map[string][]model.TimingEvent{},
+		notes:     map[string]model.RunNote{},
+		rollCall:  map[string]model.RunRollCall{},
+		ratings:   map[string][]model.RunRating{},
+		latest:    map[string]*string{},
+		shares:    map[string]string{},
 	}
 }
 
@@ -88,15 +91,19 @@ func (f *fakeRepo) CreateRun(_ context.Context, o model.Owner, p CreateRunParams
 		return existing, f.events[p.Run.ID], nil
 	}
 	f.runs[p.Run.ID] = p.Run
+	f.runOwners[p.Run.ID] = o
 	f.events[p.Run.ID] = []model.TimingEvent{p.InitialEvent}
 	id := p.Run.ID
 	f.latest[ownerKey(o)] = &id
 	return p.Run, []model.TimingEvent{p.InitialEvent}, nil
 }
 
-func (f *fakeRepo) GetRunSnapshot(_ context.Context, _ model.Owner, runID string, sinceSeq int64) (model.RunSnapshot, error) {
+func (f *fakeRepo) GetRunSnapshot(_ context.Context, o model.Owner, runID string, sinceSeq int64) (model.RunSnapshot, error) {
 	run, ok := f.runs[runID]
 	if !ok {
+		return model.RunSnapshot{}, model.ErrNotFound
+	}
+	if o.Kind != "" && f.runOwners[runID] != o {
 		return model.RunSnapshot{}, model.ErrNotFound
 	}
 	evs := []model.TimingEvent{}
@@ -255,6 +262,7 @@ func (f *fakeRepo) DeleteRun(_ context.Context, o model.Owner, runID string, _ t
 	if l := f.latest[ownerKey(o)]; l != nil && *l == runID {
 		f.latest[ownerKey(o)] = nil
 	}
+	delete(f.runOwners, runID)
 	return nil
 }
 
@@ -400,5 +408,175 @@ func TestServiceInvariants(t *testing.T) {
 	libAfter, err := svc.GetLibrary(ctx, owner)
 	if err != nil || libAfter.LatestRunID != nil || libAfter.Current != nil {
 		t.Fatalf("expected nil latest run after delete: %+v err=%v", libAfter, err)
+	}
+}
+
+type publishedChange struct {
+	runID    string
+	revision int64
+}
+
+type recordingPublisher struct {
+	mu         sync.Mutex
+	changes    []publishedChange
+	grantCalls []string
+	pubErr     error
+	grantResp  model.RealtimeGrant
+	grantErr   error
+}
+
+func (p *recordingPublisher) PublishRunChange(_ context.Context, runID string, revision int64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.changes = append(p.changes, publishedChange{runID: runID, revision: revision})
+	return p.pubErr
+}
+
+func (p *recordingPublisher) CreateRunGrant(_ context.Context, runID string) (model.RealtimeGrant, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.grantCalls = append(p.grantCalls, runID)
+	if p.grantErr != nil {
+		return model.RealtimeGrant{}, p.grantErr
+	}
+	return p.grantResp, nil
+}
+
+func exerciseAllRunWrites(t *testing.T, svc *Service, owner model.Owner, clock time.Time, runID string) {
+	t.Helper()
+	ctx := t.Context()
+	yamlDoc := "title: Weekly Sync\ndurationMinutes: 30\n"
+	if _, _, err := svc.CreateRun(ctx, owner, CreateRunInput{
+		ID: runID, TemplateID: "weekly", ResolvedTemplateYAML: yamlDoc,
+		StartedAt: clock, DurationMinutes: 30, InitialEventID: runID + "-e1", InitialPath: "sync/open",
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if _, err := svc.UpdateBounds(ctx, owner, UpdateBoundsInput{
+		RunID: runID, StartedAt: clock.Add(-time.Minute), DurationMinutes: 45,
+	}); err != nil {
+		t.Fatalf("UpdateBounds: %v", err)
+	}
+	if _, _, err := svc.AppendEvents(ctx, owner, runID, []AppendEventInput{
+		{ID: runID + "-e2", Path: "sync/open", EventType: model.EventCompleted, Timestamp: clock.Add(time.Minute)},
+	}); err != nil {
+		t.Fatalf("AppendEvents: %v", err)
+	}
+	if _, _, err := svc.UpsertNote(ctx, owner, UpsertNoteInput{
+		RunID: runID, NoteID: runID + "-n1", Kind: model.NoteKindMeeting, Body: "notes", Revision: 1,
+	}); err != nil {
+		t.Fatalf("UpsertNote: %v", err)
+	}
+	if _, _, err := svc.UpsertRollCall(ctx, owner, UpsertRollCallInput{
+		RunID: runID, Data: model.RollCallData{Original: []string{"Alex"}, Present: []string{"Alex"}, Additional: []string{}}, Revision: 1,
+	}); err != nil {
+		t.Fatalf("UpsertRollCall: %v", err)
+	}
+	score := 8
+	if _, _, err := svc.UpdateRatings(ctx, owner, runID, []model.RatingUpdate{
+		{Path: "close/rate", Participant: "Alex", Score: &score},
+	}); err != nil {
+		t.Fatalf("UpdateRatings: %v", err)
+	}
+	if _, didComplete, err := svc.FinishRun(ctx, owner, FinishRunInput{
+		RunID: runID, Summary: model.FinishSummary{ActualDurationSeconds: 1200},
+	}); err != nil || !didComplete {
+		t.Fatalf("FinishRun: didComplete=%v err=%v", didComplete, err)
+	}
+	if _, didCompleteAgain, err := svc.FinishRun(ctx, owner, FinishRunInput{RunID: runID}); err != nil || didCompleteAgain {
+		t.Fatalf("repeat FinishRun: didComplete=%v err=%v", didCompleteAgain, err)
+	}
+}
+
+func TestRealtimePublishAllWritesAndStrictRevisions(t *testing.T) {
+	clock := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	repo := newFakeRepo()
+	pub := &recordingPublisher{}
+	svc := New(repo, func() time.Time { return clock }, WithPublisher(pub))
+	owner := model.Owner{Kind: model.OwnerKindAccount, ID: "https://issuer|owner-a"}
+
+	exerciseAllRunWrites(t, svc, owner, clock, "run-rt-1")
+
+	if len(pub.changes) != 7 {
+		t.Fatalf("published %d changes, want 7 (repeat finish must not publish): %+v", len(pub.changes), pub.changes)
+	}
+	var prev int64
+	for i, ch := range pub.changes {
+		if ch.runID != "run-rt-1" {
+			t.Fatalf("change[%d].runID = %q, want run-rt-1", i, ch.runID)
+		}
+		if ch.revision <= prev {
+			t.Fatalf("change[%d].revision = %d, want strictly > %d (%+v)", i, ch.revision, prev, pub.changes)
+		}
+		prev = ch.revision
+	}
+}
+
+func TestRealtimePublishFailureDoesNotFailWrites(t *testing.T) {
+	clock := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	repo := newFakeRepo()
+	pub := &recordingPublisher{pubErr: errors.New("realtime down")}
+	svc := New(repo, func() time.Time { return clock }, WithPublisher(pub))
+	owner := model.Owner{Kind: model.OwnerKindAccount, ID: "https://issuer|owner-a"}
+
+	exerciseAllRunWrites(t, svc, owner, clock, "run-rt-fail")
+
+	snap, err := svc.GetRun(t.Context(), owner, "run-rt-fail", 0)
+	if err != nil {
+		t.Fatalf("GetRun after failing publishes: %v", err)
+	}
+	if snap.Run.CompletedAt == nil || snap.Run.ChangeSeq != 7 {
+		t.Fatalf("expected all writes persisted despite publish errors: %+v", snap.Run)
+	}
+	if len(pub.changes) != 7 {
+		t.Fatalf("expected 7 publish attempts, got %d", len(pub.changes))
+	}
+}
+
+func TestRealtimeGrantAuthorization(t *testing.T) {
+	clock := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	repo := newFakeRepo()
+	wantGrant := model.RealtimeGrant{
+		Channel:   "run.run-auth",
+		Token:     "grant-tok-1",
+		ExpiresAt: clock.Add(5 * time.Minute),
+	}
+	pub := &recordingPublisher{grantResp: wantGrant}
+	svc := New(repo, func() time.Time { return clock }, WithPublisher(pub))
+	ownerA := model.Owner{Kind: model.OwnerKindAccount, ID: "https://issuer|owner-a"}
+	ownerB := model.Owner{Kind: model.OwnerKindAccount, ID: "https://issuer|owner-b"}
+	ctx := t.Context()
+
+	if _, _, err := svc.CreateRun(ctx, ownerA, CreateRunInput{
+		ID: "run-auth", TemplateID: "weekly", ResolvedTemplateYAML: "title: Weekly\n",
+		StartedAt: clock, DurationMinutes: 30, InitialEventID: "ev-a", InitialPath: "open",
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	shareToken, err := svc.CreateShareLink(ctx, ownerA, "run-auth")
+	if err != nil {
+		t.Fatalf("CreateShareLink: %v", err)
+	}
+
+	if _, err := svc.CreateRunRealtimeGrant(ctx, ownerB, "run-auth"); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("owner B err = %v, want ErrNotFound", err)
+	}
+	if _, err := svc.CreateSharedRunRealtimeGrant(ctx, "invalid-share-token-value"); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("invalid share token err = %v, want ErrNotFound", err)
+	}
+	if len(pub.grantCalls) != 0 {
+		t.Fatalf("unauthorized callers invoked CreateRunGrant: %+v", pub.grantCalls)
+	}
+
+	gotOwner, err := svc.CreateRunRealtimeGrant(ctx, ownerA, "run-auth")
+	if err != nil || gotOwner != wantGrant {
+		t.Fatalf("owner A grant = %+v err=%v", gotOwner, err)
+	}
+	gotShare, err := svc.CreateSharedRunRealtimeGrant(ctx, shareToken)
+	if err != nil || gotShare != wantGrant {
+		t.Fatalf("share grant = %+v err=%v", gotShare, err)
+	}
+	if len(pub.grantCalls) != 2 {
+		t.Fatalf("expected 2 authorized grant calls, got %d", len(pub.grantCalls))
 	}
 }

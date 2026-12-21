@@ -8,7 +8,6 @@ import {
   type AppAlertSubscription,
   type AppAlertWebhookCreated,
   APP_ITEM_KINDS,
-  APP_MEETING_ERROR_CODES,
   AppItemError,
   type AppItemRead,
   type AppItemRunPage,
@@ -18,7 +17,6 @@ import {
   type AppPlanUpdate,
   type AppItemsClient,
   type AppMeasurementBulkResponse,
-  type AppMeetingMinutesUpdate,
   type AppModelRunRequest,
   type AppModelVersionCreateRequest,
 } from "@haakco/custd-sdk/browser";
@@ -26,7 +24,7 @@ import { rememberShareToken } from "../lib/device";
 import { tokenFromPaste } from "../lib/links";
 import type { DashboardRow } from "../lib/exports";
 import { dashboardRow } from "./dashboard-export";
-import { itemKindOf, counterCreateRequest, meetingCreateRequest, modelCreateRequest, projectCreateRequest } from "./mappers";
+import { itemKindOf, counterCreateRequest, modelCreateRequest, projectCreateRequest } from "./mappers";
 import type {
   CounterDraft,
   CreatedItem,
@@ -39,7 +37,6 @@ import type {
   ItemAccess,
   Measurement,
   MeasurementsAdded,
-  MeetingDraft,
   ModelDraft,
   MyItem,
   ProjectDraft,
@@ -93,13 +90,6 @@ export type DoneWhenData = {
   saveModelVersion(owner: ItemAccess, request: AppModelVersionCreateRequest): Promise<void>;
   /** Runs the latest version and stores the run every viewer sees. */
   runModel(owner: ItemAccess, request: Omit<AppModelRunRequest, "seed">): Promise<void>;
-
-  createMeeting(draft: MeetingDraft): Promise<CreatedItem>;
-  startMeeting(owner: ItemAccess): Promise<void>;
-  /** Finishes `blockUuid`, the block on now; a repeat is a no-op, a stale block a 409 the caller can ignore. */
-  advanceMeeting(owner: ItemAccess, blockUuid: string): Promise<void>;
-  endMeeting(owner: ItemAccess): Promise<void>;
-  updateMeetingMinutes(owner: ItemAccess, update: AppMeetingMinutesUpdate): Promise<AppItemRead>;
 
   readPlanPart(pasted: string): Promise<{ item: AppItemRead; token: string }>;
   createPlan(name: string): Promise<CreatedItem>;
@@ -259,20 +249,6 @@ export function createDoneWhenData(items: AppItemsClient, trackModel?: (event: M
       trackModel?.(MODEL_EVENTS.run);
     },
 
-    async createMeeting(draft) {
-      return created("meeting", await items.createItem(meetingCreateRequest(draft)));
-    },
-    async startMeeting(owner) {
-      await items.startMeeting(owner);
-    },
-    async advanceMeeting(owner, blockUuid) {
-      await items.advanceMeeting(owner, { blockUuid });
-    },
-    async endMeeting(owner) {
-      await items.endMeeting(owner);
-    },
-    updateMeetingMinutes: (owner, update) => items.updateMeetingMinutes(owner, update),
-
     async readPlanPart(pasted) {
       const token = pastedToken(pasted);
       const read = await items.readItem(token);
@@ -399,11 +375,6 @@ export function explainError(error: unknown): string {
     if (error.status === 429) return "Too many requests just now. Wait a moment and try again.";
   }
   return "Something went wrong. Try again in a moment.";
-}
-
-/** Custd refused a meeting step because this page's view is behind; the live read catches up by itself. */
-export function isStaleMeetingStep(error: unknown): boolean {
-  return error instanceof AppItemError && error.code === APP_MEETING_ERROR_CODES.stepRefused;
 }
 
 /** The link is gone for good: expired, revoked or never existed. */

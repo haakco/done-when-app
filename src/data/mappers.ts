@@ -20,8 +20,6 @@ import type {
   ItemKind,
   ItemMeta,
   Measurement,
-  Meeting,
-  MeetingDraft,
   Model,
   ModelDraft,
   Project,
@@ -195,21 +193,6 @@ export function modelCreateRequest(draft: ModelDraft): AppItemCreateRequest {
       ...(draft.description ? { description: draft.description } : {}),
       ...(draft.quantities ? { quantities: draft.quantities } : {}),
     },
-  };
-}
-
-export function toMeeting(read: AppItemRead): Meeting {
-  if (!read.meeting) throw new Error("item has no meeting");
-  return { ...metaOf(read), meeting: read.meeting };
-}
-
-const MINUTE_MS = 60_000;
-
-export function meetingCreateRequest(draft: MeetingDraft): AppItemCreateRequest {
-  return {
-    kind: APP_ITEM_KINDS.meeting,
-    idleExpirySeconds: draft.expiresAfterSeconds,
-    meeting: { name: draft.name, blocks: draft.blocks.map((block) => ({ title: block.title, predictedMs: Math.round(block.minutes * MINUTE_MS) })) },
   };
 }
 

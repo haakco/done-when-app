@@ -3,6 +3,7 @@
  * Uses meeting-hud-core types and logic directly — no duplicated algorithms.
  */
 
+import type { CustdChannelStatus } from "@haakco/custd-react";
 import {
   checkableItems,
   formatDuration,
@@ -195,10 +196,14 @@ export function computeSyncStatus(options: {
   readonly isStale?: boolean;
   readonly isSaving?: boolean;
   readonly pendingCount: number;
+  readonly channelStatus?: CustdChannelStatus;
 }): SyncStatusState {
   if (options.isShareView) {
-    if (options.isOffline || options.isStale) {
+    if (options.isOffline || options.isStale || options.channelStatus === "error") {
       return { kind: "stale", label: "Stale — retrying" };
+    }
+    if (options.channelStatus === "live") {
+      return { kind: "live", label: "Live" };
     }
     return { kind: "polling", label: "Checking every few seconds" };
   }
@@ -213,6 +218,9 @@ export function computeSyncStatus(options: {
   }
   if (options.isSaving) {
     return { kind: "saving", label: "Saving…" };
+  }
+  if (options.channelStatus === "checking") {
+    return { kind: "polling", label: "Checking every few seconds" };
   }
   return { kind: "live", label: "Live" };
 }

@@ -1,198 +1,407 @@
-import { useMutation } from "@tanstack/react-query";
-import { useRef, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router";
-import { ExpiryField } from "../components/ExpiryField";
-import { Field } from "../components/Field";
-import { WriteError } from "../components/ItemStates";
-import { WithData } from "../components/WithData";
-import type { DoneWhenData, MeetingDraft } from "../data";
-import { sampleMeetingAgenda } from "../data/meeting-example";
-import { DEFAULT_EXPIRY_SECONDS } from "../lib/expiry";
-import { ownerPath } from "../lib/links";
-import { formatLength } from "../lib/meeting";
-import "../styles/meeting.css";
+import { type SubmitEvent, useMemo, useRef, useState } from "react";
+import { Link, useNavigate, useSearchParams } from "react-router";
+import {
+  createBrowserMeetingClient,
+  getOrMintOwnerToken,
+} from "../data/meeting-hud-api";
+import {
+  SAMPLE_MEETING_EXAMPLE_PARAM,
+  SAMPLE_MEETING_TITLE,
+  sampleMeetingAgenda,
+} from "../data/meeting-example";
+import {
+  buildQuickMeetingYaml,
+  parseMeetingYaml,
+} from "../lib/meeting-hud-core";
+import "../styles/meeting-paper.css";
 
-/** Custd's agenda limits. */
 const MAX_BLOCKS = 128;
-const MAX_TITLE_BYTES = 200;
 const MAX_MINUTES = 28 * 24 * 60;
 
-type Row = { id: number; title: string; minutes: string };
-type Move = "up" | "down";
-
-export function NewMeetingPage() {
-  const [params] = useSearchParams();
-  const sample = params.get("example") === "launch-review";
-  return (
-    <>
-      <h1>New meeting</h1>
-      <p className="lede">Plan the agenda with a time for each part. Run it live: saved time goes back to the blocks that remain, overruns reduce their time, and the history shows how it went.</p>
-      <WithData>{({ data }) => <MeetingForm data={data} sample={sample} />}</WithData>
-    </>
-  );
+interface BlockRow {
+  readonly id: number;
+  readonly title: string;
+  readonly minutes: string;
 }
 
-function minutesOf(row: Row): number {
-  const value = Number(row.minutes.replace(",", "."));
-  return row.minutes.trim() === "" || !Number.isFinite(value) ? Number.NaN : value;
+type MoveDirection = "up" | "down";
+
+function parseMinutes(raw: string): number {
+  const normalized = raw.replace(",", ".").trim();
+  if (normalized === "") return Number.NaN;
+  const value = Number(normalized);
+  return Number.isFinite(value) ? value : Number.NaN;
 }
 
-/** Plain words for the first thing wrong with a row, or null. */
-function rowError(row: Row): string | null {
-  if (new TextEncoder().encode(row.title.trim()).length > MAX_TITLE_BYTES) return "Use a shorter title.";
-  const minutes = minutesOf(row);
+function validateRow(row: BlockRow): string | null {
+  const minutes = parseMinutes(row.minutes);
   if (Number.isNaN(minutes)) return null;
   if (minutes < 1) return "At least 1 minute.";
   if (minutes > MAX_MINUTES) return "At most 28 days.";
   return null;
 }
 
-function MeetingForm({ data, sample }: { data: DoneWhenData; sample: boolean }) {
+function formatTotal(totalMinutes: number): string {
+  if (totalMinutes <= 0) return "0 min";
+  const rounded = Math.round(totalMinutes);
+  if (rounded < 60) return `${rounded} min`;
+  const hours = Math.floor(rounded / 60);
+  const mins = rounded % 60;
+  return mins === 0 ? `${hours}h` : `${hours}h ${mins}m`;
+}
+
+function createId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function NewMeetingPage() {
+  const [params] = useSearchParams();
   const navigate = useNavigate();
-  const [name, setName] = useState(sample ? "Launch review" : "");
-  const [rows, setRows] = useState<Row[]>(() => sample
-    ? sampleMeetingAgenda.map(({ title, minutes }, index) => ({ id: index + 1, title, minutes: String(minutes) }))
-    : [{ id: 1, title: "", minutes: "" }]);
-  const nextId = useRef(rows.length + 1);
-  const [expiry, setExpiry] = useState(DEFAULT_EXPIRY_SECONDS);
-  const [moved, setMoved] = useState("");
-  const controls = useRef(new Map<string, HTMLElement>());
-  const create = useMutation({
-    mutationFn: (draft: MeetingDraft) => data.createMeeting(draft),
-    onSuccess: (created) => navigate(ownerPath("meeting", created.ownerToken)),
-  });
-  const totalMs = rows.reduce((sum, row) => sum + (minutesOf(row) > 0 ? minutesOf(row) * 60_000 : 0), 0);
-  const focusLater = (key: string) => {
-    requestAnimationFrame(() => controls.current.get(key)?.focus());
-  };
-  const update = (id: number, change: Partial<Row>) => {
-    setRows((current) => current.map((row) => (row.id === id ? { ...row, ...change } : row)));
-  };
-  const add = () => {
-    const id = nextId.current++;
-    setRows((current) => [...current, { id, title: "", minutes: "" }]);
+  const isSample = params.get("example") === SAMPLE_MEETING_EXAMPLE_PARAM;
+  const client = useMemo(() => createBrowserMeetingClient(), []);
+
+  const [title, setTitle] = useState(isSample ? SAMPLE_MEETING_TITLE : "");
+  const [rows, setRows] = useState<BlockRow[]>(() =>
+    isSample
+      ? sampleMeetingAgenda.map((block, index) => ({
+          id: index + 1,
+          title: block.title,
+          minutes: String(block.minutes),
+        }))
+      : [
+          { id: 1, title: "Opening", minutes: "5" },
+          { id: 2, title: "Main topic", minutes: "15" },
+          { id: 3, title: "Wrap-up", minutes: "5" },
+        ],
+  );
+  const nextIdRef = useRef(rows.length + 1);
+  const controlsRef = useRef(new Map<string, HTMLElement>());
+  const [movedMessage, setMovedMessage] = useState("");
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const rowErrors = rows.map(validateRow);
+  const totalMinutes = rows.reduce((sum, row) => {
+    const mins = parseMinutes(row.minutes);
+    return sum + (mins > 0 ? mins : 0);
+  }, 0);
+
+  function focusLater(key: string): void {
+    requestAnimationFrame(() => {
+      controlsRef.current.get(key)?.focus();
+    });
+  }
+
+  function updateRow(id: number, patch: Partial<BlockRow>): void {
+    setRows((current) =>
+      current.map((row) => (row.id === id ? { ...row, ...patch } : row)),
+    );
+  }
+
+  function addBlock(): void {
+    const id = nextIdRef.current++;
+    setRows((current) => [...current, { id, title: "", minutes: "5" }]);
     focusLater(`title-${id}`);
-  };
-  const remove = (index: number) => {
-    const next = rows[index + 1] ?? rows[index - 1];
-    setRows((current) => current.filter((_, at) => at !== index));
-    setMoved(`Removed block ${index + 1}.`);
-    if (next) focusLater(`title-${next.id}`);
-  };
-  const move = (index: number, direction: Move) => {
+  }
+
+  function removeBlock(index: number): void {
+    const target = rows[index + 1] ?? rows[index - 1];
+    setRows((current) =>
+      current.length <= 1 ? current : current.filter((_, at) => at !== index),
+    );
+    setMovedMessage(`Removed block ${index + 1}.`);
+    if (target) focusLater(`title-${target.id}`);
+  }
+
+  function moveBlock(index: number, direction: MoveDirection): void {
     const to = direction === "up" ? index - 1 : index + 1;
     const row = rows[index];
     if (!row || to < 0 || to >= rows.length) return;
     setRows((current) => {
-      const reordered = [...current];
-      const [taken] = reordered.splice(index, 1);
-      if (taken) reordered.splice(to, 0, taken);
-      return reordered;
+      const next = [...current];
+      const [taken] = next.splice(index, 1);
+      if (taken) next.splice(to, 0, taken);
+      return next;
     });
-    setMoved(`Moved “${row.title.trim() || `block ${index + 1}`}” to position ${to + 1} of ${rows.length}.`);
-    // Keep focus on the same button, or its partner at either end of the list.
-    const atEnd = (direction === "up" && to === 0) || (direction === "down" && to === rows.length - 1);
-    focusLater(`${atEnd ? (direction === "up" ? "down" : "up") : direction}-${row.id}`);
-  };
-  const errors = rows.map(rowError);
-  const invalid = errors.some((error) => error !== null) || totalMs > MAX_MINUTES * 60_000;
+    setMovedMessage(
+      `Moved "${row.title.trim() || `block ${index + 1}`}" to position ${to + 1} of ${rows.length}.`,
+    );
+    const atEnd =
+      (direction === "up" && to === 0) ||
+      (direction === "down" && to === rows.length - 1);
+    focusLater(
+      `${atEnd ? (direction === "up" ? "down" : "up") : direction}-${row.id}`,
+    );
+  }
+
+  async function handleSubmit(event: SubmitEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    setSubmitError(null);
+
+    const trimmedTitle = title.trim();
+    if (!trimmedTitle) {
+      setSubmitError("Enter a meeting name before starting.");
+      return;
+    }
+
+    if (rowErrors.some((err) => err !== null)) {
+      setSubmitError("Fix the block durations before starting.");
+      return;
+    }
+
+    const cleanBlocks = rows.map((row, index) => {
+      const parsed = parseMinutes(row.minutes);
+      return {
+        title: row.title.trim() || `Block ${index + 1}`,
+        minutes: Number.isNaN(parsed) || parsed < 1 ? 1 : Math.round(parsed),
+      };
+    });
+
+    const durationMinutes = cleanBlocks.reduce((sum, b) => sum + b.minutes, 0);
+    if (durationMinutes > MAX_MINUTES) {
+      setSubmitError("Total duration must be at most 28 days.");
+      return;
+    }
+
+    const yamlContent = buildQuickMeetingYaml(trimmedTitle, cleanBlocks);
+    const parsed = parseMeetingYaml(yamlContent);
+    if (!parsed.ok) {
+      const first = parsed.errors[0];
+      setSubmitError(
+        first
+          ? `Line ${first.line}, column ${first.column}: ${first.message}`
+          : "Could not build meeting template.",
+      );
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      await getOrMintOwnerToken(client);
+      const typeId = createId();
+      await client.saveMeetingType(typeId, {
+        title: trimmedTitle,
+        yamlContent,
+      });
+
+      const runId = createId();
+      const startedAt = client.serverNow().toISOString();
+      const firstSection = parsed.template.sections.find((s) => s.items.length > 0);
+      const initialPath = firstSection?.items[0]?.path ?? "agenda/section";
+
+      await client.createRun({
+        id: runId,
+        templateId: typeId,
+        templateHash: parsed.contentHash,
+        resolvedTemplateYaml: yamlContent,
+        startedAt,
+        durationMinutes: durationMinutes > 0 ? durationMinutes : 15,
+        initialEventId: createId(),
+        initialPath,
+        initialTimestamp: startedAt,
+      });
+
+      await navigate(`/meet/run/${encodeURIComponent(runId)}`);
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error ? err.message : "Could not start the meeting.",
+      );
+      setIsSubmitting(false);
+    }
+  }
+
   return (
-    <form
-      className="form"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (invalid) return;
-        create.mutate({ name: name.trim(), blocks: rows.map((row) => ({ title: row.title.trim(), minutes: minutesOf(row) })), expiresAfterSeconds: expiry });
-      }}
-    >
-      <Field label="Meeting name" hint="For example: Weekly team sync.">
-        {(control) => <input {...control} required maxLength={200} value={name} onChange={(event) => { setName(event.target.value); }} />}
-      </Field>
-      <fieldset className="agenda-builder">
-        <legend>Agenda</legend>
-        <ol className="agenda-builder__rows">
-          {rows.map((row, index) => (
-            <li key={row.id} className="agenda-builder__row">
-              <span className="agenda-builder__number" aria-hidden="true">
-                {index + 1}
-              </span>
-              <div className="field agenda-builder__title">
-                <label htmlFor={`block-title-${row.id}`}>Block {index + 1} title</label>
-                <input
-                  id={`block-title-${row.id}`}
-                  ref={(element) => { if (element) controls.current.set(`title-${row.id}`, element); else controls.current.delete(`title-${row.id}`); }}
-                  required
-                  value={row.title}
-                  onChange={(event) => { update(row.id, { title: event.target.value }); }}
-                  {...(errors[index] ? { "aria-invalid": true, "aria-describedby": `block-error-${row.id}` } : {})}
-                />
-              </div>
-              <div className="field agenda-builder__minutes">
-                <label htmlFor={`block-minutes-${row.id}`}>Minutes</label>
-                <input
-                  id={`block-minutes-${row.id}`}
-                  required
-                  inputMode="decimal"
-                  value={row.minutes}
-                  onChange={(event) => { update(row.id, { minutes: event.target.value }); }}
-                  {...(errors[index] ? { "aria-invalid": true, "aria-describedby": `block-error-${row.id}` } : {})}
-                />
-              </div>
-              <div className="agenda-builder__tools">
-                <RowButton refs={controls} name={`up-${row.id}`} disabled={index === 0} label={`Move block ${index + 1} up`} glyph="↑" onClick={() => { move(index, "up"); }} />
-                <RowButton refs={controls} name={`down-${row.id}`} disabled={index === rows.length - 1} label={`Move block ${index + 1} down`} glyph="↓" onClick={() => { move(index, "down"); }} />
-                <RowButton refs={controls} name={`remove-${row.id}`} disabled={rows.length === 1} label={`Remove block ${index + 1}`} glyph="✕" onClick={() => { remove(index); }} />
-              </div>
-              {errors[index] ? (
-                <span id={`block-error-${row.id}`} className="field__error agenda-builder__error">
-                  {errors[index]}
-                </span>
-              ) : null}
-            </li>
-          ))}
-        </ol>
-        <div className="agenda-builder__foot">
-          <button type="button" className="button" disabled={rows.length >= MAX_BLOCKS} onClick={add}>
-            <span aria-hidden="true">+</span> Add block
-          </button>
-          <p className="agenda-builder__total numeric" aria-live="polite">
-            Total <strong>{formatLength(totalMs)}</strong> · {rows.length} block{rows.length === 1 ? "" : "s"}
+    <div className="meeting-paper">
+      <header className="meeting-paper__header">
+        <div>
+          <h1>New meeting</h1>
+          <p className="meeting-paper__subtitle">
+            Plan timed blocks and launch straight into the Meeting HUD.
           </p>
         </div>
-        <span className="visually-hidden" role="status">
-          {moved}
-        </span>
-      </fieldset>
-      <details className="more">
-        <summary>More options: expiry</summary>
-        <div className="more__body">
-          <ExpiryField value={expiry} onChange={setExpiry} />
+        <div className="button-row">
+          <Link className="button button--quiet" to="/examples/meeting">
+            See example
+          </Link>
+          <Link className="button button--quiet" to="/meet">
+            Meeting library
+          </Link>
         </div>
-      </details>
-      <WriteError error={create.error} />
-      <div className="button-row">
-        <button type="submit" className="button button--primary button--big" disabled={create.isPending}>
-          {create.isPending ? "Creating…" : "Create meeting"}
-        </button>
-      </div>
-    </form>
-  );
-}
+      </header>
 
-type RowButtonProps = { refs: React.RefObject<Map<string, HTMLElement>>; name: string; disabled: boolean; label: string; glyph: string; onClick: () => void };
+      <section className="meeting-card" aria-labelledby="quick-start-heading">
+        <h2 id="quick-start-heading">Quick-start agenda</h2>
+        <form
+          className="form"
+          onSubmit={(event) => {
+            void handleSubmit(event);
+          }}
+          noValidate
+        >
+          <div className="field">
+            <label htmlFor="meeting-title">Meeting name</label>
+            <input
+              id="meeting-title"
+              type="text"
+              required
+              maxLength={200}
+              value={title}
+              placeholder="Weekly team sync"
+              onChange={(event) => {
+                setTitle(event.target.value);
+              }}
+            />
+          </div>
 
-function RowButton({ refs, name, disabled, label, glyph, onClick }: RowButtonProps) {
-  return (
-    <button
-      type="button"
-      className="button agenda-builder__tool"
-      ref={(element) => { if (element) refs.current.set(name, element); else refs.current.delete(name); }}
-      disabled={disabled}
-      aria-label={label}
-      title={label}
-      onClick={onClick}
-    >
-      <span aria-hidden="true">{glyph}</span>
-    </button>
+          <fieldset className="meeting-quick-fieldset">
+            <legend>Timed blocks</legend>
+            <ol className="meeting-quick-blocks">
+              {rows.map((row, index) => (
+                <li className="meeting-quick-block" key={row.id}>
+                  <div className="field">
+                    <label htmlFor={`block-title-${row.id}`}>
+                      Block {index + 1} title
+                    </label>
+                    <input
+                      id={`block-title-${row.id}`}
+                      type="text"
+                      required
+                      value={row.title}
+                      placeholder={`Block ${index + 1}`}
+                      ref={(element) => {
+                        if (element) {
+                          controlsRef.current.set(`title-${row.id}`, element);
+                        } else {
+                          controlsRef.current.delete(`title-${row.id}`);
+                        }
+                      }}
+                      onChange={(event) => {
+                        updateRow(row.id, { title: event.target.value });
+                      }}
+                      aria-invalid={rowErrors[index] ? "true" : undefined}
+                      aria-describedby={
+                        rowErrors[index] ? `block-error-${row.id}` : undefined
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor={`block-minutes-${row.id}`}>Minutes</label>
+                    <input
+                      id={`block-minutes-${row.id}`}
+                      type="text"
+                      required
+                      inputMode="decimal"
+                      className="numeric"
+                      value={row.minutes}
+                      onChange={(event) => {
+                        updateRow(row.id, { minutes: event.target.value });
+                      }}
+                      aria-invalid={rowErrors[index] ? "true" : undefined}
+                      aria-describedby={
+                        rowErrors[index] ? `block-error-${row.id}` : undefined
+                      }
+                    />
+                  </div>
+                  <div className="meeting-quick-block-actions">
+                    <button
+                      type="button"
+                      className="button button--quiet"
+                      disabled={index === 0}
+                      aria-label={`Move block ${index + 1} up`}
+                      ref={(element) => {
+                        if (element) {
+                          controlsRef.current.set(`up-${row.id}`, element);
+                        } else {
+                          controlsRef.current.delete(`up-${row.id}`);
+                        }
+                      }}
+                      onClick={() => {
+                        moveBlock(index, "up");
+                      }}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      className="button button--quiet"
+                      disabled={index === rows.length - 1}
+                      aria-label={`Move block ${index + 1} down`}
+                      ref={(element) => {
+                        if (element) {
+                          controlsRef.current.set(`down-${row.id}`, element);
+                        } else {
+                          controlsRef.current.delete(`down-${row.id}`);
+                        }
+                      }}
+                      onClick={() => {
+                        moveBlock(index, "down");
+                      }}
+                    >
+                      ↓
+                    </button>
+                    <button
+                      type="button"
+                      className="button button--quiet"
+                      disabled={rows.length <= 1}
+                      aria-label={`Remove block ${index + 1}`}
+                      onClick={() => {
+                        removeBlock(index);
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                  {rowErrors[index] ? (
+                    <span
+                      id={`block-error-${row.id}`}
+                      className="field__error meeting-quick-block-error"
+                    >
+                      {rowErrors[index]}
+                    </span>
+                  ) : null}
+                </li>
+              ))}
+            </ol>
+            <span className="visually-hidden" role="status">
+              {movedMessage}
+            </span>
+          </fieldset>
+
+          {submitError ? (
+            <p className="field__error" role="alert">
+              {submitError}
+            </p>
+          ) : null}
+
+          <div className="button-row">
+            <button
+              type="button"
+              className="button"
+              disabled={rows.length >= MAX_BLOCKS}
+              onClick={addBlock}
+            >
+              Add block
+            </button>
+            <span className="muted small numeric" aria-live="polite">
+              Total {formatTotal(totalMinutes)} · {rows.length}{" "}
+              {rows.length === 1 ? "block" : "blocks"}
+            </span>
+          </div>
+
+          <div className="button-row">
+            <button
+              type="submit"
+              className="button button--primary button--big"
+              disabled={isSubmitting}
+            >
+              {isSubmitting ? "Starting…" : "Create meeting"}
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
   );
 }
