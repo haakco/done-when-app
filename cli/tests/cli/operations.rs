@@ -5,10 +5,9 @@ use std::process::Command;
 
 use done_when::operations::{NOT_OPERATIONS, OPERATIONS};
 
-const SDK_SOURCES: [&str; 9] = [
+const SDK_SOURCES: [&str; 8] = [
     "src/app.rs",
     "src/app_alerts.rs",
-    "src/app_meetings.rs",
     "src/app_story.rs",
     "src/browser_login.rs",
     "src/client.rs",
@@ -77,7 +76,7 @@ fn sdk_operations() -> Vec<String> {
 #[test]
 fn every_sdk_operation_has_a_command_or_a_deferral() {
     let sdk = sdk_operations();
-    assert!(sdk.len() > 20, "the scan found the SDK's methods: {sdk:?}");
+    assert!(sdk.len() >= 10, "the scan found the SDK's methods: {sdk:?}");
     for operation in &sdk {
         let mapped = OPERATIONS.iter().any(|(name, _)| name == operation);
         assert!(

@@ -17,8 +17,6 @@ import type {
   AppItemSummary,
   AppLinkCollectionEntry,
   AppMeasurementBulkResponse,
-  AppMeeting,
-  AppMeetingBlock,
   AppMeasurementProject,
   AppModelCalculateRequest,
   AppModelCalculateResult,
@@ -59,7 +57,6 @@ type Stored = {
   project?: AppMeasurementProject;
   plan?: AppPlan;
   model?: AppUncertaintyModel;
-  meeting?: AppMeeting & { lastFinished: string | null };
   modelRuns: AppModelRun[];
   observations: { observedAt: string; value: number }[];
   previousRuns: { project: AppMeasurementProject; observations: Stored["observations"] }[];
@@ -108,7 +105,6 @@ export class FakeCustd {
   private userCount = 0;
   /** Every request the fake answered, for assertions such as "no token in a URL". */
   readonly requests: FakeRequest[] = [];
-  private meetingClockMs: number | null = null;
 
   constructor(private readonly options: FakeCustdOptions) {}
 
@@ -135,14 +131,6 @@ export class FakeCustd {
   /** Sets the profile of a signed-in user (`user-1` is the first to sign in); others have no fields. */
   setProfile(user: string, profile: FakeProfile): void {
     this.profiles.set(user, profile);
-  }
-
-  setMeetingClock(ms: number): void {
-    this.meetingClockMs = ms;
-  }
-
-  private now(): number {
-    return this.meetingClockMs ?? Date.now();
   }
 
   handle(request: FakeRequest): FakeResponse {
@@ -284,12 +272,6 @@ export class FakeCustd {
         if (!run) throw new Problem(404, "app_model_run_missing");
         return this.conditional(request, `"model-run-${caller.item.modelRuns.length}"`, () => run);
       }
-      case "POST /api/v1/app/item/meeting/start":
-        return json(200, this.change(caller, () => { this.startMeeting(caller.item); }));
-      case "POST /api/v1/app/item/meeting/advance":
-        return json(200, this.advanceMeeting(caller, body.blockUuid as string));
-      case "POST /api/v1/app/item/meeting/end":
-        return json(200, this.change(caller, () => { this.endMeeting(caller.item); }));
       case "GET /api/v1/app/item/alerts":
         return json(200, this.alertSettings(this.owner(caller)));
       case "GET /api/v1/app/item/alerts/deliveries":
@@ -397,12 +379,6 @@ export class FakeCustd {
       item.model = { modelUuid: crypto.randomUUID(), name: create.name, description: create.description ?? "", latestVersion: 0, createdAt: now, updatedAt: now };
       if (create.quantities) this.saveVersion(item, create.quantities, create.note ?? "");
     }
-    if (request.kind === "meeting") {
-      const blocks = request.meeting.blocks.map(
-        (block, index): AppMeetingBlock => ({ blockUuid: crypto.randomUUID(), position: index + 1, title: block.title, status: "pending", predictedMs: block.predictedMs, allocatedMs: block.predictedMs, actualMs: 0 }),
-      );
-      item.meeting = { name: request.meeting.name, status: "ready", blocks, summary: emptySummary(), lastFinished: null };
-    }
     if (request.kind === "measurement_project") {
       const create = request.measurementProject;
       item.project = {
@@ -485,10 +461,8 @@ export class FakeCustd {
     if (item.kind === "link_collection") read.linkCollection = { entries: item.entries };
     if (item.plan) {
       read.plan = structuredClone(item.plan);
-      read.planMeetingSummaries = [];
     }
     if (item.model) read.uncertaintyModel = structuredClone(item.model);
-    if (item.meeting) read.meeting = meetingRead(item.meeting);
     return read;
   }
 
@@ -498,7 +472,7 @@ export class FakeCustd {
       .filter((item) => item.ownerUser === user)
       .map((item) => {
         const read = this.read({ item, role: "owner", user, viaCollection: false });
-        return { ...read.item, name: item.project?.name ?? item.model?.name ?? item.meeting?.name ?? "", status: item.project?.status ?? item.meeting?.status ?? "" };
+        return { ...read.item, name: item.project?.name ?? item.model?.name ?? "", status: item.project?.status ?? "" };
       });
   }
 
@@ -849,78 +823,6 @@ export class FakeCustd {
     });
   }
 
-  // ---- Meetings: Custd's run engine in small; an overrun shrinks later blocks in proportion ----
-
-  private meetingOf(item: Stored): AppMeeting & { lastFinished: string | null } {
-    if (!item.meeting) throw new Problem(409, "app_item_wrong_kind");
-    return item.meeting;
-  }
-
-  private startMeeting(item: Stored): void {
-    const meeting = this.meetingOf(item);
-    if (meeting.status !== "ready") throw new Problem(409, "app_item_meeting_step_refused");
-    const now = this.now();
-    const blocks = meeting.blocks ?? [];
-    meeting.status = "running";
-    meeting.startedAt = iso(now);
-    meeting.endsAt = iso(now + blocks.reduce((sum, block) => sum + block.predictedMs, 0));
-    const first = blocks[0];
-    if (!first) return;
-    Object.assign(first, { status: "active", startedAt: iso(now), allocatedAtStartMs: first.allocatedMs });
-    meeting.currentBlockUuid = first.blockUuid;
-  }
-
-  private advanceMeeting(caller: Caller, blockUuid: string): AppItemRead {
-    const meeting = this.meetingOf(this.owner(caller));
-    if (blockUuid === meeting.lastFinished) return this.read(caller);
-    if (meeting.status !== "running" || blockUuid !== meeting.currentBlockUuid) throw new Problem(409, "app_item_meeting_step_refused");
-    return this.change(caller, () => {
-      const now = this.finishCurrent(meeting, "advance");
-      const next = (meeting.blocks ?? []).find((block) => block.status === "pending" && block.allocatedMs > 0);
-      if (next && now < Date.parse(meeting.endsAt ?? "")) {
-        Object.assign(next, { status: "active", startedAt: iso(now), allocatedAtStartMs: next.allocatedMs });
-        meeting.currentBlockUuid = next.blockUuid;
-      } else this.closeMeeting(meeting);
-    });
-  }
-
-  private endMeeting(item: Stored): void {
-    const meeting = this.meetingOf(item);
-    if (meeting.status !== "running") throw new Problem(409, "app_item_meeting_step_refused");
-    this.finishCurrent(meeting, "end");
-    this.closeMeeting(meeting);
-  }
-
-  private finishCurrent(meeting: AppMeeting & { lastFinished: string | null }, action: "advance" | "end"): number {
-    const now = this.now();
-    const blocks = meeting.blocks ?? [];
-    const active = blocks.find((block) => block.blockUuid === meeting.currentBlockUuid);
-    if (active) {
-      Object.assign(active, { status: "completed", endedAt: iso(now), actualMs: now - Date.parse(active.startedAt ?? iso(now)) });
-      meeting.lastFinished = active.blockUuid;
-    }
-    const pending = blocks.filter((block) => block.status === "pending");
-    const total = pending.reduce((sum, block) => sum + block.allocatedMs, 0);
-    const budget = Math.max(0, Date.parse(meeting.endsAt ?? "") - now);
-    if (active && action === "advance") {
-      const changes = pending.map((block) => {
-        const beforeMs = block.allocatedMs;
-        const afterMs = total === 0 ? 0 : Math.floor((budget * beforeMs) / total);
-        block.allocatedMs = afterMs;
-        return { blockUuid: block.blockUuid, beforeMs, afterMs };
-      });
-      meeting.adjustments = [...(meeting.adjustments ?? []), { blockUuid: active.blockUuid, changes }];
-    }
-    meeting.summary.overrunMs = Math.max(0, now - Date.parse(meeting.endsAt ?? ""));
-    delete meeting.currentBlockUuid;
-    return now;
-  }
-
-  private closeMeeting(meeting: AppMeeting): void {
-    for (const block of meeting.blocks ?? []) if (block.status === "pending") block.status = "not_run";
-    meeting.status = "completed";
-  }
-
   // ---- Alerts ----
 
   private alertSettings(item: Stored): AppAlertSettings {
@@ -979,26 +881,6 @@ export class FakeCustd {
       rule.conditionMet = met;
     }
   }
-}
-
-function emptySummary(): AppMeeting["summary"] {
-  return { predictedMs: 0, finishedPredictedMs: 0, finishedActualMs: 0, finishedBlocks: 0, overrunMs: 0 };
-}
-
-/** The meeting as Custd reads it: totals summed from the blocks. */
-function meetingRead(stored: AppMeeting & { lastFinished: string | null }): AppMeeting {
-  const meeting: AppMeeting & { lastFinished?: string | null } = structuredClone(stored);
-  delete meeting.lastFinished;
-  const blocks = meeting.blocks ?? [];
-  const finished = blocks.filter((block) => block.status === "completed");
-  meeting.summary = {
-    predictedMs: blocks.reduce((sum, block) => sum + block.predictedMs, 0),
-    finishedPredictedMs: finished.reduce((sum, block) => sum + block.predictedMs, 0),
-    finishedActualMs: finished.reduce((sum, block) => sum + block.actualMs, 0),
-    finishedBlocks: finished.length,
-    overrunMs: meeting.summary.overrunMs,
-  };
-  return meeting;
 }
 
 function iso(ms: number): string {

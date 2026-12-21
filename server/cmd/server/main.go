@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	startupTimeout      = 15 * time.Second
-	shutdownTimeout     = 10 * time.Second
-	idleExpiryInterval  = 5 * time.Minute
+	startupTimeout     = 15 * time.Second
+	shutdownTimeout    = 10 * time.Second
+	expireTimeout      = 30 * time.Second
+	idleExpiryInterval = 5 * time.Minute
 )
 
 func main() {
@@ -48,11 +49,31 @@ func run(args []string, logger *slog.Logger) error {
 	switch cmd {
 	case "migrate":
 		return runMigrate(cfg, logger)
+	case "expire":
+		return runExpire(cfg, logger)
 	case "serve":
 		return runServe(cfg, logger)
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected serve or migrate)", cmd)
+		return fmt.Errorf("unknown subcommand %q (expected serve, migrate, or expire)", cmd)
 	}
+}
+
+func runExpire(cfg config.Config, logger *slog.Logger) error {
+	ctx, cancel := context.WithTimeout(context.Background(), expireTimeout)
+	defer cancel()
+
+	pool, err := store.OpenPool(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	deleted, err := items.NewService(items.NewStore(pool), nil, nil, nil).ExpireIdle(ctx, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	logger.Info("idle_expiry_completed", "deleted", deleted)
+	return nil
 }
 
 func runMigrate(cfg config.Config, logger *slog.Logger) error {
@@ -163,15 +184,32 @@ func buildPublisher(cfg config.Config, logger *slog.Logger) (realtime.Publisher,
 				"has_api_url", cfg.RealtimeAPIURL != "",
 				"has_app_slug", cfg.RealtimeAppSlug != "",
 				"has_token", cfg.RealtimeToken != "",
+				"has_client_id", cfg.RealtimeClientID != "",
+				"has_client_secret", cfg.RealtimeClientSecret != "",
+				"has_token_url", cfg.RealtimeTokenURL != "",
 			)
 		}
 		return realtime.NoopPublisher{}, func() {}, nil
 	}
-	pub, err := realtime.NewCustdPublisher(cfg.RealtimeAPIURL, cfg.RealtimeAppSlug, cfg.RealtimeToken)
+	pubCfg := realtime.CustdPublisherConfig{
+		BaseURL: cfg.RealtimeAPIURL,
+		AppSlug: cfg.RealtimeAppSlug,
+	}
+	authMode := "static_token"
+	if cfg.RealtimeClientCredsConfigured() {
+		pubCfg.TokenURL = cfg.RealtimeTokenURL
+		pubCfg.Audience = cfg.RealtimeAPIAudience
+		pubCfg.ClientID = cfg.RealtimeClientID
+		pubCfg.ClientSecret = cfg.RealtimeClientSecret
+		authMode = "client_credentials"
+	} else {
+		pubCfg.Token = cfg.RealtimeToken
+	}
+	pub, err := realtime.NewCustdPublisherFromConfig(pubCfg)
 	if err != nil {
 		return nil, nil, err
 	}
-	logger.Info("realtime_enabled", "app_slug", cfg.RealtimeAppSlug)
+	logger.Info("realtime_enabled", "app_slug", cfg.RealtimeAppSlug, "auth_mode", authMode)
 	cleanup := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
