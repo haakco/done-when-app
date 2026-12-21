@@ -1,0 +1,462 @@
+//! HTTP client for the Done When `/api/v1/*` API using `ureq` with bounded timeouts.
+
+use std::fmt;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use ureq::http::StatusCode;
+
+use crate::dto::{
+    AppendEventsRequest, AppendEventsResponse, ClaimOwnerLinkResponse, CreateRunRequest,
+    CreateRunResponse, ErrorResponse, FinishRunRequest, FinishRunResponse,
+    ImportMeetingTypesRequest, ImportMeetingTypesResponse, LibraryView, MeetingTypeListResponse,
+    MeetingTypeResponse, NoteResponse, OwnerLinkResponse, RatingsResponse, RollCallResponse,
+    RunResponse, RunSnapshot, SaveMeetingTypeRequest, ShareLinkResponse, UpdateBoundsRequest,
+    UpdateRatingsRequest, UpsertNoteRequest, UpsertRollCallRequest,
+};
+use crate::error::{ClientError, ClientResult};
+use crate::session::ClientSession;
+
+/// HTTP header carrying an opaque owner-link capability token.
+pub const OWNER_TOKEN_HEADER: &str = "X-DoneWhen-Owner-Token";
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_RESPONSE_BYTES: u64 = 16 << 20;
+
+enum AuthMode<'a> {
+    None,
+    Owner,
+    AccountWithOwnerLink(&'a str),
+}
+
+/// Client for the Done When Meeting HUD HTTP API.
+/// Tracks the clock offset between the server's `serverTime` field and local wall clock.
+pub struct MeetingApiClient {
+    base_url: String,
+    bearer_token: Option<String>,
+    owner_token: Option<String>,
+    agent: ureq::Agent,
+    server_time_offset_ms: AtomicI64,
+}
+
+impl fmt::Debug for MeetingApiClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MeetingApiClient")
+            .field("base_url", &self.base_url)
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("has_owner_token", &self.owner_token.is_some())
+            .field(
+                "server_time_offset_ms",
+                &self.server_time_offset_ms.load(Ordering::Relaxed),
+            )
+            .finish()
+    }
+}
+
+impl MeetingApiClient {
+    pub fn new(
+        base_url: impl Into<String>,
+        bearer_token: Option<String>,
+        owner_token: Option<String>,
+    ) -> Self {
+        Self::with_timeout(base_url, bearer_token, owner_token, DEFAULT_TIMEOUT)
+    }
+
+    pub fn with_timeout(
+        base_url: impl Into<String>,
+        bearer_token: Option<String>,
+        owner_token: Option<String>,
+        timeout: Duration,
+    ) -> Self {
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_global(Some(timeout))
+            .user_agent(custd_sdk::SDK_IDENTITY)
+            .build();
+        Self {
+            base_url: base_url.into().trim().trim_end_matches('/').to_owned(),
+            bearer_token: normalize_token(bearer_token),
+            owner_token: normalize_token(owner_token),
+            agent: ureq::Agent::new_with_config(config),
+            server_time_offset_ms: AtomicI64::new(0),
+        }
+    }
+
+    /// Construct a client from a `ClientSession`, resolving any active bearer token.
+    pub fn from_session(session: &ClientSession) -> ClientResult<Self> {
+        let bearer = session.access_token()?;
+        let owner = session.owner_token().map(ToOwned::to_owned);
+        Ok(Self::new(session.api_base_url(), bearer, owner))
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Last measured `serverTime - local_now` offset in milliseconds.
+    pub fn server_time_offset_ms(&self) -> i64 {
+        self.server_time_offset_ms.load(Ordering::Relaxed)
+    }
+
+    /// Estimated current server time using the last observed clock offset.
+    pub fn server_now(&self) -> DateTime<Utc> {
+        Utc::now() + chrono::Duration::milliseconds(self.server_time_offset_ms())
+    }
+
+    fn record_server_time(&self, server_time: DateTime<Utc>) {
+        let offset = (server_time - Utc::now()).num_milliseconds();
+        self.server_time_offset_ms.store(offset, Ordering::Relaxed);
+    }
+
+    pub fn mint_owner_link(&self) -> ClientResult<OwnerLinkResponse> {
+        let resp: OwnerLinkResponse = self.post_empty("/api/v1/owner-links", AuthMode::None)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn claim_owner_link(&self, owner_token: &str) -> ClientResult<ClaimOwnerLinkResponse> {
+        let resp: ClaimOwnerLinkResponse = self.post_empty(
+            "/api/v1/owner-links/claim",
+            AuthMode::AccountWithOwnerLink(owner_token),
+        )?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn get_library(&self) -> ClientResult<LibraryView> {
+        let resp: LibraryView = self.get_json("/api/v1/library", AuthMode::Owner)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn list_meeting_types(&self) -> ClientResult<MeetingTypeListResponse> {
+        let resp: MeetingTypeListResponse =
+            self.get_json("/api/v1/meeting-types", AuthMode::Owner)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn get_meeting_type(&self, id: &str) -> ClientResult<MeetingTypeResponse> {
+        let path = format!("/api/v1/meeting-types/{}", encode_segment(id));
+        let resp: MeetingTypeResponse = self.get_json(&path, AuthMode::Owner)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn save_meeting_type(
+        &self,
+        id: &str,
+        req: &SaveMeetingTypeRequest,
+    ) -> ClientResult<MeetingTypeResponse> {
+        let path = format!("/api/v1/meeting-types/{}", encode_segment(id));
+        let resp: MeetingTypeResponse = self.send_json("PUT", &path, req, AuthMode::Owner)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn delete_meeting_type(&self, id: &str) -> ClientResult<()> {
+        let path = format!("/api/v1/meeting-types/{}", encode_segment(id));
+        self.delete_empty(&path, AuthMode::Owner)
+    }
+
+    pub fn import_meeting_types(
+        &self,
+        req: &ImportMeetingTypesRequest,
+    ) -> ClientResult<ImportMeetingTypesResponse> {
+        let resp: ImportMeetingTypesResponse =
+            self.send_json("POST", "/api/v1/meeting-types/import", req, AuthMode::Owner)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn export_meeting_type(&self, id: &str) -> ClientResult<String> {
+        let path = format!("/api/v1/meeting-types/{}/export", encode_segment(id));
+        let url = format!("{}{path}", self.base_url);
+        let req = self.apply_auth(self.agent.get(&url), AuthMode::Owner)?;
+        let mut resp = req.call().map_err(map_transport_error)?;
+        let status = resp.status();
+        let bytes = read_body(&mut resp)?;
+        if !status.is_success() {
+            return Err(map_http_error(status, &bytes));
+        }
+        String::from_utf8(bytes)
+            .map_err(|e| ClientError::InvalidInput(format!("exported YAML is not UTF-8: {e}")))
+    }
+
+    pub fn create_run(&self, req: &CreateRunRequest) -> ClientResult<CreateRunResponse> {
+        let resp: CreateRunResponse =
+            self.send_json("POST", "/api/v1/meeting-runs", req, AuthMode::Owner)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn get_run(&self, id: &str, since_seq: Option<i64>) -> ClientResult<RunSnapshot> {
+        let mut path = format!("/api/v1/meeting-runs/{}", encode_segment(id));
+        if let Some(seq) = since_seq {
+            path.push_str(&format!("?sinceSeq={seq}"));
+        }
+        let resp: RunSnapshot = self.get_json(&path, AuthMode::Owner)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn update_bounds(&self, id: &str, req: &UpdateBoundsRequest) -> ClientResult<RunResponse> {
+        let path = format!("/api/v1/meeting-runs/{}/bounds", encode_segment(id));
+        let resp: RunResponse = self.send_json("PATCH", &path, req, AuthMode::Owner)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn append_events(
+        &self,
+        id: &str,
+        req: &AppendEventsRequest,
+    ) -> ClientResult<AppendEventsResponse> {
+        let path = format!("/api/v1/meeting-runs/{}/events", encode_segment(id));
+        let resp: AppendEventsResponse = self.send_json("POST", &path, req, AuthMode::Owner)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn upsert_note(
+        &self,
+        run_id: &str,
+        note_id: &str,
+        req: &UpsertNoteRequest,
+    ) -> ClientResult<NoteResponse> {
+        let path = format!(
+            "/api/v1/meeting-runs/{}/notes/{}",
+            encode_segment(run_id),
+            encode_segment(note_id)
+        );
+        let resp: NoteResponse = self.send_json("PUT", &path, req, AuthMode::Owner)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn upsert_roll_call(
+        &self,
+        run_id: &str,
+        req: &UpsertRollCallRequest,
+    ) -> ClientResult<RollCallResponse> {
+        let path = format!("/api/v1/meeting-runs/{}/roll-call", encode_segment(run_id));
+        let resp: RollCallResponse = self.send_json("PUT", &path, req, AuthMode::Owner)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn update_ratings(
+        &self,
+        run_id: &str,
+        req: &UpdateRatingsRequest,
+    ) -> ClientResult<RatingsResponse> {
+        let path = format!("/api/v1/meeting-runs/{}/ratings", encode_segment(run_id));
+        let resp: RatingsResponse = self.send_json("PUT", &path, req, AuthMode::Owner)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn finish_run(
+        &self,
+        run_id: &str,
+        req: &FinishRunRequest,
+    ) -> ClientResult<FinishRunResponse> {
+        let path = format!("/api/v1/meeting-runs/{}/finish", encode_segment(run_id));
+        let resp: FinishRunResponse = self.send_json("POST", &path, req, AuthMode::Owner)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn create_share_link(&self, run_id: &str) -> ClientResult<ShareLinkResponse> {
+        let path = format!("/api/v1/meeting-runs/{}/share-link", encode_segment(run_id));
+        let resp: ShareLinkResponse = self.post_empty(&path, AuthMode::Owner)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn delete_run(&self, run_id: &str) -> ClientResult<()> {
+        let path = format!("/api/v1/meeting-runs/{}", encode_segment(run_id));
+        self.delete_empty(&path, AuthMode::Owner)
+    }
+
+    pub fn get_shared_run(&self, token: &str, since_seq: Option<i64>) -> ClientResult<RunSnapshot> {
+        let mut path = format!("/api/v1/share/{}", encode_segment(token));
+        if let Some(seq) = since_seq {
+            path.push_str(&format!("?sinceSeq={seq}"));
+        }
+        let resp: RunSnapshot = self.get_json(&path, AuthMode::None)?;
+        self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    fn apply_auth<B>(
+        &self,
+        mut req: ureq::RequestBuilder<B>,
+        mode: AuthMode<'_>,
+    ) -> ClientResult<ureq::RequestBuilder<B>> {
+        match mode {
+            AuthMode::None => Ok(req),
+            AuthMode::Owner => {
+                if let Some(bearer) = &self.bearer_token {
+                    req = req.header("Authorization", &format!("Bearer {bearer}"));
+                } else if let Some(owner) = &self.owner_token {
+                    req = req.header(OWNER_TOKEN_HEADER, owner);
+                }
+                Ok(req)
+            }
+            AuthMode::AccountWithOwnerLink(owner_token) => {
+                let bearer = self.bearer_token.as_deref().ok_or_else(|| {
+                    ClientError::Unauthorized("bearer token is required to claim owner link".into())
+                })?;
+                Ok(req
+                    .header("Authorization", &format!("Bearer {bearer}"))
+                    .header(OWNER_TOKEN_HEADER, owner_token.trim()))
+            }
+        }
+    }
+
+    fn get_json<T: DeserializeOwned>(&self, path: &str, mode: AuthMode<'_>) -> ClientResult<T> {
+        let url = format!("{}{path}", self.base_url);
+        let req = self.apply_auth(self.agent.get(&url), mode)?;
+        let mut resp = req.call().map_err(map_transport_error)?;
+        decode_json_response(&mut resp)
+    }
+
+    fn post_empty<T: DeserializeOwned>(&self, path: &str, mode: AuthMode<'_>) -> ClientResult<T> {
+        let url = format!("{}{path}", self.base_url);
+        let req = self.apply_auth(self.agent.post(&url), mode)?;
+        let mut resp = req.send_empty().map_err(map_transport_error)?;
+        decode_json_response(&mut resp)
+    }
+
+    fn delete_empty(&self, path: &str, mode: AuthMode<'_>) -> ClientResult<()> {
+        let url = format!("{}{path}", self.base_url);
+        let req = self.apply_auth(self.agent.delete(&url), mode)?;
+        let mut resp = req.call().map_err(map_transport_error)?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let bytes = read_body(&mut resp)?;
+        Err(map_http_error(status, &bytes))
+    }
+
+    fn send_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: &B,
+        mode: AuthMode<'_>,
+    ) -> ClientResult<T> {
+        let payload = serde_json::to_vec(body)
+            .map_err(|e| ClientError::InvalidInput(format!("encode request JSON: {e}")))?;
+        let url = format!("{}{path}", self.base_url);
+        let builder = match method {
+            "POST" => self.agent.post(&url),
+            "PUT" => self.agent.put(&url),
+            "PATCH" => self.agent.patch(&url),
+            other => {
+                return Err(ClientError::InvalidInput(format!(
+                    "unsupported HTTP method {other}"
+                )));
+            }
+        };
+        let req = self
+            .apply_auth(builder, mode)?
+            .header("Content-Type", "application/json");
+        let mut resp = req.send(payload.as_slice()).map_err(map_transport_error)?;
+        decode_json_response(&mut resp)
+    }
+}
+
+fn normalize_token(raw: Option<String>) -> Option<String> {
+    raw.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty())
+}
+
+fn read_body(resp: &mut ureq::http::Response<ureq::Body>) -> ClientResult<Vec<u8>> {
+    resp.body_mut()
+        .with_config()
+        .limit(MAX_RESPONSE_BYTES)
+        .read_to_vec()
+        .map_err(map_transport_error)
+}
+
+fn decode_json_response<T: DeserializeOwned>(
+    resp: &mut ureq::http::Response<ureq::Body>,
+) -> ClientResult<T> {
+    let status = resp.status();
+    let bytes = read_body(resp)?;
+    if !status.is_success() {
+        return Err(map_http_error(status, &bytes));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| ClientError::Http {
+        status: status.as_u16(),
+        code: "invalid_response".into(),
+        message: format!("failed to parse JSON response: {e}"),
+    })
+}
+
+fn map_transport_error(err: ureq::Error) -> ClientError {
+    ClientError::Network(err.to_string())
+}
+
+fn map_http_error(status: StatusCode, body: &[u8]) -> ClientError {
+    let parsed = serde_json::from_slice::<ErrorResponse>(body).ok();
+    let code = parsed
+        .as_ref()
+        .map(|e| e.error.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("http_{}", status.as_u16()));
+    let message = parsed
+        .as_ref()
+        .map(|e| e.message.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let text = String::from_utf8_lossy(body);
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                status.canonical_reason().unwrap_or("error").to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        });
+    match status.as_u16() {
+        401 => ClientError::Unauthorized(message),
+        404 => ClientError::NotFound(message),
+        409 if code == "run_finished" => ClientError::RunFinished(message),
+        409 => ClientError::Conflict(message),
+        code_num => ClientError::Http {
+            status: code_num,
+            code,
+            message,
+        },
+    }
+}
+
+fn encode_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(hex_upper(byte >> 4));
+            out.push(hex_upper(byte & 0x0f));
+        }
+    }
+    out
+}
+
+fn hex_upper(nibble: u8) -> char {
+    match nibble {
+        0..=9 => char::from(b'0' + nibble),
+        10..=15 => char::from(b'A' + (nibble - 10)),
+        _ => '0',
+    }
+}

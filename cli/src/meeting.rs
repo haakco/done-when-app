@@ -1,0 +1,682 @@
+//! Meeting HUD commands backed by `done-when-core` and `done-when-client`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
+use done_when_client::dto::{
+    CreateRunRequest, FinishSummary, MeetingType, MeetingTypeSummary, RollCallData,
+    RunNote as DtoRunNote, RunRating as DtoRunRating, TimingEvent as DtoTimingEvent,
+};
+use done_when_client::{ClientError, LocalRunSnapshot, SyncClient, import_workspace};
+use done_when_core::{
+    ExportInput, MeetingRunSummary, MeetingTemplate, NoteKind, RollCall as CoreRollCall,
+    RunNote as CoreRunNote, TimingEvent as CoreTimingEvent, TimingEventType, applying_roll_call,
+    compute_pacing, content_hash, get_completed_paths, materialize_participants,
+    parse_meeting_yaml, parse_meeting_yaml_at, render_markdown, resolve_meeting_yaml,
+};
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::context::Context;
+use crate::error::{CliError, CliResult};
+use crate::report::Report;
+
+/// List of meeting types (local cache or server).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingTypesReport {
+    pub types: Vec<MeetingTypeSummary>,
+}
+
+impl Report for MeetingTypesReport {
+    fn text(&self) -> String {
+        if self.types.is_empty() {
+            return "No meeting types yet.".to_owned();
+        }
+        self.types
+            .iter()
+            .map(|t| format!("{:<24} v{:<3} {}", t.id, t.version, t.title))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Full details of one meeting type (show / save).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingTypeDetailReport {
+    #[serde(rename = "type")]
+    pub meeting_type: MeetingType,
+}
+
+impl Report for MeetingTypeDetailReport {
+    fn text(&self) -> String {
+        format!(
+            "{} — {} (v{}, hash {})\n{}",
+            self.meeting_type.id,
+            self.meeting_type.title,
+            self.meeting_type.version,
+            short_hash(&self.meeting_type.content_hash),
+            self.meeting_type.yaml_content
+        )
+    }
+}
+
+/// Exported raw YAML for a meeting type.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingExportReport {
+    pub id: String,
+    pub yaml_content: String,
+}
+
+impl Report for MeetingExportReport {
+    fn text(&self) -> String {
+        self.yaml_content.clone()
+    }
+}
+
+/// Confirmation of meeting type deletion.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingDeleteReport {
+    pub id: String,
+    pub deleted: bool,
+}
+
+impl Report for MeetingDeleteReport {
+    fn text(&self) -> String {
+        format!("Deleted meeting type {}", self.id)
+    }
+}
+
+/// Result of starting a meeting run.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingStartReport {
+    pub run_id: String,
+    pub template_id: String,
+    pub title: String,
+    pub started_at: DateTime<Utc>,
+    pub duration_minutes: i32,
+    pub active_path: String,
+    pub pending_ops: usize,
+}
+
+impl Report for MeetingStartReport {
+    fn text(&self) -> String {
+        let sync = if self.pending_ops == 0 {
+            "synced".to_owned()
+        } else {
+            format!("pending: {}", self.pending_ops)
+        };
+        format!(
+            "Started {} ({})\nRun ID: {}\nDuration: {}m · Active: {} · {}",
+            self.title,
+            self.template_id,
+            self.run_id,
+            self.duration_minutes,
+            self.active_path,
+            sync
+        )
+    }
+}
+
+/// Result of finishing a meeting run.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingFinishReport {
+    pub run_id: String,
+    pub completed_at: DateTime<Utc>,
+    pub actual_duration_seconds: i64,
+    pub pending_ops: usize,
+}
+
+impl Report for MeetingFinishReport {
+    fn text(&self) -> String {
+        let mins = self.actual_duration_seconds / 60;
+        let secs = self.actual_duration_seconds % 60;
+        let sync = if self.pending_ops == 0 {
+            "synced".to_owned()
+        } else {
+            format!("pending: {}", self.pending_ops)
+        };
+        format!(
+            "Finished meeting run {} ({}m {:02}s) · {}",
+            self.run_id, mins, secs, sync
+        )
+    }
+}
+
+/// Rendered Markdown summary for a meeting run.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingSummaryReport {
+    pub run_id: String,
+    pub template_id: String,
+    pub markdown: String,
+}
+
+impl Report for MeetingSummaryReport {
+    fn text(&self) -> String {
+        self.markdown.clone()
+    }
+}
+
+/// Counts returned after importing a Meeting HUD workspace.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingImportReport {
+    pub types_imported: usize,
+    pub types_skipped: usize,
+    pub runs_imported: usize,
+    pub runs_skipped: usize,
+    pub events_imported: usize,
+    pub notes_imported: usize,
+    pub ratings_imported: usize,
+}
+
+impl Report for MeetingImportReport {
+    fn text(&self) -> String {
+        format!(
+            "Imported {} type(s) ({} skipped), {} run(s) ({} skipped), {} event(s), {} note(s), {} rating(s).",
+            self.types_imported,
+            self.types_skipped,
+            self.runs_imported,
+            self.runs_skipped,
+            self.events_imported,
+            self.notes_imported,
+            self.ratings_imported
+        )
+    }
+}
+
+/// Result of flushing the offline outbox and pulling library state.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingSyncReport {
+    pub flushed: usize,
+    pub remaining: usize,
+    pub online: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub types_count: usize,
+    pub runs_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pulled_run_id: Option<String>,
+}
+
+impl Report for MeetingSyncReport {
+    fn text(&self) -> String {
+        let status = if !self.online {
+            format!("offline (pending: {})", self.remaining)
+        } else if self.remaining > 0 {
+            format!("pending: {}", self.remaining)
+        } else {
+            "synced".to_owned()
+        };
+        let mut line = format!(
+            "Sync {status} · flushed {} · {} type(s) · {} run(s)",
+            self.flushed, self.types_count, self.runs_count
+        );
+        if let Some(ref run_id) = self.pulled_run_id {
+            line.push_str(&format!(" · pulled {run_id}"));
+        }
+        if let Some(ref err) = self.last_error {
+            line.push_str(&format!("\nLast error: {err}"));
+        }
+        line
+    }
+}
+
+/// List all meeting types (server first, falling back to local cache when offline).
+pub fn list_types(ctx: &Context) -> CliResult<MeetingTypesReport> {
+    let sync = ctx.meeting_sync_client()?;
+    match sync.api().list_meeting_types() {
+        Ok(resp) => Ok(MeetingTypesReport { types: resp.types }),
+        Err(err) if err.is_network() => Ok(MeetingTypesReport {
+            types: sync.list_local_types()?,
+        }),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Show one meeting type by ID (caching locally when fetched from server).
+pub fn show_type(ctx: &Context, id: &str) -> CliResult<MeetingTypeDetailReport> {
+    let sync = ctx.meeting_sync_client()?;
+    match sync.api().get_meeting_type(id) {
+        Ok(resp) => {
+            sync.store().upsert_meeting_type(&resp.meeting_type)?;
+            Ok(MeetingTypeDetailReport {
+                meeting_type: resp.meeting_type,
+            })
+        }
+        Err(err) if err.is_network() => {
+            let local = load_live_local_type(&sync, id)?.ok_or(err)?;
+            Ok(MeetingTypeDetailReport {
+                meeting_type: local,
+            })
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Validate and save a meeting type YAML file via the offline-first sync client.
+pub fn save_type(ctx: &Context, id: &str, file: &Path) -> CliResult<MeetingTypeDetailReport> {
+    let yaml_content = fs::read_to_string(file)
+        .map_err(|e| CliError::Usage(format!("read {}: {e}", file.display())))?;
+    let parsed = parse_meeting_yaml(&yaml_content)
+        .map_err(|e| CliError::Usage(format!("invalid meeting YAML: {e}")))?;
+    let mut sync = ctx.meeting_sync_client()?;
+    let meeting_type = sync.save_meeting_type(id, &parsed.title, &yaml_content)?;
+    Ok(MeetingTypeDetailReport { meeting_type })
+}
+
+/// Export one meeting type as raw YAML (server first, local cache fallback when offline).
+pub fn export_type(ctx: &Context, id: &str) -> CliResult<MeetingExportReport> {
+    let sync = ctx.meeting_sync_client()?;
+    match sync.api().export_meeting_type(id) {
+        Ok(yaml_content) => Ok(MeetingExportReport {
+            id: id.to_owned(),
+            yaml_content,
+        }),
+        Err(err) if err.is_network() => {
+            let local = load_live_local_type(&sync, id)?.ok_or(err)?;
+            Ok(MeetingExportReport {
+                id: id.to_owned(),
+                yaml_content: local.yaml_content,
+            })
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Delete a meeting type via the offline-first sync client.
+pub fn delete_type(ctx: &Context, id: &str) -> CliResult<MeetingDeleteReport> {
+    let mut sync = ctx.meeting_sync_client()?;
+    sync.delete_meeting_type(id)?;
+    Ok(MeetingDeleteReport {
+        id: id.to_owned(),
+        deleted: true,
+    })
+}
+
+/// Start a new meeting run from a stored template (fetching from server if missing locally).
+pub fn start_run(
+    ctx: &Context,
+    type_id: &str,
+    duration_override: Option<u32>,
+    started_raw: Option<&str>,
+    tz_raw: Option<&str>,
+) -> CliResult<MeetingStartReport> {
+    let tz = parse_tz(tz_raw)?;
+    let started_at = parse_started(started_raw)?;
+    let mut sync = ctx.meeting_sync_client()?;
+
+    let mt = match load_live_local_type(&sync, type_id)? {
+        Some(local) => local,
+        None => {
+            let resp = sync.api().get_meeting_type(type_id)?;
+            sync.store().upsert_meeting_type(&resp.meeting_type)?;
+            resp.meeting_type
+        }
+    };
+
+    let resolved_yaml = resolve_meeting_yaml(&mt.yaml_content, started_at, tz)
+        .map_err(|e| CliError::Usage(format!("resolve meeting YAML: {e}")))?;
+    let parsed = parse_meeting_yaml_at(&resolved_yaml, started_at, tz)
+        .map_err(|e| CliError::Usage(format!("parse resolved meeting YAML: {e}")))?;
+    let run_id = Uuid::new_v4().to_string();
+    let materialized = materialize_participants(&parsed, &run_id);
+
+    let duration_minutes = duration_override.unwrap_or(materialized.duration_minutes);
+    if duration_minutes == 0 {
+        return Err(CliError::Usage(
+            "duration must be at least 1 minute".to_owned(),
+        ));
+    }
+    let duration_i32 = i32::try_from(duration_minutes)
+        .map_err(|_| CliError::Usage("duration is too large".to_owned()))?;
+    let initial_path = materialized
+        .all_paths()
+        .first()
+        .copied()
+        .ok_or_else(|| CliError::Usage("meeting template has no agenda items".to_owned()))?
+        .to_owned();
+    let initial_event_id = Uuid::new_v4().to_string();
+    let template_hash = if mt.content_hash.is_empty() {
+        content_hash(&mt.yaml_content)
+    } else {
+        mt.content_hash.clone()
+    };
+
+    let snap = sync.start_run(CreateRunRequest {
+        id: run_id.clone(),
+        template_id: mt.id.clone(),
+        template_hash,
+        resolved_template_yaml: resolved_yaml,
+        started_at,
+        duration_minutes: duration_i32,
+        initial_event_id,
+        initial_path: initial_path.clone(),
+        initial_timestamp: Some(started_at),
+    })?;
+    let pending_ops = sync.pending_outbox_count()?;
+
+    Ok(MeetingStartReport {
+        run_id: snap.run.id,
+        template_id: mt.id,
+        title: materialized.title,
+        started_at: snap.run.started_at,
+        duration_minutes: snap.run.duration_minutes,
+        active_path: snap.run.active_path.unwrap_or(initial_path),
+        pending_ops,
+    })
+}
+
+/// Finish a meeting run, computing elapsed seconds via `done_when_core::compute_pacing`.
+pub fn finish_run(ctx: &Context, run_id: Option<&str>) -> CliResult<MeetingFinishReport> {
+    let mut sync = ctx.meeting_sync_client()?;
+    let snap = load_run_snapshot(&mut sync, run_id)?;
+    let now = Utc::now();
+    let summary = build_finish_summary(&snap, now)?;
+    let actual_duration_seconds = summary.actual_duration_seconds;
+    let finished = sync.finish_run(&snap.run.id, Some(now), summary)?;
+    let pending_ops = sync.pending_outbox_count()?;
+    Ok(MeetingFinishReport {
+        run_id: finished.id,
+        completed_at: finished.completed_at.unwrap_or(now),
+        actual_duration_seconds,
+        pending_ops,
+    })
+}
+
+/// Render a meeting run's exact Markdown summary via `done_when_core::render_markdown`.
+pub fn summary(
+    ctx: &Context,
+    run_id: Option<&str>,
+    tz_raw: Option<&str>,
+) -> CliResult<MeetingSummaryReport> {
+    let tz = parse_tz(tz_raw)?;
+    let mut sync = ctx.meeting_sync_client()?;
+    let snap = load_run_snapshot(&mut sync, run_id)?;
+    let parsed = parse_meeting_yaml(&snap.run.resolved_template_yaml)
+        .map_err(|e| CliError::Usage(format!("parse run template YAML: {e}")))?;
+    let core_rc = snap
+        .roll_call
+        .as_ref()
+        .map(|rc| to_core_roll_call(&rc.data));
+    let template = applying_roll_call(&parsed, core_rc.as_ref(), &snap.run.id);
+    let core_events = to_core_events(&snap.events)?;
+    let core_notes = to_core_notes(&snap.notes)?;
+    let ratings = to_core_ratings(&snap.ratings);
+    let run_summary = to_core_run_summary(&snap.run);
+    let finished_at = snap.run.completed_at.unwrap_or_else(Utc::now);
+
+    let markdown = render_markdown(&ExportInput {
+        run: &run_summary,
+        template: &template,
+        events: &core_events,
+        notes: &core_notes,
+        ratings: &ratings,
+        finished_at,
+        wall_clock_tz: tz,
+    });
+
+    Ok(MeetingSummaryReport {
+        run_id: snap.run.id,
+        template_id: snap.run.template_id,
+        markdown,
+    })
+}
+
+/// Import a Meeting HUD workspace folder into the configured API server.
+pub fn import(ctx: &Context, folder: &Path, tz_raw: &str) -> CliResult<MeetingImportReport> {
+    let tz = parse_tz(Some(tz_raw))?;
+    let api = ctx.meeting_api_client()?;
+    let report = import_workspace(folder, &api, tz)?;
+    Ok(MeetingImportReport {
+        types_imported: report.types_imported,
+        types_skipped: report.types_skipped,
+        runs_imported: report.runs_imported,
+        runs_skipped: report.runs_skipped,
+        events_imported: report.events_imported,
+        notes_imported: report.notes_imported,
+        ratings_imported: report.ratings_imported,
+    })
+}
+
+/// Flush offline outbox operations and pull library (and optional run snapshot).
+pub fn sync_now(ctx: &Context, run_id: Option<&str>) -> CliResult<MeetingSyncReport> {
+    let mut sync = ctx.meeting_sync_client()?;
+    let flush = sync.flush_outbox()?;
+    let mut online = flush.online;
+    let mut last_error = flush.last_error;
+    let mut pulled_run_id = None;
+
+    let (types_count, runs_count) = match sync.pull_library() {
+        Ok(view) => (
+            view.types.len(),
+            view.unfinished.len() + view.completed.len(),
+        ),
+        Err(err) if err.is_network() => {
+            online = false;
+            if last_error.is_none() {
+                last_error = Some(err.to_string());
+            }
+            (
+                sync.list_local_types()?.len(),
+                sync.list_local_runs()?.len(),
+            )
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    if let Some(id) = run_id {
+        match sync.pull_run(id) {
+            Ok(snap) => pulled_run_id = Some(snap.run.id),
+            Err(err) if err.is_network() => {
+                online = false;
+                if last_error.is_none() {
+                    last_error = Some(err.to_string());
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    Ok(MeetingSyncReport {
+        flushed: flush.flushed,
+        remaining: sync.pending_outbox_count()?,
+        online,
+        last_error,
+        types_count,
+        runs_count,
+        pulled_run_id,
+    })
+}
+
+/// Resolve a run snapshot from local store, pulling from server when absent locally.
+pub(crate) fn load_run_snapshot(
+    sync: &mut SyncClient,
+    run_id: Option<&str>,
+) -> CliResult<LocalRunSnapshot> {
+    let id = match run_id {
+        Some(explicit) => explicit.to_owned(),
+        None => sync.current_run_id()?.ok_or_else(|| {
+            CliError::Usage(
+                "no active meeting run; pass a run ID or run `done-when meeting start`".to_owned(),
+            )
+        })?,
+    };
+    if let Some(local) = sync.load_local_run(&id)? {
+        return Ok(local);
+    }
+    Ok(sync.pull_run(&id)?)
+}
+
+/// Compute `FinishSummary` (actual duration + section/leaf elapsed seconds) via core pacing.
+pub(crate) fn build_finish_summary(
+    snap: &LocalRunSnapshot,
+    now: DateTime<Utc>,
+) -> CliResult<FinishSummary> {
+    let parsed = parse_meeting_yaml(&snap.run.resolved_template_yaml)
+        .map_err(|e| CliError::Usage(format!("parse run template YAML: {e}")))?;
+    let core_rc = snap
+        .roll_call
+        .as_ref()
+        .map(|rc| to_core_roll_call(&rc.data));
+    let template = applying_roll_call(&parsed, core_rc.as_ref(), &snap.run.id);
+    let core_events = to_core_events(&snap.events)?;
+    let completed = get_completed_paths(&core_events);
+    let pacing = compute_pacing(
+        &template,
+        &core_events,
+        &completed,
+        now,
+        snap.run.started_at,
+    );
+    Ok(FinishSummary {
+        actual_duration_seconds: ms_to_seconds(pacing.elapsed_ms),
+        section_elapsed_seconds: pacing
+            .sections
+            .iter()
+            .map(|s| (s.slug.clone(), ms_to_seconds(s.elapsed_ms)))
+            .collect(),
+        leaf_elapsed_seconds: pacing
+            .todo_allocations
+            .iter()
+            .map(|(path, alloc)| (path.clone(), ms_to_seconds(alloc.elapsed_ms)))
+            .collect(),
+    })
+}
+
+pub(crate) fn parse_tz(raw: Option<&str>) -> CliResult<Tz> {
+    match raw {
+        None => Ok(chrono_tz::UTC),
+        Some(name) => name
+            .trim()
+            .parse::<Tz>()
+            .map_err(|_| CliError::Usage(format!("unknown IANA timezone: {name}"))),
+    }
+}
+
+pub(crate) fn to_core_roll_call(data: &RollCallData) -> CoreRollCall {
+    CoreRollCall {
+        original: data.original.clone(),
+        present: data.present.clone(),
+        additional: data.additional.clone(),
+    }
+}
+
+pub(crate) fn to_core_events(events: &[DtoTimingEvent]) -> CliResult<Vec<CoreTimingEvent>> {
+    events
+        .iter()
+        .map(|ev| {
+            let event_type = match ev.event_type.as_str() {
+                "activated" => TimingEventType::Activated,
+                "deactivated" => TimingEventType::Deactivated,
+                "completed" => TimingEventType::Completed,
+                "uncompleted" => TimingEventType::Uncompleted,
+                other => {
+                    return Err(CliError::Client(ClientError::InvalidInput(format!(
+                        "invalid timing event type: {other}"
+                    ))));
+                }
+            };
+            Ok(CoreTimingEvent {
+                id: ev.id.clone(),
+                run_id: ev.run_id.clone(),
+                path: ev.path.clone(),
+                event_type,
+                timestamp: ev.timestamp,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn to_core_notes(notes: &[DtoRunNote]) -> CliResult<Vec<CoreRunNote>> {
+    notes
+        .iter()
+        .map(|n| {
+            let kind = match n.kind.as_str() {
+                "item" => NoteKind::Item,
+                "meeting" => NoteKind::Meeting,
+                "spin-off" => NoteKind::SpinOff,
+                other => {
+                    return Err(CliError::Client(ClientError::InvalidInput(format!(
+                        "invalid note kind: {other}"
+                    ))));
+                }
+            };
+            Ok(CoreRunNote {
+                id: n.id.clone(),
+                run_id: n.run_id.clone(),
+                path: n.path.clone(),
+                kind,
+                body: n.body.clone(),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn to_core_ratings(ratings: &[DtoRunRating]) -> BTreeMap<String, BTreeMap<String, i64>> {
+    let mut out: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+    for r in ratings {
+        out.entry(r.path.clone())
+            .or_default()
+            .insert(r.participant.clone(), i64::from(r.score));
+    }
+    out
+}
+
+pub(crate) fn to_core_run_summary(run: &done_when_client::dto::MeetingRun) -> MeetingRunSummary {
+    let duration_minutes = u32::try_from(run.duration_minutes.max(0)).unwrap_or(0);
+    MeetingRunSummary {
+        id: run.id.clone(),
+        template_id: run.template_id.clone(),
+        template_hash: run.template_hash.clone(),
+        started_at: run.started_at,
+        duration_minutes,
+        active_path: run.active_path.clone(),
+        completed_at: run.completed_at,
+    }
+}
+
+pub(crate) fn materialize_for_run(
+    resolved_yaml: &str,
+    roll_call: Option<&RollCallData>,
+    run_id: &str,
+) -> CliResult<MeetingTemplate> {
+    let parsed = parse_meeting_yaml(resolved_yaml)
+        .map_err(|e| CliError::Usage(format!("parse run template YAML: {e}")))?;
+    let core_rc = roll_call.map(to_core_roll_call);
+    Ok(applying_roll_call(&parsed, core_rc.as_ref(), run_id))
+}
+
+fn load_live_local_type(sync: &SyncClient, id: &str) -> CliResult<Option<MeetingType>> {
+    Ok(sync
+        .store()
+        .get_meeting_type(id)?
+        .filter(|mt| mt.deleted_at.is_none()))
+}
+
+fn parse_started(raw: Option<&str>) -> CliResult<DateTime<Utc>> {
+    match raw {
+        None => Ok(Utc::now()),
+        Some(text) => DateTime::parse_from_rfc3339(text.trim())
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|e| CliError::Usage(format!("invalid --started timestamp: {e}"))),
+    }
+}
+
+fn ms_to_seconds(ms: f64) -> i64 {
+    (ms / 1000.0).round().max(0.0) as i64
+}
+
+fn short_hash(hash: &str) -> &str {
+    hash.get(..12).unwrap_or(hash)
+}

@@ -1,0 +1,311 @@
+mod support;
+
+use std::fs;
+use std::path::PathBuf;
+
+use chrono_tz::UTC;
+use done_when_client::{MeetingApiClient, import_workspace};
+use done_when_core::{materialize_participants, parse_meeting_yaml};
+use rusqlite::{Connection, params};
+use support::MockServer;
+use uuid::Uuid;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("done-when-{label}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const STANDUP_YAML: &str = r#"title: Standup (YAML Wins)
+durationMinutes: 20
+participants:
+  - Alex
+  - Blair
+  - Casey
+sections:
+  - slug: updates
+    title: Updates
+    weight: 2
+    todos:
+      - kind: participants
+        order: random
+  - slug: pulse
+    title: Pulse
+    weight: 1
+    todos:
+      - slug: score
+        title: Score
+        kind: rating
+"#;
+
+const STANDUP_YML_LOSER: &str = r#"title: Standup (Should Lose)
+durationMinutes: 15
+participants:
+  - Alex
+sections:
+  - slug: updates
+    title: Updates
+    weight: 1
+"#;
+
+const RETRO_YML: &str = r#"title: Retro
+durationMinutes: 30
+participants:
+  - Alex
+  - Blair
+sections:
+  - slug: discuss
+    title: Discuss
+    weight: 1
+"#;
+
+const LEGACY_SCHEMA_SQL: &str = r#"
+CREATE TABLE meeting_runs (
+  id TEXT PRIMARY KEY,
+  template_id TEXT NOT NULL,
+  template_hash TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  duration_minutes INTEGER NOT NULL,
+  active_path TEXT,
+  completed_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE timing_events (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES meeting_runs(id),
+  path TEXT NOT NULL,
+  event_type TEXT NOT NULL CHECK(event_type IN ('activated','deactivated','completed','uncompleted')),
+  timestamp TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE run_notes (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES meeting_runs(id),
+  path TEXT,
+  kind TEXT NOT NULL CHECK(kind IN ('item','meeting','spin-off')),
+  body TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE run_roll_call (
+  run_id TEXT PRIMARY KEY REFERENCES meeting_runs(id),
+  data TEXT NOT NULL
+);
+CREATE TABLE run_ratings (
+  run_id TEXT NOT NULL REFERENCES meeting_runs(id),
+  path TEXT NOT NULL,
+  participant TEXT NOT NULL,
+  score INTEGER NOT NULL CHECK(score BETWEEN 1 AND 10),
+  PRIMARY KEY (run_id, path, participant)
+);
+CREATE TABLE template_snapshots (
+  hash TEXT PRIMARY KEY,
+  template_id TEXT NOT NULL,
+  content TEXT NOT NULL,
+  saved_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+"#;
+
+#[test]
+fn workspace_import_preserves_ids_prefers_yaml_and_is_idempotent() {
+    let dir = TempDir::new("import");
+    let meetings = dir.path().join("meetings");
+    fs::create_dir_all(&meetings).expect("create meetings dir");
+    fs::write(meetings.join("standup.yaml"), STANDUP_YAML).expect("write standup.yaml");
+    fs::write(meetings.join("standup.yml"), STANDUP_YML_LOSER).expect("write standup.yml");
+    fs::write(meetings.join("retro.yml"), RETRO_YML).expect("write retro.yml");
+
+    let run_id = "run-legacy-2026-12-19";
+    let snapshot_hash = "snap-hash-standup-01";
+    let db_path = dir.path().join("meeting-hud.db");
+    let conn = Connection::open(&db_path).expect("create legacy db");
+    conn.execute_batch(LEGACY_SCHEMA_SQL)
+        .expect("apply legacy schema");
+
+    conn.execute(
+        "INSERT INTO template_snapshots (hash, template_id, content) VALUES (?1, ?2, ?3)",
+        params![snapshot_hash, "standup", STANDUP_YAML],
+    )
+    .expect("insert snapshot");
+    conn.execute(
+        "INSERT INTO meeting_runs (id, template_id, template_hash, started_at, duration_minutes, active_path, completed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            run_id,
+            "standup",
+            snapshot_hash,
+            "2026-12-19T14:00:00.000Z",
+            20,
+            "updates/section",
+            "2026-12-19T14:18:00.000Z"
+        ],
+    )
+    .expect("insert run");
+
+    let events = [
+        (
+            "le-1",
+            "updates/section",
+            "activated",
+            "2026-12-19T14:00:00.000Z",
+        ),
+        (
+            "le-2",
+            "updates/alex",
+            "activated",
+            "2026-12-19T14:01:00.000Z",
+        ),
+        (
+            "le-3",
+            "updates/alex",
+            "completed",
+            "2026-12-19T14:05:00.000Z",
+        ),
+        (
+            "le-4",
+            "updates/blair",
+            "activated",
+            "2026-12-19T14:05:10.000Z",
+        ),
+        (
+            "le-5",
+            "updates/blair",
+            "completed",
+            "2026-12-19T14:10:00.000Z",
+        ),
+    ];
+    for (id, path, kind, ts) in events {
+        conn.execute(
+            "INSERT INTO timing_events (id, run_id, path, event_type, timestamp) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, run_id, path, kind, ts],
+        )
+        .expect("insert event");
+    }
+
+    conn.execute(
+        "INSERT INTO run_notes (id, run_id, path, kind, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            "ln-1",
+            run_id,
+            "updates/alex",
+            "item",
+            "Alex shipped parser"
+        ],
+    )
+    .expect("insert item note");
+    conn.execute(
+        "INSERT INTO run_notes (id, run_id, path, kind, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            "ln-2",
+            run_id,
+            Option::<String>::None,
+            "spin-off",
+            "Pair on benchmarks"
+        ],
+    )
+    .expect("insert spin-off note");
+    conn.execute(
+        "INSERT INTO run_roll_call (run_id, data) VALUES (?1, ?2)",
+        params![
+            run_id,
+            r#"{"original":["Alex","Blair","Casey"],"present":["Alex","Blair","Casey"],"additional":[]}"#
+        ],
+    )
+    .expect("insert roll call");
+
+    for (participant, score) in [("Alex", 9), ("Blair", 8), ("Casey", 7)] {
+        conn.execute(
+            "INSERT INTO run_ratings (run_id, path, participant, score) VALUES (?1, ?2, ?3, ?4)",
+            params![run_id, "pulse/score", participant, score],
+        )
+        .expect("insert rating");
+    }
+    drop(conn);
+
+    let server = MockServer::start();
+    let api = MeetingApiClient::new(
+        server.base_url(),
+        None,
+        Some("owner-token-import-123456".into()),
+    );
+
+    let report = import_workspace(dir.path(), &api, UTC).expect("first import");
+    assert_eq!(report.types_imported, 2);
+    assert_eq!(report.types_skipped, 0);
+    assert_eq!(report.runs_imported, 1);
+    assert_eq!(report.runs_skipped, 0);
+    assert_eq!(report.events_imported, 5);
+    assert_eq!(report.notes_imported, 2);
+    assert_eq!(report.ratings_imported, 3);
+
+    // .yaml wins over .yml for the same stem.
+    let listed = api.list_meeting_types().expect("list meeting types");
+    let standup = listed
+        .types
+        .iter()
+        .find(|t| t.id == "standup")
+        .expect("standup imported");
+    assert_eq!(standup.title, "Standup (YAML Wins)");
+    assert!(listed.types.iter().any(|t| t.id == "retro"));
+
+    // Run ID, events, notes, roll call, ratings, finish summary, and FNV-1a order preserved.
+    let snap = api.get_run(run_id, None).expect("get imported run");
+    assert_eq!(snap.run.id, run_id);
+    assert_eq!(snap.run.template_id, "standup");
+    assert_eq!(snap.run.template_hash, snapshot_hash);
+    assert!(snap.run.completed_at.is_some());
+    assert!(snap.run.finish_summary.is_some());
+
+    let event_ids: Vec<&str> = snap.events.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(event_ids, vec!["le-1", "le-2", "le-3", "le-4", "le-5"]);
+    assert_eq!(snap.notes.len(), 2);
+    assert!(snap.notes.iter().any(|n| n.kind == "spin-off"));
+    assert_eq!(snap.ratings.len(), 3);
+    let rc = snap.roll_call.expect("roll call imported");
+    assert_eq!(rc.data.present, vec!["Alex", "Blair", "Casey"]);
+
+    let expected_tpl = parse_meeting_yaml(STANDUP_YAML).expect("parse expected yaml");
+    let imported_tpl =
+        parse_meeting_yaml(&snap.run.resolved_template_yaml).expect("parse imported yaml");
+    let expected_order: Vec<String> = materialize_participants(&expected_tpl, run_id).sections[0]
+        .items
+        .iter()
+        .filter(|i| i.is_participant)
+        .map(|i| i.slug.clone())
+        .collect();
+    let imported_order: Vec<String> = materialize_participants(&imported_tpl, &snap.run.id)
+        .sections[0]
+        .items
+        .iter()
+        .filter(|i| i.is_participant)
+        .map(|i| i.slug.clone())
+        .collect();
+    assert_eq!(imported_order, expected_order);
+
+    // Rerun must import nothing and send zero write requests.
+    server.reset_write_requests();
+    let rerun = import_workspace(dir.path(), &api, UTC).expect("second import");
+    assert_eq!(rerun.types_imported, 0);
+    assert_eq!(rerun.types_skipped, 2);
+    assert_eq!(rerun.runs_imported, 0);
+    assert_eq!(rerun.runs_skipped, 1);
+    assert_eq!(rerun.events_imported, 0);
+    assert_eq!(rerun.notes_imported, 0);
+    assert_eq!(rerun.ratings_imported, 0);
+    assert_eq!(server.write_requests(), 0);
+}

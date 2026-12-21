@@ -2,6 +2,7 @@
 
 mod commands;
 mod mcp;
+mod meeting;
 mod operations;
 mod support;
 mod watch;

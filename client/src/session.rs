@@ -1,0 +1,154 @@
+//! Host discovery, native sign-in session, and share-card fetching via `custd-sdk`.
+
+use std::cell::OnceCell;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use custd_sdk::{
+    AppClient, HostedAppDiscovery, KeyringTokenStore, NativeSignIn, TokenStore,
+    read_hosted_app_discovery,
+};
+
+use crate::error::{ClientError, ClientResult};
+
+/// The production environment of the Done When app.
+pub const DEFAULT_HOST: &str = "https://done-when.custd.dev";
+const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_CARD_BYTES: u64 = 4 << 20;
+
+/// Client session holding the app host, optional API base override, owner token,
+/// credential store, and lazily cached discovery document.
+pub struct ClientSession {
+    /// The app's origin, for example `https://done-when.custd.dev`.
+    pub host: String,
+    token_store: Arc<dyn TokenStore>,
+    api_base_url: Option<String>,
+    owner_token: Option<String>,
+    discovery: OnceCell<HostedAppDiscovery>,
+}
+
+impl fmt::Debug for ClientSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientSession")
+            .field("host", &self.host)
+            .field("api_base_url", &self.api_base_url)
+            .field("has_owner_token", &self.owner_token.is_some())
+            .field("has_discovery", &self.discovery.get().is_some())
+            .finish()
+    }
+}
+
+impl ClientSession {
+    pub fn new(host: impl Into<String>) -> Self {
+        Self::with_token_store(host, Arc::new(KeyringTokenStore::new()))
+    }
+
+    pub fn with_token_store(host: impl Into<String>, token_store: Arc<dyn TokenStore>) -> Self {
+        Self {
+            host: normalize_origin(&host.into()),
+            token_store,
+            api_base_url: None,
+            owner_token: None,
+            discovery: OnceCell::new(),
+        }
+    }
+
+    pub fn with_api_base_url(mut self, base_url: impl Into<String>) -> Self {
+        let normalized = normalize_origin(&base_url.into());
+        self.api_base_url = if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        };
+        self
+    }
+
+    pub fn with_owner_token(mut self, token: impl Into<String>) -> Self {
+        let trimmed = token.into().trim().to_owned();
+        self.owner_token = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        self
+    }
+
+    /// API origin for `/api/v1/*` requests, defaulting to `host`.
+    pub fn api_base_url(&self) -> &str {
+        self.api_base_url.as_deref().unwrap_or(&self.host)
+    }
+
+    /// Owner-link capability token, if configured.
+    pub fn owner_token(&self) -> Option<&str> {
+        self.owner_token.as_deref()
+    }
+
+    pub fn discovery(&self) -> ClientResult<&HostedAppDiscovery> {
+        if let Some(discovery) = self.discovery.get() {
+            return Ok(discovery);
+        }
+        let discovery = read_hosted_app_discovery(&self.host)?;
+        Ok(self.discovery.get_or_init(|| discovery))
+    }
+
+    /// Native sign-in session backed by the app's published `nativeSignIn` client and the
+    /// configured credential store (OS keychain by default).
+    pub fn native_sign_in(&self) -> ClientResult<NativeSignIn> {
+        let native = self.discovery()?.native_sign_in.clone().ok_or_else(|| {
+            ClientError::InvalidInput(format!("{} does not offer native sign-in", self.host))
+        })?;
+        Ok(NativeSignIn::from_native(
+            native,
+            Arc::clone(&self.token_store),
+        ))
+    }
+
+    /// Current access token for this host, refreshed automatically when expiring, or `None`
+    /// when nobody is signed in (or the host has no native sign-in / no keyring is present).
+    pub fn access_token(&self) -> ClientResult<Option<String>> {
+        let Some(native) = self.discovery()?.native_sign_in.clone() else {
+            return Ok(None);
+        };
+        let session = NativeSignIn::from_native(native, Arc::clone(&self.token_store));
+        Ok(session.access_token().ok())
+    }
+
+    /// Whether a live signed-in session is available for this host.
+    pub fn signed_in(&self) -> ClientResult<bool> {
+        Ok(self.access_token()?.is_some())
+    }
+
+    /// The SDK's app client, built per call so an expired token refreshes or stops being sent.
+    pub fn app_client(&self) -> ClientResult<AppClient> {
+        let app = AppClient::from_discovery(self.discovery()?, &self.host);
+        Ok(match self.access_token()? {
+            Some(token) => app.with_user_token(token),
+            None => app,
+        })
+    }
+}
+
+/// One GET of a share-card PNG served by the app's host.
+pub fn fetch_card(url: &str) -> ClientResult<Vec<u8>> {
+    let config = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_global(Some(FETCH_TIMEOUT))
+        .user_agent(custd_sdk::SDK_IDENTITY)
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let mut response = agent
+        .get(url)
+        .call()
+        .map_err(|e| ClientError::Network(format!("GET {url}: {e}")))?;
+    response
+        .body_mut()
+        .with_config()
+        .limit(MAX_CARD_BYTES)
+        .read_to_vec()
+        .map_err(|e| ClientError::Network(format!("GET {url}: {e}")))
+}
+
+fn normalize_origin(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_owned()
+}
