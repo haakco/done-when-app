@@ -1,0 +1,423 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/haakco/done-when-app/server/internal/auth"
+	"github.com/haakco/done-when-app/server/internal/model"
+)
+
+// CreateRunInput holds client-supplied inputs for starting a new meeting run.
+type CreateRunInput struct {
+	ID                   string
+	TemplateID           string
+	TemplateHash         string
+	ResolvedTemplateYAML string
+	StartedAt            time.Time
+	DurationMinutes      int
+	InitialEventID       string
+	InitialPath          string
+	InitialTimestamp     *time.Time
+}
+
+// UpdateBoundsInput holds new start/duration bounds for an open run.
+type UpdateBoundsInput struct {
+	RunID           string
+	StartedAt       time.Time
+	DurationMinutes int
+}
+
+// AppendEventInput represents one client-created timing event in a batch append.
+type AppendEventInput struct {
+	ID        string
+	Path      string
+	EventType string
+	Timestamp time.Time
+}
+
+// UpsertNoteInput holds inputs for a revision-guarded note save.
+type UpsertNoteInput struct {
+	RunID    string
+	NoteID   string
+	Path     *string
+	Kind     string
+	Body     string
+	Revision int64
+}
+
+// UpsertRollCallInput holds inputs for a revision-guarded roll call save.
+type UpsertRollCallInput struct {
+	RunID    string
+	Data     model.RollCallData
+	Revision int64
+}
+
+// FinishRunInput holds inputs for idempotently finishing a run.
+type FinishRunInput struct {
+	RunID       string
+	CompletedAt *time.Time
+	Summary     model.FinishSummary
+}
+
+// CreateRun persists a new run snapshot and its initial activated event stamped <= now.
+func (s *Service) CreateRun(ctx context.Context, owner model.Owner, input CreateRunInput) (model.MeetingRun, []model.TimingEvent, error) {
+	if err := validateCreateRunInput(owner, input); err != nil {
+		return model.MeetingRun{}, nil, err
+	}
+	now := s.ServerTime()
+	hash := strings.TrimSpace(input.TemplateHash)
+	if hash == "" {
+		hash = sha256Hex(input.ResolvedTemplateYAML)
+	}
+	initTS := input.StartedAt.UTC()
+	if input.InitialTimestamp != nil && !input.InitialTimestamp.IsZero() {
+		initTS = input.InitialTimestamp.UTC()
+	}
+	if initTS.After(now) {
+		initTS = now
+	}
+	activePath := strings.TrimSpace(input.InitialPath)
+	params := CreateRunParams{
+		Run: model.MeetingRun{
+			ID:                   strings.TrimSpace(input.ID),
+			TemplateID:           strings.TrimSpace(input.TemplateID),
+			TemplateHash:         hash,
+			ResolvedTemplateYAML: input.ResolvedTemplateYAML,
+			StartedAt:            input.StartedAt.UTC(),
+			DurationMinutes:      input.DurationMinutes,
+			ActivePath:           &activePath,
+			ChangeSeq:            1,
+			CreatedAt:            now,
+			UpdatedAt:            now,
+		},
+		InitialEvent: model.TimingEvent{
+			ID:        strings.TrimSpace(input.InitialEventID),
+			RunID:     strings.TrimSpace(input.ID),
+			Seq:       1,
+			Path:      activePath,
+			EventType: model.EventActivated,
+			Timestamp: initTS,
+			CreatedAt: now,
+		},
+	}
+	return s.repo.CreateRun(ctx, owner, params)
+}
+
+func validateCreateRunInput(owner model.Owner, input CreateRunInput) error {
+	if !isValidOwner(owner) {
+		return fmt.Errorf("%w: invalid owner", model.ErrForbidden)
+	}
+	for field, value := range map[string]string{
+		"id":                   input.ID,
+		"templateId":           input.TemplateID,
+		"resolvedTemplateYaml": input.ResolvedTemplateYAML,
+		"initialEventId":       input.InitialEventID,
+		"initialPath":          input.InitialPath,
+	} {
+		if err := requireNonEmpty(field, value); err != nil {
+			return err
+		}
+	}
+	if _, err := parseYAMLTitle(input.ResolvedTemplateYAML); err != nil {
+		return err
+	}
+	if input.DurationMinutes <= 0 {
+		return fmt.Errorf("%w: durationMinutes must be positive", model.ErrInvalidInput)
+	}
+	if input.StartedAt.IsZero() {
+		return fmt.Errorf("%w: startedAt is required", model.ErrInvalidInput)
+	}
+	return nil
+}
+
+// GetRun returns the run projection with events strictly after sinceSeq and current serverTime.
+func (s *Service) GetRun(ctx context.Context, owner model.Owner, runID string, sinceSeq int64) (model.RunSnapshot, error) {
+	if !isValidOwner(owner) {
+		return model.RunSnapshot{}, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
+	}
+	if err := requireNonEmpty("runId", runID); err != nil {
+		return model.RunSnapshot{}, err
+	}
+	if sinceSeq < 0 {
+		return model.RunSnapshot{}, fmt.Errorf("%w: sinceSeq must be non-negative", model.ErrInvalidInput)
+	}
+	snap, err := s.repo.GetRunSnapshot(ctx, owner, strings.TrimSpace(runID), sinceSeq)
+	if err != nil {
+		return model.RunSnapshot{}, err
+	}
+	snap.ServerTime = s.ServerTime()
+	return snap, nil
+}
+
+// GetRunByShareToken returns a read-only run snapshot without owner metadata.
+func (s *Service) GetRunByShareToken(ctx context.Context, rawToken string, sinceSeq int64) (model.RunSnapshot, error) {
+	token := strings.TrimSpace(rawToken)
+	if len(token) < 16 {
+		return model.RunSnapshot{}, fmt.Errorf("%w: invalid share token", model.ErrNotFound)
+	}
+	if sinceSeq < 0 {
+		return model.RunSnapshot{}, fmt.Errorf("%w: sinceSeq must be non-negative", model.ErrInvalidInput)
+	}
+	snap, err := s.repo.GetRunByShareTokenHash(ctx, auth.HashToken(token), sinceSeq)
+	if err != nil {
+		return model.RunSnapshot{}, err
+	}
+	snap.ServerTime = s.ServerTime()
+	return snap, nil
+}
+
+// UpdateBounds updates run start time and duration without mutating timing events.
+func (s *Service) UpdateBounds(ctx context.Context, owner model.Owner, input UpdateBoundsInput) (model.MeetingRun, error) {
+	if !isValidOwner(owner) {
+		return model.MeetingRun{}, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
+	}
+	if err := requireNonEmpty("runId", input.RunID); err != nil {
+		return model.MeetingRun{}, err
+	}
+	if input.DurationMinutes <= 0 {
+		return model.MeetingRun{}, fmt.Errorf("%w: durationMinutes must be positive", model.ErrInvalidInput)
+	}
+	if input.StartedAt.IsZero() {
+		return model.MeetingRun{}, fmt.Errorf("%w: startedAt is required", model.ErrInvalidInput)
+	}
+	return s.repo.UpdateRunBounds(ctx, owner, UpdateBoundsParams{
+		RunID:           strings.TrimSpace(input.RunID),
+		StartedAt:       input.StartedAt.UTC(),
+		DurationMinutes: input.DurationMinutes,
+		Now:             s.ServerTime(),
+	})
+}
+
+// AppendEvents appends timing events atomically with server-assigned monotonic seqs.
+func (s *Service) AppendEvents(ctx context.Context, owner model.Owner, runID string, inputs []AppendEventInput) ([]model.TimingEvent, int64, error) {
+	if !isValidOwner(owner) {
+		return nil, 0, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
+	}
+	if err := requireNonEmpty("runId", runID); err != nil {
+		return nil, 0, err
+	}
+	if len(inputs) == 0 {
+		return nil, 0, fmt.Errorf("%w: events list cannot be empty", model.ErrInvalidInput)
+	}
+	items := make([]EventBatchItem, 0, len(inputs))
+	for _, ev := range inputs {
+		item, err := validateEventInput(ev)
+		if err != nil {
+			return nil, 0, err
+		}
+		items = append(items, item)
+	}
+	return s.repo.AppendEvents(ctx, owner, strings.TrimSpace(runID), items, s.ServerTime())
+}
+
+func validateEventInput(ev AppendEventInput) (EventBatchItem, error) {
+	if err := requireNonEmpty("event.id", ev.ID); err != nil {
+		return EventBatchItem{}, err
+	}
+	if err := requireNonEmpty("event.path", ev.Path); err != nil {
+		return EventBatchItem{}, err
+	}
+	if !isValidEventType(ev.EventType) {
+		return EventBatchItem{}, fmt.Errorf("%w: invalid eventType %q", model.ErrInvalidInput, ev.EventType)
+	}
+	if ev.Timestamp.IsZero() {
+		return EventBatchItem{}, fmt.Errorf("%w: event.timestamp is required", model.ErrInvalidInput)
+	}
+	return EventBatchItem{
+		ID:        strings.TrimSpace(ev.ID),
+		Path:      strings.TrimSpace(ev.Path),
+		EventType: ev.EventType,
+		Timestamp: ev.Timestamp.UTC(),
+	}, nil
+}
+
+func isValidEventType(kind string) bool {
+	switch kind {
+	case model.EventActivated, model.EventDeactivated, model.EventCompleted, model.EventUncompleted:
+		return true
+	default:
+		return false
+	}
+}
+
+// UpsertNote writes a note only when revision exceeds the stored revision.
+func (s *Service) UpsertNote(ctx context.Context, owner model.Owner, input UpsertNoteInput) (model.RunNote, int64, error) {
+	if !isValidOwner(owner) {
+		return model.RunNote{}, 0, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
+	}
+	if err := requireNonEmpty("runId", input.RunID); err != nil {
+		return model.RunNote{}, 0, err
+	}
+	if err := requireNonEmpty("noteId", input.NoteID); err != nil {
+		return model.RunNote{}, 0, err
+	}
+	if !isValidNoteKind(input.Kind) {
+		return model.RunNote{}, 0, fmt.Errorf("%w: invalid note kind %q", model.ErrInvalidInput, input.Kind)
+	}
+	if input.Revision < 1 {
+		return model.RunNote{}, 0, fmt.Errorf("%w: revision must be >= 1", model.ErrInvalidInput)
+	}
+	var path *string
+	if input.Path != nil {
+		trimmed := strings.TrimSpace(*input.Path)
+		if trimmed != "" {
+			path = &trimmed
+		}
+	}
+	return s.repo.UpsertNote(ctx, owner, UpsertNoteParams{
+		ID:       strings.TrimSpace(input.NoteID),
+		RunID:    strings.TrimSpace(input.RunID),
+		Path:     path,
+		Kind:     input.Kind,
+		Body:     input.Body,
+		Revision: input.Revision,
+		Now:      s.ServerTime(),
+	})
+}
+
+func isValidNoteKind(kind string) bool {
+	switch kind {
+	case model.NoteKindItem, model.NoteKindMeeting, model.NoteKindSpinOff:
+		return true
+	default:
+		return false
+	}
+}
+
+// UpsertRollCall writes roll call state only when revision exceeds the stored revision.
+func (s *Service) UpsertRollCall(ctx context.Context, owner model.Owner, input UpsertRollCallInput) (model.RunRollCall, int64, error) {
+	if !isValidOwner(owner) {
+		return model.RunRollCall{}, 0, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
+	}
+	if err := requireNonEmpty("runId", input.RunID); err != nil {
+		return model.RunRollCall{}, 0, err
+	}
+	if input.Revision < 1 {
+		return model.RunRollCall{}, 0, fmt.Errorf("%w: revision must be >= 1", model.ErrInvalidInput)
+	}
+	return s.repo.UpsertRollCall(ctx, owner, UpsertRollCallParams{
+		RunID:    strings.TrimSpace(input.RunID),
+		Data:     normalizeRollCall(input.Data),
+		Revision: input.Revision,
+		Now:      s.ServerTime(),
+	})
+}
+
+func normalizeRollCall(d model.RollCallData) model.RollCallData {
+	if d.Original == nil {
+		d.Original = []string{}
+	}
+	if d.Present == nil {
+		d.Present = []string{}
+	}
+	if d.Additional == nil {
+		d.Additional = []string{}
+	}
+	return d
+}
+
+// UpdateRatings sets (1..10) or clears (nil) participant ratings on an open run.
+func (s *Service) UpdateRatings(ctx context.Context, owner model.Owner, runID string, updates []model.RatingUpdate) ([]model.RunRating, int64, error) {
+	if !isValidOwner(owner) {
+		return nil, 0, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
+	}
+	if err := requireNonEmpty("runId", runID); err != nil {
+		return nil, 0, err
+	}
+	if len(updates) == 0 {
+		return nil, 0, fmt.Errorf("%w: ratings list cannot be empty", model.ErrInvalidInput)
+	}
+	cleaned := make([]model.RatingUpdate, 0, len(updates))
+	for _, u := range updates {
+		item, err := validateRatingUpdate(u)
+		if err != nil {
+			return nil, 0, err
+		}
+		cleaned = append(cleaned, item)
+	}
+	return s.repo.UpdateRatings(ctx, owner, strings.TrimSpace(runID), cleaned, s.ServerTime())
+}
+
+func validateRatingUpdate(u model.RatingUpdate) (model.RatingUpdate, error) {
+	if err := requireNonEmpty("rating.path", u.Path); err != nil {
+		return model.RatingUpdate{}, err
+	}
+	if err := requireNonEmpty("rating.participant", u.Participant); err != nil {
+		return model.RatingUpdate{}, err
+	}
+	if u.Score != nil && (*u.Score < 1 || *u.Score > 10) {
+		return model.RatingUpdate{}, fmt.Errorf("%w: rating score must be between 1 and 10", model.ErrInvalidInput)
+	}
+	return model.RatingUpdate{
+		Path:        strings.TrimSpace(u.Path),
+		Participant: strings.TrimSpace(u.Participant),
+		Score:       u.Score,
+	}, nil
+}
+
+// FinishRun idempotently marks a run completed and stores its finish summary.
+func (s *Service) FinishRun(ctx context.Context, owner model.Owner, input FinishRunInput) (model.MeetingRun, bool, error) {
+	if !isValidOwner(owner) {
+		return model.MeetingRun{}, false, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
+	}
+	if err := requireNonEmpty("runId", input.RunID); err != nil {
+		return model.MeetingRun{}, false, err
+	}
+	now := s.ServerTime()
+	completedAt := now
+	if input.CompletedAt != nil && !input.CompletedAt.IsZero() {
+		completedAt = input.CompletedAt.UTC()
+	}
+	summary := normalizeFinishSummary(input.Summary)
+	if summary.ActualDurationSeconds < 0 {
+		return model.MeetingRun{}, false, fmt.Errorf("%w: actualDurationSeconds cannot be negative", model.ErrInvalidInput)
+	}
+	return s.repo.FinishRun(ctx, owner, FinishRunParams{
+		RunID:       strings.TrimSpace(input.RunID),
+		CompletedAt: completedAt,
+		Summary:     summary,
+		Now:         now,
+	})
+}
+
+func normalizeFinishSummary(s model.FinishSummary) model.FinishSummary {
+	if s.SectionElapsedSeconds == nil {
+		s.SectionElapsedSeconds = map[string]int64{}
+	}
+	if s.LeafElapsedSeconds == nil {
+		s.LeafElapsedSeconds = map[string]int64{}
+	}
+	return s
+}
+
+// CreateShareLink mints a fresh read-only share token and stores its SHA-256 hash on the run.
+func (s *Service) CreateShareLink(ctx context.Context, owner model.Owner, runID string) (string, error) {
+	if !isValidOwner(owner) {
+		return "", fmt.Errorf("%w: invalid owner", model.ErrForbidden)
+	}
+	if err := requireNonEmpty("runId", runID); err != nil {
+		return "", err
+	}
+	token, err := auth.GenerateToken()
+	if err != nil {
+		return "", err
+	}
+	if err := s.repo.SetShareTokenHash(ctx, owner, strings.TrimSpace(runID), auth.HashToken(token), s.ServerTime()); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// DeleteRun removes a run and all dependent records in one transaction.
+func (s *Service) DeleteRun(ctx context.Context, owner model.Owner, runID string) error {
+	if !isValidOwner(owner) {
+		return fmt.Errorf("%w: invalid owner", model.ErrForbidden)
+	}
+	if err := requireNonEmpty("runId", runID); err != nil {
+		return err
+	}
+	return s.repo.DeleteRun(ctx, owner, strings.TrimSpace(runID), s.ServerTime())
+}

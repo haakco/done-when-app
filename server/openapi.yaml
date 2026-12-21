@@ -1,0 +1,841 @@
+openapi: 3.1.0
+info:
+  title: Done When Meeting HUD API
+  version: 0.1.0
+  description: >
+    Backend API for Done When meeting types, runs, append-only timing events,
+    notes, roll calls, ratings, library summaries, owner links, and read-only share links.
+servers:
+  - url: http://localhost:8080
+paths:
+  /healthz:
+    get:
+      summary: Liveness probe
+      responses:
+        "200":
+          description: Server is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusResponse"
+  /readyz:
+    get:
+      summary: Readiness probe (checks PostgreSQL connectivity)
+      responses:
+        "200":
+          description: Server is ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusResponse"
+        "503":
+          description: Database unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/owner-links:
+    post:
+      summary: Mint a new anonymous owner-link token
+      responses:
+        "201":
+          description: Fresh owner token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OwnerLinkResponse"
+  /api/v1/owner-links/claim:
+    post:
+      summary: Claim all records owned by an owner-link into the authenticated account
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: header
+          name: X-DoneWhen-Owner-Token
+          required: true
+          schema:
+            type: string
+            minLength: 16
+      responses:
+        "200":
+          description: Claim completed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClaimOwnerLinkResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/library:
+    get:
+      summary: List Current, Unfinished, and Completed runs plus per-type averages
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      responses:
+        "200":
+          description: Library projection
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LibraryView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/meeting-types:
+    get:
+      summary: List active meeting types for the caller
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      responses:
+        "200":
+          description: Meeting type summaries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MeetingTypeListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/meeting-types/import:
+    post:
+      summary: Import one or more meeting type YAML templates
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImportMeetingTypesRequest"
+      responses:
+        "200":
+          description: Imported meeting types
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportMeetingTypesResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/v1/meeting-types/{id}:
+    get:
+      summary: Get one active meeting type
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/MeetingTypeID"
+      responses:
+        "200":
+          description: Meeting type
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MeetingTypeResponse"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    put:
+      summary: Create or update a meeting type (creates a new version when content or title changes)
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/MeetingTypeID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveMeetingTypeRequest"
+      responses:
+        "200":
+          description: Saved meeting type
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MeetingTypeResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+    delete:
+      summary: Soft-delete a meeting type
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/MeetingTypeID"
+      responses:
+        "204":
+          description: Deleted
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/meeting-types/{id}/export:
+    get:
+      summary: Export a meeting type as YAML
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/MeetingTypeID"
+      responses:
+        "200":
+          description: YAML template file
+          content:
+            text/yaml:
+              schema:
+                type: string
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/meeting-runs:
+    post:
+      summary: Create a meeting run with its initial activated event and set latest_run_id
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRunRequest"
+      responses:
+        "201":
+          description: Created (or existing run on same-owner retry)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateRunResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /api/v1/meeting-runs/{id}:
+    get:
+      summary: Read a meeting run snapshot with optional sinceSeq event filter
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RunID"
+        - $ref: "#/components/parameters/SinceSeq"
+      responses:
+        "200":
+          description: Run snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunSnapshot"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      summary: Delete a meeting run and all child records atomically
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RunID"
+      responses:
+        "204":
+          description: Deleted
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/meeting-runs/{id}/bounds:
+    patch:
+      summary: Update startedAt and durationMinutes without modifying timing events
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RunID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateBoundsRequest"
+      responses:
+        "200":
+          description: Updated run
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunResponse"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /api/v1/meeting-runs/{id}/events:
+    post:
+      summary: Append a batch of timing events idempotently with monotonic server seq
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RunID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppendEventsRequest"
+      responses:
+        "200":
+          description: Persisted events with assigned sequences
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppendEventsResponse"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /api/v1/meeting-runs/{id}/notes/{noteId}:
+    put:
+      summary: Upsert a note when revision strictly exceeds the stored revision
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RunID"
+        - in: path
+          name: noteId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertNoteRequest"
+      responses:
+        "200":
+          description: Authoritative stored note
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NoteResponse"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /api/v1/meeting-runs/{id}/roll-call:
+    put:
+      summary: Upsert roll call when revision strictly exceeds the stored revision
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RunID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertRollCallRequest"
+      responses:
+        "200":
+          description: Authoritative stored roll call
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RollCallResponse"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /api/v1/meeting-runs/{id}/ratings:
+    put:
+      summary: Set (1..10) or clear (null) participant ratings
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RunID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateRatingsRequest"
+      responses:
+        "200":
+          description: Updated ratings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RatingsResponse"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /api/v1/meeting-runs/{id}/finish:
+    post:
+      summary: Idempotently finish a meeting run and store its finish summary
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RunID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FinishRunRequest"
+      responses:
+        "200":
+          description: Finished run
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FinishRunResponse"
+  /api/v1/meeting-runs/{id}/share-link:
+    post:
+      summary: Mint a fresh read-only share token for a run
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RunID"
+      responses:
+        "200":
+          description: Share token returned once
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ShareLinkResponse"
+  /api/v1/share/{token}:
+    get:
+      summary: Public read-only view of a shared run (omits owner metadata)
+      parameters:
+        - in: path
+          name: token
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/SinceSeq"
+      responses:
+        "200":
+          description: Shared run snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunSnapshot"
+        "404":
+          $ref: "#/components/responses/NotFound"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    ownerLinkAuth:
+      type: apiKey
+      in: header
+      name: X-DoneWhen-Owner-Token
+  parameters:
+    MeetingTypeID:
+      in: path
+      name: id
+      required: true
+      schema:
+        type: string
+    RunID:
+      in: path
+      name: id
+      required: true
+      schema:
+        type: string
+    SinceSeq:
+      in: query
+      name: sinceSeq
+      required: false
+      schema:
+        type: integer
+        format: int64
+        minimum: 0
+  responses:
+    BadRequest:
+      description: Invalid input or malformed JSON
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Missing or invalid credentials
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Conflict:
+      description: Conflict or finished run rejected mutation
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ServiceUnavailable:
+      description: Dependency or auth keys unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error, message]
+      properties:
+        error: { type: string }
+        message: { type: string }
+    StatusResponse:
+      type: object
+      required: [status, serverTime]
+      properties:
+        status: { type: string }
+        serverTime: { type: string, format: date-time }
+    OwnerLinkResponse:
+      type: object
+      required: [ownerToken, serverTime]
+      properties:
+        ownerToken: { type: string }
+        serverTime: { type: string, format: date-time }
+    ClaimResult:
+      type: object
+      required: [movedTypes, skippedConflictTypes, movedRuns, updatedSessionState]
+      properties:
+        movedTypes: { type: integer }
+        skippedConflictTypes: { type: integer }
+        movedRuns: { type: integer }
+        updatedSessionState: { type: boolean }
+    ClaimOwnerLinkResponse:
+      type: object
+      required: [result, serverTime]
+      properties:
+        result: { $ref: "#/components/schemas/ClaimResult" }
+        serverTime: { type: string, format: date-time }
+    MeetingType:
+      type: object
+      required: [id, title, yamlContent, contentHash, version, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        yamlContent: { type: string }
+        contentHash: { type: string }
+        version: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        deletedAt: { type: string, format: date-time, nullable: true }
+    MeetingTypeSummary:
+      type: object
+      required: [id, title, contentHash, version, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        contentHash: { type: string }
+        version: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    MeetingTypeListResponse:
+      type: object
+      required: [types, serverTime]
+      properties:
+        types:
+          type: array
+          items: { $ref: "#/components/schemas/MeetingTypeSummary" }
+        serverTime: { type: string, format: date-time }
+    MeetingTypeResponse:
+      type: object
+      required: [type, serverTime]
+      properties:
+        type: { $ref: "#/components/schemas/MeetingType" }
+        serverTime: { type: string, format: date-time }
+    SaveMeetingTypeRequest:
+      type: object
+      additionalProperties: false
+      required: [yamlContent]
+      properties:
+        title: { type: string }
+        yamlContent: { type: string }
+    ImportMeetingTypeItem:
+      type: object
+      additionalProperties: false
+      required: [id, yamlContent]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        yamlContent: { type: string }
+    ImportMeetingTypesRequest:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/ImportMeetingTypeItem" }
+    ImportMeetingTypesResponse:
+      type: object
+      required: [types, serverTime]
+      properties:
+        types:
+          type: array
+          items: { $ref: "#/components/schemas/MeetingType" }
+        serverTime: { type: string, format: date-time }
+    FinishSummary:
+      type: object
+      additionalProperties: false
+      required: [actualDurationSeconds, sectionElapsedSeconds, leafElapsedSeconds]
+      properties:
+        actualDurationSeconds: { type: integer, format: int64, minimum: 0 }
+        sectionElapsedSeconds:
+          type: object
+          additionalProperties: { type: integer, format: int64 }
+        leafElapsedSeconds:
+          type: object
+          additionalProperties: { type: integer, format: int64 }
+    MeetingRun:
+      type: object
+      required: [id, templateId, templateHash, resolvedTemplateYaml, startedAt, durationMinutes, changeSeq, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        templateId: { type: string }
+        templateHash: { type: string }
+        resolvedTemplateYaml: { type: string }
+        startedAt: { type: string, format: date-time }
+        durationMinutes: { type: integer, minimum: 1 }
+        activePath: { type: string, nullable: true }
+        completedAt: { type: string, format: date-time, nullable: true }
+        changeSeq: { type: integer, format: int64 }
+        finishSummary: { $ref: "#/components/schemas/FinishSummary" }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    TimingEvent:
+      type: object
+      required: [id, runId, seq, path, eventType, timestamp, createdAt]
+      properties:
+        id: { type: string }
+        runId: { type: string }
+        seq: { type: integer, format: int64 }
+        path: { type: string }
+        eventType: { type: string, enum: [activated, deactivated, completed, uncompleted] }
+        timestamp: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time }
+    RunNote:
+      type: object
+      required: [id, runId, kind, body, revision, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        runId: { type: string }
+        path: { type: string, nullable: true }
+        kind: { type: string, enum: [item, meeting, spin-off] }
+        body: { type: string }
+        revision: { type: integer, format: int64 }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    RollCallData:
+      type: object
+      additionalProperties: false
+      required: [original, present, additional]
+      properties:
+        original: { type: array, items: { type: string } }
+        present: { type: array, items: { type: string } }
+        additional: { type: array, items: { type: string } }
+    RunRollCall:
+      type: object
+      required: [runId, data, revision, updatedAt]
+      properties:
+        runId: { type: string }
+        data: { $ref: "#/components/schemas/RollCallData" }
+        revision: { type: integer, format: int64 }
+        updatedAt: { type: string, format: date-time }
+    RunRating:
+      type: object
+      required: [runId, path, participant, score, updatedAt]
+      properties:
+        runId: { type: string }
+        path: { type: string }
+        participant: { type: string }
+        score: { type: integer, minimum: 1, maximum: 10 }
+        updatedAt: { type: string, format: date-time }
+    RatingUpdate:
+      type: object
+      additionalProperties: false
+      required: [path, participant]
+      properties:
+        path: { type: string }
+        participant: { type: string }
+        score: { type: integer, minimum: 1, maximum: 10, nullable: true }
+    RunSnapshot:
+      type: object
+      required: [run, events, notes, ratings, serverTime]
+      properties:
+        run: { $ref: "#/components/schemas/MeetingRun" }
+        events: { type: array, items: { $ref: "#/components/schemas/TimingEvent" } }
+        notes: { type: array, items: { $ref: "#/components/schemas/RunNote" } }
+        rollCall: { $ref: "#/components/schemas/RunRollCall" }
+        ratings: { type: array, items: { $ref: "#/components/schemas/RunRating" } }
+        serverTime: { type: string, format: date-time }
+    CreateRunRequest:
+      type: object
+      additionalProperties: false
+      required: [id, templateId, resolvedTemplateYaml, startedAt, durationMinutes, initialEventId, initialPath]
+      properties:
+        id: { type: string }
+        templateId: { type: string }
+        templateHash: { type: string }
+        resolvedTemplateYaml: { type: string }
+        startedAt: { type: string, format: date-time }
+        durationMinutes: { type: integer, minimum: 1 }
+        initialEventId: { type: string }
+        initialPath: { type: string }
+        initialTimestamp: { type: string, format: date-time }
+    CreateRunResponse:
+      type: object
+      required: [run, events, serverTime]
+      properties:
+        run: { $ref: "#/components/schemas/MeetingRun" }
+        events: { type: array, items: { $ref: "#/components/schemas/TimingEvent" } }
+        serverTime: { type: string, format: date-time }
+    UpdateBoundsRequest:
+      type: object
+      additionalProperties: false
+      required: [startedAt, durationMinutes]
+      properties:
+        startedAt: { type: string, format: date-time }
+        durationMinutes: { type: integer, minimum: 1 }
+    RunResponse:
+      type: object
+      required: [run, serverTime]
+      properties:
+        run: { $ref: "#/components/schemas/MeetingRun" }
+        serverTime: { type: string, format: date-time }
+    AppendEventItem:
+      type: object
+      additionalProperties: false
+      required: [id, path, eventType, timestamp]
+      properties:
+        id: { type: string }
+        path: { type: string }
+        eventType: { type: string, enum: [activated, deactivated, completed, uncompleted] }
+        timestamp: { type: string, format: date-time }
+    AppendEventsRequest:
+      type: object
+      additionalProperties: false
+      required: [events]
+      properties:
+        events:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/AppendEventItem" }
+    AppendEventsResponse:
+      type: object
+      required: [events, changeSeq, serverTime]
+      properties:
+        events: { type: array, items: { $ref: "#/components/schemas/TimingEvent" } }
+        changeSeq: { type: integer, format: int64 }
+        serverTime: { type: string, format: date-time }
+    UpsertNoteRequest:
+      type: object
+      additionalProperties: false
+      required: [kind, body, revision]
+      properties:
+        path: { type: string, nullable: true }
+        kind: { type: string, enum: [item, meeting, spin-off] }
+        body: { type: string }
+        revision: { type: integer, format: int64, minimum: 1 }
+    NoteResponse:
+      type: object
+      required: [note, changeSeq, serverTime]
+      properties:
+        note: { $ref: "#/components/schemas/RunNote" }
+        changeSeq: { type: integer, format: int64 }
+        serverTime: { type: string, format: date-time }
+    UpsertRollCallRequest:
+      type: object
+      additionalProperties: false
+      required: [data, revision]
+      properties:
+        data: { $ref: "#/components/schemas/RollCallData" }
+        revision: { type: integer, format: int64, minimum: 1 }
+    RollCallResponse:
+      type: object
+      required: [rollCall, changeSeq, serverTime]
+      properties:
+        rollCall: { $ref: "#/components/schemas/RunRollCall" }
+        changeSeq: { type: integer, format: int64 }
+        serverTime: { type: string, format: date-time }
+    UpdateRatingsRequest:
+      type: object
+      additionalProperties: false
+      required: [ratings]
+      properties:
+        ratings:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/RatingUpdate" }
+    RatingsResponse:
+      type: object
+      required: [ratings, changeSeq, serverTime]
+      properties:
+        ratings: { type: array, items: { $ref: "#/components/schemas/RunRating" } }
+        changeSeq: { type: integer, format: int64 }
+        serverTime: { type: string, format: date-time }
+    FinishRunRequest:
+      type: object
+      additionalProperties: false
+      required: [summary]
+      properties:
+        completedAt: { type: string, format: date-time }
+        summary: { $ref: "#/components/schemas/FinishSummary" }
+    FinishRunResponse:
+      type: object
+      required: [run, didComplete, serverTime]
+      properties:
+        run: { $ref: "#/components/schemas/MeetingRun" }
+        didComplete: { type: boolean }
+        serverTime: { type: string, format: date-time }
+    ShareLinkResponse:
+      type: object
+      required: [runId, shareToken, serverTime]
+      properties:
+        runId: { type: string }
+        shareToken: { type: string }
+        serverTime: { type: string, format: date-time }
+    RunSummary:
+      type: object
+      required: [id, templateId, templateHash, startedAt, durationMinutes, changeSeq]
+      properties:
+        id: { type: string }
+        templateId: { type: string }
+        templateHash: { type: string }
+        startedAt: { type: string, format: date-time }
+        durationMinutes: { type: integer }
+        completedAt: { type: string, format: date-time, nullable: true }
+        changeSeq: { type: integer, format: int64 }
+        finishSummary: { $ref: "#/components/schemas/FinishSummary" }
+    LibraryTypeSummary:
+      type: object
+      required: [id, title, version, contentHash, deleted, runCount, unfinishedCount, completedCount, averageSectionElapsedSeconds]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        version: { type: integer }
+        contentHash: { type: string }
+        deleted: { type: boolean }
+        runCount: { type: integer }
+        unfinishedCount: { type: integer }
+        completedCount: { type: integer }
+        averageActualDurationSeconds: { type: number, nullable: true }
+        averageSectionElapsedSeconds:
+          type: object
+          additionalProperties: { type: number }
+    LibraryView:
+      type: object
+      required: [unfinished, completed, types, serverTime]
+      properties:
+        latestRunId: { type: string, nullable: true }
+        current: { $ref: "#/components/schemas/RunSummary" }
+        unfinished: { type: array, items: { $ref: "#/components/schemas/RunSummary" } }
+        completed: { type: array, items: { $ref: "#/components/schemas/RunSummary" } }
+        types: { type: array, items: { $ref: "#/components/schemas/LibraryTypeSummary" } }
+        serverTime: { type: string, format: date-time }

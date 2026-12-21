@@ -24,13 +24,12 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: cli
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
-      - run: cargo test --locked
+      - run: cargo test --locked -p done-when
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - run: cargo build --locked --release -p done-when --target ${{ matrix.target }}
       - name: Package and smoke-test the archive
         env:
           TARGET: ${{ matrix.target }}
@@ -54,7 +53,7 @@ jobs:
           fi
           test "$(verify/"$name"/"$binary" --version)" = "done-when ${version#v}"
           verify/"$name"/"$binary" --help >/dev/null
-          echo "ARCHIVE=cli/$name.$FORMAT" >> "$GITHUB_ENV"
+          echo "ARCHIVE=$name.$FORMAT" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
