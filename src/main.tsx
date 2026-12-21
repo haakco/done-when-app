@@ -1,11 +1,15 @@
 import { CustdHostedAppProvider } from "@haakco/custd-react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { HydrationBoundary, QueryClient, QueryClientProvider, type DehydratedState } from "@tanstack/react-query";
 import { StrictMode, type ReactNode } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, hydrateRoot } from "react-dom/client";
 import { BrowserRouter, useNavigate } from "react-router";
 import { App } from "./App";
 import "@haakco/custd-react/account-menu.css";
 import "./styles/app.css";
+import "./styles/meeting-paper.css";
+import "./styles/hud.css";
+
+const SSR_DATA_ELEMENT_ID = "__DONE_WHEN_SSR_DATA__";
 
 const root = document.getElementById("root");
 if (root === null) {
@@ -38,14 +42,33 @@ function HostedApp({ children }: { children: ReactNode }) {
   );
 }
 
-createRoot(root).render(
+function readDehydratedState(): DehydratedState | undefined {
+  const el = document.getElementById(SSR_DATA_ELEMENT_ID);
+  if (!el?.textContent) return undefined;
+  try {
+    return JSON.parse(el.textContent) as DehydratedState;
+  } catch {
+    return undefined;
+  }
+}
+
+const dehydratedState = readDehydratedState();
+const tree = (
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <HostedApp>
-          <App />
-        </HostedApp>
-      </BrowserRouter>
+      <HydrationBoundary state={dehydratedState}>
+        <BrowserRouter>
+          <HostedApp>
+            <App />
+          </HostedApp>
+        </BrowserRouter>
+      </HydrationBoundary>
     </QueryClientProvider>
-  </StrictMode>,
+  </StrictMode>
 );
+
+if (dehydratedState !== undefined && root.hasChildNodes()) {
+  hydrateRoot(root, tree);
+} else {
+  createRoot(root).render(tree);
+}

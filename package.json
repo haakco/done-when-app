@@ -10,7 +10,7 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build && vite build --ssr scripts/prerender.tsx --outDir node_modules/.prerender && node node_modules/.prerender/prerender.js",
+    "build": "tsc --noEmit && vite build && vite build --ssr scripts/prerender.tsx --outDir node_modules/.prerender && node node_modules/.prerender/prerender.js && vite build --ssr src/entry-server.tsx --outDir dist/ssr",
     "preview": "vite preview",
     "test": "vitest run",
     "test:e2e": "playwright test",
@@ -26,7 +26,8 @@
     "react-dom": "^19.3.1",
     "react-router": "^7.18.0",
     "read-excel-file": "9.3.14",
-    "write-excel-file": "4.1.1"
+    "write-excel-file": "4.1.1",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",

@@ -21,6 +21,11 @@ const ProjectExample = lazy(() => import("./pages/ProjectExample"));
 const ModelExample = lazy(() => import("./pages/ModelExample"));
 const DashboardExample = lazy(() => import("./pages/DashboardExample"));
 const ForecastingGuide = lazy(() => import("./pages/ForecastingGuide").then(({ ForecastingGuide }) => ({ default: ForecastingGuide })));
+const MeetingLibraryPage = lazy(() => import("./pages/MeetingLibraryPage"));
+const MeetingTypePage = lazy(() => import("./pages/MeetingTypePage"));
+const MeetingSummaryPage = lazy(() => import("./pages/MeetingSummaryPage"));
+const MeetingHudPage = lazy(() => import("./pages/MeetingHudPage"));
+const MeetingShareHudPage = lazy(() => import("./pages/MeetingShareHudPage"));
 
 function usePublicRouteMeta() {
   const { pathname } = useLocation();
@@ -40,6 +45,8 @@ export function App() {
   return (
     <Routes>
       <Route path="embed/model/:token" element={<ModelEmbedPage />} />
+      <Route path="meet/run/:runId" element={<Suspense fallback={<p role="status">Loading HUD…</p>}><MeetingHudPage /></Suspense>} />
+      <Route path="meet/share/:token" element={<Suspense fallback={<p role="status">Loading meeting…</p>}><MeetingShareHudPage /></Suspense>} />
       <Route element={<Layout />}>
         <Route index element={<HomePage />} />
         <Route path="examples" element={<Suspense fallback={<p role="status">Loading example…</p>}>
@@ -62,6 +69,9 @@ export function App() {
         <Route path="c/:token" element={<SharePage />} />
         <Route path="p/:token" element={<SharePage />} />
         <Route path="m/:token" element={<SharePage />} />
+        <Route path="meet" element={<Suspense fallback={<p role="status">Loading meetings…</p>}><MeetingLibraryPage /></Suspense>} />
+        <Route path="meet/types/:typeId" element={<Suspense fallback={<p role="status">Loading meeting type…</p>}><MeetingTypePage /></Suspense>} />
+        <Route path="meet/summary/:runId" element={<Suspense fallback={<p role="status">Loading summary…</p>}><MeetingSummaryPage /></Suspense>} />
         <Route path="meet/:token" element={<SharePage />} />
         <Route path="d/:token" element={<SharePage />} />
         <Route path="edit/:kind" element={<OwnerPage />} />
