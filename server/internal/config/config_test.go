@@ -21,7 +21,7 @@ func TestLoadFrom_CustdHostingEnvAndClientCredentials(t *testing.T) {
 		"CUSTD_APPLICATION_NATIVE_AUDIENCE": "app-native",
 		"CUSTD_API_URL":                     "https://custd.com/",
 		"CUSTD_APP_SLUG":                    "done-when",
-		"CUSTD_TOKEN_URL":                   "https://auth.custd.com/oauth2/token",
+		"CUSTD_TOKEN_URL":                   "https://login.custd.com/oauth2/token",
 		"CUSTD_APP_CLIENT_ID":               "app-server-client",
 		"CUSTD_APP_CLIENT_SECRET":           "super-secret-value",
 	}))
@@ -60,7 +60,7 @@ func TestLoadFrom_LegacyAudiencesDeduplicated(t *testing.T) {
 		"CUSTD_API_URL":              "https://custd.com",
 		"CUSTD_APP_SLUG":             "done-when",
 		"CUSTD_API_AUDIENCE":         "custom-aud",
-		"CUSTD_TOKEN_URL":            "https://auth.custd.com/oauth2/token",
+		"CUSTD_TOKEN_URL":            "https://login.custd.com/oauth2/token",
 		"CUSTD_APP_CLIENT_ID":        "client-id",
 		"CUSTD_APP_CLIENT_SECRET":    "client-secret",
 	}))
