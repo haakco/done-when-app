@@ -1,0 +1,1124 @@
+/**
+ * Typed HTTP API client, browser device-storage helpers (SSR-safe), offline
+ * draft/op queue, and TanStack Query hooks for the Done When Meeting HUD API.
+ *
+ * DTO shapes mirror `server/internal/model/model.go` and `server/internal/api/dto.go`.
+ */
+
+import {
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type UseMutationResult,
+  type UseQueryResult,
+} from "@tanstack/react-query";
+import type {
+  FinishSummary,
+  NoteKind,
+  RollCallData,
+  TimingEventType,
+} from "../lib/meeting-hud-core";
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+
+export const OWNER_TOKEN_HEADER = "X-DoneWhen-Owner-Token";
+export const OWNER_TOKEN_STORAGE_KEY = "done-when:owner-token";
+const NOTE_DRAFTS_STORAGE_KEY = "done-when:meeting-note-drafts";
+const PENDING_OPS_STORAGE_KEY = "done-when:meeting-pending-ops";
+const DEFAULT_SHARED_POLL_MS = 2000;
+
+// ── Server DTOs (mirroring model.go & dto.go) ────────────────────────────────
+
+export type OwnerKind = "account" | "link";
+
+export interface ErrorResponseDto {
+  readonly error: string;
+  readonly message: string;
+}
+
+export interface MeetingTypeDto {
+  readonly id: string;
+  readonly title: string;
+  readonly yamlContent: string;
+  readonly contentHash: string;
+  readonly version: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly deletedAt?: string;
+}
+
+export interface MeetingTypeSummaryDto {
+  readonly id: string;
+  readonly title: string;
+  readonly contentHash: string;
+  readonly version: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface MeetingRunDto {
+  readonly id: string;
+  readonly templateId: string;
+  readonly templateHash: string;
+  readonly resolvedTemplateYaml: string;
+  readonly startedAt: string;
+  readonly durationMinutes: number;
+  readonly activePath?: string;
+  readonly completedAt?: string;
+  readonly changeSeq: number;
+  readonly finishSummary?: FinishSummary;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TimingEventDto {
+  readonly id: string;
+  readonly runId: string;
+  readonly seq: number;
+  readonly path: string;
+  readonly eventType: TimingEventType;
+  readonly timestamp: string;
+  readonly createdAt: string;
+}
+
+export interface RunNoteDto {
+  readonly id: string;
+  readonly runId: string;
+  readonly path?: string;
+  readonly kind: NoteKind;
+  readonly body: string;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface RunRollCallDto {
+  readonly runId: string;
+  readonly data: RollCallData;
+  readonly revision: number;
+  readonly updatedAt: string;
+}
+
+export interface RunRatingDto {
+  readonly runId: string;
+  readonly path: string;
+  readonly participant: string;
+  readonly score: number;
+  readonly updatedAt: string;
+}
+
+export interface RatingUpdateDto {
+  readonly path: string;
+  readonly participant: string;
+  readonly score: number | null;
+}
+
+export interface RunSnapshotDto {
+  readonly run: MeetingRunDto;
+  readonly events: readonly TimingEventDto[];
+  readonly notes: readonly RunNoteDto[];
+  readonly rollCall?: RunRollCallDto;
+  readonly ratings: readonly RunRatingDto[];
+  readonly serverTime: string;
+}
+
+export interface RunSummaryDto {
+  readonly id: string;
+  readonly templateId: string;
+  readonly templateHash: string;
+  readonly startedAt: string;
+  readonly durationMinutes: number;
+  readonly completedAt?: string;
+  readonly changeSeq: number;
+  readonly finishSummary?: FinishSummary;
+}
+
+export interface LibraryTypeSummaryDto {
+  readonly id: string;
+  readonly title: string;
+  readonly version: number;
+  readonly contentHash: string;
+  readonly deleted: boolean;
+  readonly runCount: number;
+  readonly unfinishedCount: number;
+  readonly completedCount: number;
+  readonly averageActualDurationSeconds?: number;
+  readonly averageSectionElapsedSeconds: Readonly<Record<string, number>>;
+}
+
+export interface LibraryViewDto {
+  readonly latestRunId?: string;
+  readonly current?: RunSummaryDto;
+  readonly unfinished: readonly RunSummaryDto[];
+  readonly completed: readonly RunSummaryDto[];
+  readonly types: readonly LibraryTypeSummaryDto[];
+  readonly serverTime: string;
+}
+
+export interface ClaimResultDto {
+  readonly movedTypes: number;
+  readonly skippedConflictTypes: number;
+  readonly movedRuns: number;
+  readonly updatedSessionState: boolean;
+}
+
+export interface OwnerLinkResponseDto {
+  readonly ownerToken: string;
+  readonly serverTime: string;
+}
+
+export interface ClaimOwnerLinkResponseDto {
+  readonly result: ClaimResultDto;
+  readonly serverTime: string;
+}
+
+export interface MeetingTypeListResponseDto {
+  readonly types: readonly MeetingTypeSummaryDto[];
+  readonly serverTime: string;
+}
+
+export interface MeetingTypeResponseDto {
+  readonly type: MeetingTypeDto;
+  readonly serverTime: string;
+}
+
+export interface SaveMeetingTypeRequestDto {
+  readonly title: string;
+  readonly yamlContent: string;
+}
+
+export interface ImportMeetingTypeItemDto {
+  readonly id: string;
+  readonly title: string;
+  readonly yamlContent: string;
+}
+
+export interface ImportMeetingTypesRequestDto {
+  readonly items: readonly ImportMeetingTypeItemDto[];
+}
+
+export interface ImportMeetingTypesResponseDto {
+  readonly types: readonly MeetingTypeDto[];
+  readonly serverTime: string;
+}
+
+export interface CreateRunRequestDto {
+  readonly id: string;
+  readonly templateId: string;
+  readonly templateHash: string;
+  readonly resolvedTemplateYaml: string;
+  readonly startedAt: string;
+  readonly durationMinutes: number;
+  readonly initialEventId: string;
+  readonly initialPath: string;
+  readonly initialTimestamp?: string;
+}
+
+export interface CreateRunResponseDto {
+  readonly run: MeetingRunDto;
+  readonly events: readonly TimingEventDto[];
+  readonly serverTime: string;
+}
+
+export interface UpdateBoundsRequestDto {
+  readonly startedAt: string;
+  readonly durationMinutes: number;
+}
+
+export interface RunResponseDto {
+  readonly run: MeetingRunDto;
+  readonly serverTime: string;
+}
+
+export interface AppendEventItemDto {
+  readonly id: string;
+  readonly path: string;
+  readonly eventType: TimingEventType;
+  readonly timestamp: string;
+}
+
+export interface AppendEventsRequestDto {
+  readonly events: readonly AppendEventItemDto[];
+}
+
+export interface AppendEventsResponseDto {
+  readonly events: readonly TimingEventDto[];
+  readonly changeSeq: number;
+  readonly serverTime: string;
+}
+
+export interface UpsertNoteRequestDto {
+  readonly path?: string | undefined;
+  readonly kind: NoteKind;
+  readonly body: string;
+  readonly revision: number;
+}
+
+export interface NoteResponseDto {
+  readonly note: RunNoteDto;
+  readonly changeSeq: number;
+  readonly serverTime: string;
+}
+
+export interface UpsertRollCallRequestDto {
+  readonly data: RollCallData;
+  readonly revision: number;
+}
+
+export interface RollCallResponseDto {
+  readonly rollCall: RunRollCallDto;
+  readonly changeSeq: number;
+  readonly serverTime: string;
+}
+
+export interface UpdateRatingsRequestDto {
+  readonly ratings: readonly RatingUpdateDto[];
+}
+
+export interface RatingsResponseDto {
+  readonly ratings: readonly RunRatingDto[];
+  readonly changeSeq: number;
+  readonly serverTime: string;
+}
+
+export interface FinishRunRequestDto {
+  readonly completedAt?: string | undefined;
+  readonly summary: FinishSummary;
+}
+
+export interface FinishRunResponseDto {
+  readonly run: MeetingRunDto;
+  readonly didComplete: boolean;
+  readonly serverTime: string;
+}
+
+export interface ShareLinkResponseDto {
+  readonly runId: string;
+  readonly shareToken: string;
+  readonly serverTime: string;
+}
+
+// ── Errors ───────────────────────────────────────────────────────────────────
+
+export class MeetingApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "MeetingApiError";
+    this.status = status;
+    this.code = code;
+  }
+
+  get isRunFinished(): boolean {
+    return this.status === 409 && this.code === "run_finished";
+  }
+
+  get isConflict(): boolean {
+    return this.status === 409;
+  }
+
+  get isNotFound(): boolean {
+    return this.status === 404;
+  }
+
+  get isUnauthorized(): boolean {
+    return this.status === 401;
+  }
+
+  get isNetwork(): boolean {
+    return this.status === 0 && this.code === "network_error";
+  }
+}
+
+// ── HTTP Client ──────────────────────────────────────────────────────────────
+
+export interface MeetingHudApiClientOptions {
+  readonly baseUrl?: string | undefined;
+  readonly bearerToken?: string | undefined;
+  readonly ownerToken?: string | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+}
+
+interface RequestOptions {
+  readonly method?: string;
+  readonly body?: unknown;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly omitAuth?: boolean;
+  readonly expectText?: boolean;
+  readonly expectNoContent?: boolean;
+}
+
+function hasServerTime(value: unknown): value is { serverTime: string } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "serverTime" in value &&
+    typeof (value as { serverTime?: unknown }).serverTime === "string"
+  );
+}
+
+function isErrorEnvelope(value: unknown): value is ErrorResponseDto {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "error" in value &&
+    typeof (value as { error?: unknown }).error === "string" &&
+    "message" in value &&
+    typeof (value as { message?: unknown }).message === "string"
+  );
+}
+
+export class MeetingHudApiClient {
+  private readonly baseUrl: string;
+  private readonly bearerToken: string | undefined;
+  private ownerToken: string | undefined;
+  private readonly fetchImpl: typeof fetch;
+  private serverTimeOffsetMs = 0;
+
+  constructor(options: MeetingHudApiClientOptions = {}) {
+    this.baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
+    this.bearerToken = options.bearerToken;
+    this.ownerToken = options.ownerToken;
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
+  getServerTimeOffsetMs(): number {
+    return this.serverTimeOffsetMs;
+  }
+
+  setOwnerToken(token: string | undefined): void {
+    this.ownerToken = token;
+  }
+
+  getOwnerToken(): string | undefined {
+    return this.ownerToken;
+  }
+
+  serverNow(): Date {
+    return new Date(Date.now() + this.serverTimeOffsetMs);
+  }
+
+  private recordServerTime(payload: unknown): void {
+    if (!hasServerTime(payload)) return;
+    const serverMs = Date.parse(payload.serverTime);
+    if (!Number.isNaN(serverMs)) {
+      this.serverTimeOffsetMs = serverMs - Date.now();
+    }
+  }
+
+  private buildHeaders(options: RequestOptions): Headers {
+    const headers = new Headers();
+    if (options.body !== undefined) {
+      headers.set("Content-Type", "application/json");
+    }
+    if (!options.omitAuth) {
+      if (this.bearerToken) {
+        headers.set("Authorization", `Bearer ${this.bearerToken}`);
+      } else if (this.ownerToken) {
+        headers.set(OWNER_TOKEN_HEADER, this.ownerToken);
+      }
+    }
+    if (options.headers) {
+      for (const [key, value] of Object.entries(options.headers)) {
+        headers.set(key, value);
+      }
+    }
+    return headers;
+  }
+
+  private async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    const url = `${this.baseUrl}${path}`;
+    const init: RequestInit = {
+      method: options.method ?? "GET",
+      headers: this.buildHeaders(options),
+    };
+    if (options.body !== undefined) {
+      init.body = JSON.stringify(options.body);
+    }
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, init);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "Network request failed";
+      throw new MeetingApiError(0, "network_error", detail);
+    }
+
+    if (!response.ok) {
+      let code = "http_error";
+      let message = `${response.status} ${response.statusText}`.trim();
+      try {
+        const errBody: unknown = await response.json();
+        if (isErrorEnvelope(errBody)) {
+          code = errBody.error;
+          message = errBody.message;
+        }
+      } catch {
+        // Keep HTTP fallback code/message.
+      }
+      throw new MeetingApiError(response.status, code, message);
+    }
+
+    if (options.expectNoContent || response.status === 204) {
+      return undefined as T;
+    }
+
+    if (options.expectText) {
+      return (await response.text()) as T;
+    }
+
+    const data: unknown = await response.json();
+    this.recordServerTime(data);
+    return data as T;
+  }
+
+  async mintOwnerLink(): Promise<OwnerLinkResponseDto> {
+    return this.request<OwnerLinkResponseDto>("/api/v1/owner-links", {
+      method: "POST",
+      omitAuth: true,
+    });
+  }
+
+  async claimOwnerLink(ownerToken: string): Promise<ClaimOwnerLinkResponseDto> {
+    const headers: Record<string, string> = {
+      [OWNER_TOKEN_HEADER]: ownerToken,
+    };
+    if (this.bearerToken) {
+      headers["Authorization"] = `Bearer ${this.bearerToken}`;
+    }
+    return this.request<ClaimOwnerLinkResponseDto>(
+      "/api/v1/owner-links/claim",
+      {
+        method: "POST",
+        headers,
+        omitAuth: true,
+      },
+    );
+  }
+
+  async getLibrary(): Promise<LibraryViewDto> {
+    return this.request<LibraryViewDto>("/api/v1/library");
+  }
+
+  async listMeetingTypes(): Promise<MeetingTypeListResponseDto> {
+    return this.request<MeetingTypeListResponseDto>("/api/v1/meeting-types");
+  }
+
+  async getMeetingType(id: string): Promise<MeetingTypeResponseDto> {
+    return this.request<MeetingTypeResponseDto>(
+      `/api/v1/meeting-types/${encodeURIComponent(id)}`,
+    );
+  }
+
+  async saveMeetingType(
+    id: string,
+    payload: SaveMeetingTypeRequestDto,
+  ): Promise<MeetingTypeResponseDto> {
+    return this.request<MeetingTypeResponseDto>(
+      `/api/v1/meeting-types/${encodeURIComponent(id)}`,
+      { method: "PUT", body: payload },
+    );
+  }
+
+  async deleteMeetingType(id: string): Promise<void> {
+    await this.request<undefined>(
+      `/api/v1/meeting-types/${encodeURIComponent(id)}`,
+      { method: "DELETE", expectNoContent: true },
+    );
+  }
+
+  async importMeetingTypes(
+    payload: ImportMeetingTypesRequestDto,
+  ): Promise<ImportMeetingTypesResponseDto> {
+    return this.request<ImportMeetingTypesResponseDto>(
+      "/api/v1/meeting-types/import",
+      { method: "POST", body: payload },
+    );
+  }
+
+  async exportMeetingType(id: string): Promise<string> {
+    return this.request<string>(
+      `/api/v1/meeting-types/${encodeURIComponent(id)}/export`,
+      { expectText: true },
+    );
+  }
+
+  async createRun(payload: CreateRunRequestDto): Promise<CreateRunResponseDto> {
+    return this.request<CreateRunResponseDto>("/api/v1/meeting-runs", {
+      method: "POST",
+      body: payload,
+    });
+  }
+
+  async getRun(id: string, sinceSeq?: number): Promise<RunSnapshotDto> {
+    const query =
+      sinceSeq !== undefined && sinceSeq > 0 ? `?sinceSeq=${sinceSeq}` : "";
+    return this.request<RunSnapshotDto>(
+      `/api/v1/meeting-runs/${encodeURIComponent(id)}${query}`,
+    );
+  }
+
+  async updateBounds(
+    id: string,
+    payload: UpdateBoundsRequestDto,
+  ): Promise<RunResponseDto> {
+    return this.request<RunResponseDto>(
+      `/api/v1/meeting-runs/${encodeURIComponent(id)}/bounds`,
+      { method: "PATCH", body: payload },
+    );
+  }
+
+  async appendEvents(
+    id: string,
+    events: readonly AppendEventItemDto[],
+  ): Promise<AppendEventsResponseDto> {
+    const body: AppendEventsRequestDto = { events };
+    return this.request<AppendEventsResponseDto>(
+      `/api/v1/meeting-runs/${encodeURIComponent(id)}/events`,
+      { method: "POST", body },
+    );
+  }
+
+  async upsertNote(
+    runId: string,
+    noteId: string,
+    payload: UpsertNoteRequestDto,
+  ): Promise<NoteResponseDto> {
+    return this.request<NoteResponseDto>(
+      `/api/v1/meeting-runs/${encodeURIComponent(runId)}/notes/${encodeURIComponent(noteId)}`,
+      { method: "PUT", body: payload },
+    );
+  }
+
+  async upsertRollCall(
+    runId: string,
+    payload: UpsertRollCallRequestDto,
+  ): Promise<RollCallResponseDto> {
+    return this.request<RollCallResponseDto>(
+      `/api/v1/meeting-runs/${encodeURIComponent(runId)}/roll-call`,
+      { method: "PUT", body: payload },
+    );
+  }
+
+  async updateRatings(
+    runId: string,
+    ratings: readonly RatingUpdateDto[],
+  ): Promise<RatingsResponseDto> {
+    const body: UpdateRatingsRequestDto = { ratings };
+    return this.request<RatingsResponseDto>(
+      `/api/v1/meeting-runs/${encodeURIComponent(runId)}/ratings`,
+      { method: "PUT", body },
+    );
+  }
+
+  async finishRun(
+    runId: string,
+    payload: FinishRunRequestDto,
+  ): Promise<FinishRunResponseDto> {
+    return this.request<FinishRunResponseDto>(
+      `/api/v1/meeting-runs/${encodeURIComponent(runId)}/finish`,
+      { method: "POST", body: payload },
+    );
+  }
+
+  async createShareLink(runId: string): Promise<ShareLinkResponseDto> {
+    return this.request<ShareLinkResponseDto>(
+      `/api/v1/meeting-runs/${encodeURIComponent(runId)}/share-link`,
+      { method: "POST" },
+    );
+  }
+
+  async deleteRun(runId: string): Promise<void> {
+    await this.request<undefined>(
+      `/api/v1/meeting-runs/${encodeURIComponent(runId)}`,
+      { method: "DELETE", expectNoContent: true },
+    );
+  }
+
+  async getSharedRun(token: string, sinceSeq?: number): Promise<RunSnapshotDto> {
+    const query =
+      sinceSeq !== undefined && sinceSeq > 0 ? `?sinceSeq=${sinceSeq}` : "";
+    return this.request<RunSnapshotDto>(
+      `/api/v1/share/${encodeURIComponent(token)}${query}`,
+      { omitAuth: true },
+    );
+  }
+}
+
+// ── SSR-Safe Browser Storage Helpers ─────────────────────────────────────────
+
+function getStorage(): Storage | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function readJsonRecord<T>(key: string): Record<string, T> {
+  const storage = getStorage();
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(key);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return {};
+    }
+    return parsed as Record<string, T>;
+  } catch {
+    return {};
+  }
+}
+
+function writeJson(key: string, value: unknown): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Storage full or blocked; caller continues in-memory.
+  }
+}
+
+export function loadStoredOwnerToken(): string | null {
+  const storage = getStorage();
+  if (!storage) return null;
+  try {
+    const value = storage.getItem(OWNER_TOKEN_STORAGE_KEY);
+    return value && value.trim().length > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveStoredOwnerToken(token: string): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(OWNER_TOKEN_STORAGE_KEY, token);
+  } catch {
+    // Storage full or blocked.
+  }
+}
+
+export async function getOrMintOwnerToken(
+  client: MeetingHudApiClient,
+): Promise<string> {
+  const existing = loadStoredOwnerToken();
+  if (existing) {
+    client.setOwnerToken(existing);
+    return existing;
+  }
+  const minted = await client.mintOwnerLink();
+  saveStoredOwnerToken(minted.ownerToken);
+  client.setOwnerToken(minted.ownerToken);
+  return minted.ownerToken;
+}
+
+export function createBrowserMeetingClient(options?: {
+  readonly baseUrl?: string | undefined;
+  readonly bearerToken?: string | undefined;
+}): MeetingHudApiClient {
+  const bearerToken = options?.bearerToken;
+  const ownerToken = bearerToken ? undefined : (loadStoredOwnerToken() ?? undefined);
+  return new MeetingHudApiClient({
+    baseUrl: options?.baseUrl,
+    bearerToken,
+    ownerToken,
+  });
+}
+
+// ── Offline Note Drafts & Pending Operation Queue ────────────────────────────
+
+export interface NoteDraft {
+  readonly runId: string;
+  readonly noteId: string;
+  readonly path: string | null;
+  readonly kind: NoteKind;
+  readonly body: string;
+  readonly revision: number;
+  readonly updatedAt: string;
+}
+
+export type PendingOpPayload =
+  | { readonly type: "events"; readonly events: readonly AppendEventItemDto[] }
+  | {
+      readonly type: "note";
+      readonly noteId: string;
+      readonly payload: UpsertNoteRequestDto;
+    }
+  | { readonly type: "rollCall"; readonly payload: UpsertRollCallRequestDto }
+  | { readonly type: "ratings"; readonly ratings: readonly RatingUpdateDto[] }
+  | { readonly type: "bounds"; readonly payload: UpdateBoundsRequestDto };
+
+export interface PendingOp {
+  readonly opId: string;
+  readonly runId: string;
+  readonly createdAt: string;
+  readonly op: PendingOpPayload;
+}
+
+export interface FlushPendingOpsResult {
+  readonly flushed: number;
+  readonly remaining: number;
+}
+
+function draftKey(runId: string, noteId: string): string {
+  return `${runId}::${noteId}`;
+}
+
+export function saveNoteDraft(draft: NoteDraft): void {
+  const all = readJsonRecord<NoteDraft>(NOTE_DRAFTS_STORAGE_KEY);
+  all[draftKey(draft.runId, draft.noteId)] = draft;
+  writeJson(NOTE_DRAFTS_STORAGE_KEY, all);
+}
+
+export function loadNoteDrafts(runId: string): NoteDraft[] {
+  const all = readJsonRecord<NoteDraft>(NOTE_DRAFTS_STORAGE_KEY);
+  return Object.values(all).filter((draft) => draft.runId === runId);
+}
+
+export function clearNoteDraft(runId: string, noteId: string): void {
+  const all = readJsonRecord<NoteDraft>(NOTE_DRAFTS_STORAGE_KEY);
+  const key = draftKey(runId, noteId);
+  if (key in all) {
+    const next: Record<string, NoteDraft> = {};
+    for (const [k, v] of Object.entries(all)) {
+      if (k !== key) next[k] = v;
+    }
+    writeJson(NOTE_DRAFTS_STORAGE_KEY, next);
+  }
+}
+
+function readPendingOpsArray(): PendingOp[] {
+  const storage = getStorage();
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(PENDING_OPS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as PendingOp[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function enqueuePendingOp(op: PendingOp): void {
+  const queue = readPendingOpsArray();
+  queue.push(op);
+  writeJson(PENDING_OPS_STORAGE_KEY, queue);
+}
+
+export function listPendingOps(runId?: string): PendingOp[] {
+  const queue = readPendingOpsArray();
+  return runId ? queue.filter((entry) => entry.runId === runId) : queue;
+}
+
+export function removePendingOp(opId: string): void {
+  const next = readPendingOpsArray().filter((entry) => entry.opId !== opId);
+  writeJson(PENDING_OPS_STORAGE_KEY, next);
+}
+
+async function replayPendingOp(
+  client: MeetingHudApiClient,
+  entry: PendingOp,
+): Promise<void> {
+  switch (entry.op.type) {
+    case "events":
+      await client.appendEvents(entry.runId, entry.op.events);
+      return;
+    case "note":
+      await client.upsertNote(entry.runId, entry.op.noteId, entry.op.payload);
+      return;
+    case "rollCall":
+      await client.upsertRollCall(entry.runId, entry.op.payload);
+      return;
+    case "ratings":
+      await client.updateRatings(entry.runId, entry.op.ratings);
+      return;
+    case "bounds":
+      await client.updateBounds(entry.runId, entry.op.payload);
+      return;
+  }
+}
+
+export async function flushPendingOps(
+  client: MeetingHudApiClient,
+  runId: string,
+): Promise<FlushPendingOpsResult> {
+  const pending = listPendingOps(runId);
+  let flushed = 0;
+
+  for (const entry of pending) {
+    try {
+      await replayPendingOp(client, entry);
+      removePendingOp(entry.opId);
+      flushed += 1;
+    } catch (err) {
+      if (err instanceof MeetingApiError && err.isNetwork) {
+        break;
+      }
+      throw err;
+    }
+  }
+
+  return { flushed, remaining: listPendingOps(runId).length };
+}
+
+// ── TanStack Query Keys & Hooks ──────────────────────────────────────────────
+
+export const meetingQueryKeys = {
+  library: () => ["meeting-hud", "library"] as const,
+  types: () => ["meeting-hud", "types"] as const,
+  type: (id: string) => ["meeting-hud", "types", id] as const,
+  run: (id: string) => ["meeting-hud", "runs", id] as const,
+  sharedRun: (token: string) => ["meeting-hud", "share", token] as const,
+};
+
+export function useMeetingLibrary(
+  client: MeetingHudApiClient,
+  enabled = true,
+): UseQueryResult<LibraryViewDto, MeetingApiError> {
+  return useQuery<LibraryViewDto, MeetingApiError>({
+    queryKey: meetingQueryKeys.library(),
+    queryFn: () => client.getLibrary(),
+    enabled,
+  });
+}
+
+export function useMeetingType(
+  client: MeetingHudApiClient,
+  id: string | undefined,
+): UseQueryResult<MeetingTypeResponseDto, MeetingApiError> {
+  return useQuery<MeetingTypeResponseDto, MeetingApiError>({
+    queryKey: meetingQueryKeys.type(id ?? ""),
+    queryFn: () => client.getMeetingType(id ?? ""),
+    enabled: Boolean(id),
+  });
+}
+
+export function useMeetingRun(
+  client: MeetingHudApiClient,
+  id: string | undefined,
+  sinceSeq?: number,
+): UseQueryResult<RunSnapshotDto, MeetingApiError> {
+  return useQuery<RunSnapshotDto, MeetingApiError>({
+    queryKey: meetingQueryKeys.run(id ?? ""),
+    queryFn: () => client.getRun(id ?? "", sinceSeq),
+    enabled: Boolean(id),
+  });
+}
+
+export function useSharedMeetingRun(
+  client: MeetingHudApiClient,
+  token: string | undefined,
+  sinceSeq?: number,
+): UseQueryResult<RunSnapshotDto, MeetingApiError> {
+  return useQuery<RunSnapshotDto, MeetingApiError>({
+    queryKey: meetingQueryKeys.sharedRun(token ?? ""),
+    queryFn: () => client.getSharedRun(token ?? "", sinceSeq),
+    enabled: Boolean(token),
+    refetchInterval: DEFAULT_SHARED_POLL_MS,
+  });
+}
+
+export interface MeetingMutations {
+  readonly saveType: UseMutationResult<
+    MeetingTypeResponseDto,
+    MeetingApiError,
+    { readonly id: string; readonly payload: SaveMeetingTypeRequestDto }
+  >;
+  readonly deleteType: UseMutationResult<undefined, MeetingApiError, string>;
+  readonly createRun: UseMutationResult<
+    CreateRunResponseDto,
+    MeetingApiError,
+    CreateRunRequestDto
+  >;
+  readonly updateBounds: UseMutationResult<
+    RunResponseDto,
+    MeetingApiError,
+    { readonly runId: string; readonly payload: UpdateBoundsRequestDto }
+  >;
+  readonly appendEvents: UseMutationResult<
+    AppendEventsResponseDto,
+    MeetingApiError,
+    { readonly runId: string; readonly events: readonly AppendEventItemDto[] }
+  >;
+  readonly upsertNote: UseMutationResult<
+    NoteResponseDto,
+    MeetingApiError,
+    {
+      readonly runId: string;
+      readonly noteId: string;
+      readonly payload: UpsertNoteRequestDto;
+    }
+  >;
+  readonly upsertRollCall: UseMutationResult<
+    RollCallResponseDto,
+    MeetingApiError,
+    { readonly runId: string; readonly payload: UpsertRollCallRequestDto }
+  >;
+  readonly updateRatings: UseMutationResult<
+    RatingsResponseDto,
+    MeetingApiError,
+    { readonly runId: string; readonly ratings: readonly RatingUpdateDto[] }
+  >;
+  readonly finishRun: UseMutationResult<
+    FinishRunResponseDto,
+    MeetingApiError,
+    { readonly runId: string; readonly payload: FinishRunRequestDto }
+  >;
+  readonly createShareLink: UseMutationResult<
+    ShareLinkResponseDto,
+    MeetingApiError,
+    string
+  >;
+  readonly deleteRun: UseMutationResult<undefined, MeetingApiError, string>;
+}
+
+export function useMeetingMutations(
+  client: MeetingHudApiClient,
+): MeetingMutations {
+  const queryClient = useQueryClient();
+
+  const invalidateLibraryAndTypes = async (): Promise<void> => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() }),
+      queryClient.invalidateQueries({ queryKey: meetingQueryKeys.types() }),
+    ]);
+  };
+
+  const saveType = useMutation<
+    MeetingTypeResponseDto,
+    MeetingApiError,
+    { readonly id: string; readonly payload: SaveMeetingTypeRequestDto }
+  >({
+    mutationFn: ({ id, payload }) => client.saveMeetingType(id, payload),
+    onSuccess: async (_data, vars) => {
+      await Promise.all([
+        invalidateLibraryAndTypes(),
+        queryClient.invalidateQueries({ queryKey: meetingQueryKeys.type(vars.id) }),
+      ]);
+    },
+  });
+
+  const deleteType = useMutation<undefined, MeetingApiError, string>({
+    mutationFn: async (id) => {
+      await client.deleteMeetingType(id);
+      return undefined;
+    },
+    onSuccess: invalidateLibraryAndTypes,
+  });
+
+  const createRun = useMutation<
+    CreateRunResponseDto,
+    MeetingApiError,
+    CreateRunRequestDto
+  >({
+    mutationFn: (payload) => client.createRun(payload),
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() }),
+  });
+
+  const updateBounds = useMutation<
+    RunResponseDto,
+    MeetingApiError,
+    { readonly runId: string; readonly payload: UpdateBoundsRequestDto }
+  >({
+    mutationFn: ({ runId, payload }) => client.updateBounds(runId, payload),
+    onSuccess: (_data, vars) =>
+      queryClient.invalidateQueries({ queryKey: meetingQueryKeys.run(vars.runId) }),
+  });
+
+  const appendEvents = useMutation<
+    AppendEventsResponseDto,
+    MeetingApiError,
+    { readonly runId: string; readonly events: readonly AppendEventItemDto[] }
+  >({
+    mutationFn: ({ runId, events }) => client.appendEvents(runId, events),
+    onSuccess: (_data, vars) =>
+      queryClient.invalidateQueries({ queryKey: meetingQueryKeys.run(vars.runId) }),
+  });
+
+  const upsertNote = useMutation<
+    NoteResponseDto,
+    MeetingApiError,
+    {
+      readonly runId: string;
+      readonly noteId: string;
+      readonly payload: UpsertNoteRequestDto;
+    }
+  >({
+    mutationFn: ({ runId, noteId, payload }) =>
+      client.upsertNote(runId, noteId, payload),
+    onSuccess: (_data, vars) =>
+      queryClient.invalidateQueries({ queryKey: meetingQueryKeys.run(vars.runId) }),
+  });
+
+  const upsertRollCall = useMutation<
+    RollCallResponseDto,
+    MeetingApiError,
+    { readonly runId: string; readonly payload: UpsertRollCallRequestDto }
+  >({
+    mutationFn: ({ runId, payload }) => client.upsertRollCall(runId, payload),
+    onSuccess: (_data, vars) =>
+      queryClient.invalidateQueries({ queryKey: meetingQueryKeys.run(vars.runId) }),
+  });
+
+  const updateRatings = useMutation<
+    RatingsResponseDto,
+    MeetingApiError,
+    { readonly runId: string; readonly ratings: readonly RatingUpdateDto[] }
+  >({
+    mutationFn: ({ runId, ratings }) => client.updateRatings(runId, ratings),
+    onSuccess: (_data, vars) =>
+      queryClient.invalidateQueries({ queryKey: meetingQueryKeys.run(vars.runId) }),
+  });
+
+  const finishRun = useMutation<
+    FinishRunResponseDto,
+    MeetingApiError,
+    { readonly runId: string; readonly payload: FinishRunRequestDto }
+  >({
+    mutationFn: ({ runId, payload }) => client.finishRun(runId, payload),
+    onSuccess: async (_data, vars) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: meetingQueryKeys.run(vars.runId) }),
+        queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() }),
+      ]);
+    },
+  });
+
+  const createShareLink = useMutation<ShareLinkResponseDto, MeetingApiError, string>({
+    mutationFn: (runId) => client.createShareLink(runId),
+  });
+
+  const deleteRun = useMutation<undefined, MeetingApiError, string>({
+    mutationFn: async (runId) => {
+      await client.deleteRun(runId);
+      return undefined;
+    },
+    onSuccess: async (_data, runId) => {
+      queryClient.removeQueries({ queryKey: meetingQueryKeys.run(runId) });
+      await queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() });
+    },
+  });
+
+  return {
+    saveType,
+    deleteType,
+    createRun,
+    updateBounds,
+    appendEvents,
+    upsertNote,
+    upsertRollCall,
+    updateRatings,
+    finishRun,
+    createShareLink,
+    deleteRun,
+  };
+}

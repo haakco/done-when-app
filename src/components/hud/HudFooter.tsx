@@ -1,0 +1,92 @@
+import { useState } from "react";
+import type { SyncStatusState } from "./hud-helpers";
+
+export interface HudFooterProps {
+  readonly readOnly: boolean;
+  readonly isCompleted: boolean;
+  readonly syncStatus: SyncStatusState;
+  readonly isDeleting?: boolean;
+  readonly onConfirmCancel?: (() => void) | undefined;
+}
+
+const KEY_HINTS = [
+  { key: "j/k", desc: "nav" },
+  { key: "spc", desc: "done+next" },
+  { key: "↵", desc: "notes" },
+  { key: "p", desc: "spin-off" },
+  { key: "r", desc: "rebalance" },
+] as const;
+
+export function HudFooter({
+  readOnly,
+  isCompleted,
+  syncStatus,
+  isDeleting = false,
+  onConfirmCancel,
+}: HudFooterProps) {
+  const [confirmingCancel, setConfirmingCancel] = useState(false);
+
+  return (
+    <footer className="hud-footer">
+      {!readOnly ? (
+        <ul className="hud-hints" aria-label="Keyboard shortcuts">
+          {KEY_HINTS.map((hint) => (
+            <li key={hint.key}>
+              <span className="hud-hint-key">{hint.key}</span>
+              <span className="hud-hint-desc">{hint.desc}</span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <span className="hud-hint-desc">Read-only view</span>
+      )}
+
+      <div className="hud-footer-right">
+        <span
+          className="hud-sync-status"
+          data-sync-status={syncStatus.kind}
+          role="status"
+          aria-live="polite"
+        >
+          {syncStatus.label}
+        </span>
+
+        {!readOnly && !isCompleted && onConfirmCancel ? (
+          confirmingCancel ? (
+            <span className="hud-cancel-confirm">
+              <span>Delete run?</span>
+              <button
+                type="button"
+                className="hud-chip hud-chip--danger"
+                disabled={isDeleting}
+                onClick={onConfirmCancel}
+              >
+                {isDeleting ? "Deleting…" : "Confirm"}
+              </button>
+              <button
+                type="button"
+                className="hud-chip hud-chip--quiet"
+                disabled={isDeleting}
+                onClick={() => {
+                  setConfirmingCancel(false);
+                }}
+              >
+                Keep
+              </button>
+            </span>
+          ) : (
+            <button
+              type="button"
+              className="hud-chip hud-chip--danger"
+              onClick={() => {
+                setConfirmingCancel(true);
+              }}
+            >
+              Cancel
+            </button>
+          )
+        ) : null}
+      </div>
+    </footer>
+  );
+}

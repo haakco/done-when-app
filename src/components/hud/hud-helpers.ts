@@ -1,0 +1,218 @@
+/**
+ * Pure helpers shared across HUD components and pages.
+ * Uses meeting-hud-core types and logic directly — no duplicated algorithms.
+ */
+
+import {
+  checkableItems,
+  formatDuration,
+  type MachineAction,
+  type MeetingItem,
+  type MeetingSection,
+  type MeetingTemplate,
+  type PaceStatus,
+} from "../../lib/meeting-hud-core";
+import type { RunRatingDto } from "../../data/meeting-hud-api";
+
+export const DONE_ROW_PATH = "__done__";
+export const DELTA_THRESHOLD_MS = 30_000;
+
+export type SyncStatusKind =
+  | "live"
+  | "saving"
+  | "pending"
+  | "offline"
+  | "polling"
+  | "stale";
+
+export interface SyncStatusState {
+  readonly kind: SyncStatusKind;
+  readonly label: string;
+}
+
+export const PACE_STATUS_LABEL: Readonly<Record<PaceStatus, string>> = {
+  normal: "on pace",
+  amber: "slightly over pace",
+  danger: "over pace",
+  pulse: "over pace",
+};
+
+export function equalizeSectionWeights(
+  template: MeetingTemplate,
+): MeetingTemplate {
+  return {
+    ...template,
+    sections: template.sections.map((section) =>
+      section.weight > 0 ? { ...section, weight: 1 } : section,
+    ),
+  };
+}
+
+export function getVisibleLeaves(
+  section: MeetingSection,
+): readonly MeetingItem[] {
+  return section.items.filter((item) => item.slug !== "section");
+}
+
+export function getNavigablePaths(
+  template: MeetingTemplate,
+  includeDone: boolean,
+): string[] {
+  const paths: string[] = [];
+  for (const section of template.sections) {
+    const visible = getVisibleLeaves(section);
+    if (visible.length > 0) {
+      for (const item of visible) {
+        paths.push(item.path);
+      }
+    } else if (section.items[0]) {
+      paths.push(section.items[0].path);
+    }
+  }
+  if (includeDone) {
+    paths.push(DONE_ROW_PATH);
+  }
+  return paths;
+}
+
+export function findSectionAndItem(
+  template: MeetingTemplate,
+  path: string | null,
+): { section: MeetingSection; item: MeetingItem } | null {
+  if (!path || path === DONE_ROW_PATH) return null;
+  for (const section of template.sections) {
+    const item = section.items.find((entry) => entry.path === path);
+    if (item) return { section, item };
+  }
+  return null;
+}
+
+export function isItemCheckable(
+  section: MeetingSection,
+  item: MeetingItem,
+): boolean {
+  if (section.machineAction) return false;
+  if (item.kind === "todo" || item.kind === "rating") return true;
+  return checkableItems(section).some((entry) => entry.path === item.path);
+}
+
+export function deriveRatingsByPath(
+  ratings: readonly RunRatingDto[],
+): Record<string, Record<string, number>> {
+  const map: Record<string, Record<string, number>> = {};
+  for (const entry of ratings) {
+    const bucket = map[entry.path] ?? {};
+    bucket[entry.participant] = entry.score;
+    map[entry.path] = bucket;
+  }
+  return map;
+}
+
+const MONTH_NAMES = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+export function formatShortDate(iso: string): string {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return "";
+  const d = new Date(ms);
+  const month = MONTH_NAMES[d.getMonth()] ?? "";
+  return `${month} ${d.getDate()}`;
+}
+
+export function formatClockTime(ms: number): string {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+export function createClientId(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return crypto.randomUUID();
+  }
+  return `hud-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function formatMachineAction(action: MachineAction): string {
+  if ("shortcut" in action) {
+    return `Shortcut: ${action.shortcut}`;
+  }
+  const args = action.command.args.join(" ");
+  return args.length > 0
+    ? `${action.command.program} ${args}`
+    : action.command.program;
+}
+
+export function isTextEntryTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+export function computeRemainingReadout(
+  totalMs: number,
+  elapsedMs: number,
+  remainingMs: number,
+): { text: string; toneClass: "hud-tone-muted" | "hud-tone-amber" | "hud-tone-danger" } {
+  if (totalMs > 0 && elapsedMs > totalMs) {
+    const overtimeMs = elapsedMs - totalMs;
+    return {
+      text: `time over +${formatDuration(overtimeMs)}`,
+      toneClass: "hud-tone-danger",
+    };
+  }
+  const ratio = totalMs > 0 ? remainingMs / totalMs : 1;
+  const toneClass =
+    ratio < 0.1
+      ? "hud-tone-danger"
+      : ratio < 0.25
+        ? "hud-tone-amber"
+        : "hud-tone-muted";
+  return {
+    text: `${formatDuration(remainingMs)} left`,
+    toneClass,
+  };
+}
+
+export function computeSyncStatus(options: {
+  readonly readOnly: boolean;
+  readonly isShareView?: boolean;
+  readonly isOffline: boolean;
+  readonly isStale?: boolean;
+  readonly isSaving?: boolean;
+  readonly pendingCount: number;
+}): SyncStatusState {
+  if (options.isShareView) {
+    if (options.isOffline || options.isStale) {
+      return { kind: "stale", label: "Stale — retrying" };
+    }
+    return { kind: "polling", label: "Checking every few seconds" };
+  }
+  if (options.isOffline) {
+    return { kind: "offline", label: "Offline — saved locally" };
+  }
+  if (options.pendingCount > 0) {
+    return {
+      kind: "pending",
+      label: `Pending sync (${options.pendingCount})`,
+    };
+  }
+  if (options.isSaving) {
+    return { kind: "saving", label: "Saving…" };
+  }
+  return { kind: "live", label: "Live" };
+}

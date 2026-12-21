@@ -26,6 +26,9 @@ export function Layout() {
                 <NavLink to="/new/project">New project</NavLink>
               </li>
               <li>
+                <NavLink to="/meet">Meetings</NavLink>
+              </li>
+              <li>
                 <NavLink to="/mine">My items</NavLink>
               </li>
               <li>

@@ -1,0 +1,469 @@
+import { type SubmitEvent, useMemo, useState } from "react";
+import { Link, useNavigate, useParams } from "react-router";
+import {
+  createBrowserMeetingClient,
+  getOrMintOwnerToken,
+  useMeetingMutations,
+  useMeetingType,
+} from "../data/meeting-hud-api";
+import { saveFile } from "../lib/xlsx";
+import {
+  formatWeight,
+  parseMeetingYaml,
+  parseMeetingYamlAt,
+  slugify,
+  type MachineAction,
+  type MeetingSection,
+  type MeetingTemplate,
+} from "../lib/meeting-hud-core";
+import "../styles/meeting-paper.css";
+
+function toDateTimeLocalValue(date: Date): string {
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function fromDateTimeLocalValue(value: string): Date | null {
+  if (!value) return null;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function formatLocalTimestamp(date: Date): string {
+  return new Intl.DateTimeFormat(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(date);
+}
+
+function describeMachineAction(action: MachineAction): string {
+  if ("shortcut" in action) {
+    return `Shortcut: ${action.shortcut}`;
+  }
+  const args = action.command.args.length > 0 ? ` ${action.command.args.join(" ")}` : "";
+  return `Command: ${action.command.program}${args}`;
+}
+
+function AgendaPreview({ template }: { readonly template: MeetingTemplate }) {
+  const actionSections: readonly MeetingSection[] = template.sections.filter(
+    (section) => section.machineAction !== undefined,
+  );
+
+  return (
+    <div className="meeting-card">
+      <h2>Live preview</h2>
+      <div className="meeting-list__meta">
+        <strong>{template.title}</strong>
+        <ul className="meeting-stats">
+          <li>Duration: {template.durationMinutes} min</li>
+          {template.schedule ? (
+            <li>
+              Schedule: {template.schedule.startTime}–{template.schedule.endTime}
+            </li>
+          ) : null}
+          {template.days && template.days.length > 0 ? (
+            <li>Days: {template.days.join(", ")}</li>
+          ) : null}
+        </ul>
+      </div>
+
+      {template.participants && template.participants.length > 0 ? (
+        <div>
+          <h3>Roster</h3>
+          <p className="muted small">{template.participants.join(", ")}</p>
+        </div>
+      ) : null}
+
+      <div>
+        <h3>Sections</h3>
+        <ul className="meeting-preview-sections">
+          {template.sections.map((section) => {
+            const visibleItems = section.items.filter((item) => item.slug !== "section");
+            return (
+              <li className="meeting-preview-section" key={section.slug}>
+                <div className="meeting-preview-section__head">
+                  <span className="meeting-preview-section__title">{section.title}</span>
+                  <span className="meeting-weight">×{formatWeight(section.weight)}</span>
+                </div>
+                {section.paragraphs?.map((paragraph, idx) => (
+                  <p className="muted small" key={idx}>
+                    {paragraph}
+                  </p>
+                ))}
+                {visibleItems.length > 0 ? (
+                  <ul className="meeting-preview-items">
+                    {visibleItems.map((item) => (
+                      <li key={item.path}>
+                        {item.kind === "todo" ? "☐ " : item.kind === "rating" ? "★ " : "– "}
+                        {item.title}
+                        {item.kind === "rating" ? " (1–10)" : ""}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+
+      {actionSections.length > 0 ? (
+        <div>
+          <h3>Actions (read-only)</h3>
+          <p className="muted small">
+            Actions run on desktop clients only and are shown here for reference.
+          </p>
+          <ul className="meeting-actions-list">
+            {actionSections.map((section) =>
+              section.machineAction ? (
+                <li key={section.slug}>
+                  <strong>{section.title}</strong>
+                  <code className="meeting-action-tag">
+                    {describeMachineAction(section.machineAction)}
+                  </code>
+                </li>
+              ) : null,
+            )}
+          </ul>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function MeetingTypePage() {
+  const { typeId } = useParams<{ typeId: string }>();
+  const navigate = useNavigate();
+  const client = useMemo(() => createBrowserMeetingClient(), []);
+  const typeQuery = useMeetingType(client, typeId);
+  const { saveType, deleteType, createRun } = useMeetingMutations(client);
+
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [yamlDraft, setYamlDraft] = useState("");
+  const [saveStatus, setSaveStatus] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const [startLocal, setStartLocal] = useState(() => toDateTimeLocalValue(new Date()));
+  const [durationDraft, setDurationDraft] = useState("30");
+  const [startError, setStartError] = useState<string | null>(null);
+
+  const serverType = typeQuery.data?.type;
+  const serverKey = serverType ? `${serverType.id}:${serverType.version}` : null;
+  if (serverType && serverKey && loadedKey !== serverKey) {
+    setLoadedKey(serverKey);
+    setTitleDraft(serverType.title);
+    setYamlDraft(serverType.yamlContent);
+    const parsedInitial = parseMeetingYaml(serverType.yamlContent);
+    if (parsedInitial.ok) {
+      setDurationDraft(String(parsedInitial.template.durationMinutes));
+    }
+  }
+
+  const parsed = useMemo(() => parseMeetingYaml(yamlDraft), [yamlDraft]);
+  const startDate = useMemo(() => fromDateTimeLocalValue(startLocal), [startLocal]);
+  const parsedDuration = Number.parseInt(durationDraft, 10);
+  const plannedEnd = useMemo(() => {
+    if (!startDate || Number.isNaN(parsedDuration) || parsedDuration <= 0) return null;
+    return new Date(startDate.getTime() + parsedDuration * 60_000);
+  }, [startDate, parsedDuration]);
+
+  async function handleSave(event: SubmitEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (!typeId || !parsed.ok) return;
+    setSaveError(null);
+    setSaveStatus(null);
+    try {
+      if (!client.getOwnerToken()) {
+        await getOrMintOwnerToken(client);
+      }
+      const nextTitle = titleDraft.trim() || parsed.template.title;
+      const saved = await saveType.mutateAsync({
+        id: typeId,
+        payload: { title: nextTitle, yamlContent: yamlDraft },
+      });
+      setLoadedKey(`${saved.type.id}:${saved.type.version}`);
+      setTitleDraft(saved.type.title);
+      setSaveStatus(`Saved version ${saved.type.version}.`);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "Could not save meeting type.");
+    }
+  }
+
+  function handleExportYaml(): void {
+    const fileSlug = slugify(titleDraft || serverType?.title || "meeting") || "meeting";
+    saveFile(new Blob([yamlDraft], { type: "text/yaml;charset=utf-8" }), `${fileSlug}.yaml`);
+  }
+
+  async function handleConfirmDelete(): Promise<void> {
+    if (!typeId) return;
+    setDeleteError(null);
+    try {
+      await deleteType.mutateAsync(typeId);
+      void navigate("/meet");
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : "Could not delete meeting type.");
+    }
+  }
+
+  async function handleStartMeeting(event: SubmitEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (!typeId) return;
+    setStartError(null);
+
+    if (!startDate) {
+      setStartError("Enter a valid start date and time.");
+      return;
+    }
+    if (Number.isNaN(parsedDuration) || parsedDuration <= 0) {
+      setStartError("Duration must be at least 1 minute.");
+      return;
+    }
+
+    const startIso = startDate.toISOString();
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    const resolved = parseMeetingYamlAt(yamlDraft, startIso, timeZone);
+    if (!resolved.ok) {
+      const first = resolved.errors[0];
+      setStartError(
+        first ? `Line ${first.line}, column ${first.column}: ${first.message}` : "Invalid YAML.",
+      );
+      return;
+    }
+
+    const firstSectionWithItem = resolved.template.sections.find((s) => s.items.length > 0);
+    const initialPath = firstSectionWithItem?.items[0]?.path ?? "agenda/section";
+    const runId = crypto.randomUUID();
+    const initialEventId = crypto.randomUUID();
+
+    try {
+      if (!client.getOwnerToken()) {
+        await getOrMintOwnerToken(client);
+      }
+      await createRun.mutateAsync({
+        id: runId,
+        templateId: typeId,
+        templateHash: resolved.contentHash,
+        resolvedTemplateYaml: resolved.resolvedYaml,
+        startedAt: startIso,
+        durationMinutes: parsedDuration,
+        initialEventId,
+        initialPath,
+        initialTimestamp: startIso,
+      });
+      void navigate(`/meet/run/${encodeURIComponent(runId)}`);
+    } catch (err) {
+      setStartError(err instanceof Error ? err.message : "Could not start meeting run.");
+    }
+  }
+
+  if (typeQuery.isPending) {
+    return (
+      <div className="meeting-paper">
+        <p role="status" className="muted">
+          Loading meeting type…
+        </p>
+      </div>
+    );
+  }
+
+  if (typeQuery.isError && !serverType) {
+    return (
+      <div className="meeting-paper">
+        <h1>Meeting type not found</h1>
+        <p>{typeQuery.error.message}</p>
+        <Link className="button button--primary" to="/meet">
+          Back to meetings
+        </Link>
+      </div>
+    );
+  }
+
+  return (
+    <div className="meeting-paper">
+      <header className="meeting-paper__header">
+        <div>
+          <p className="meeting-paper__subtitle">
+            <Link to="/meet">← Meetings</Link>
+          </p>
+          <h1>{titleDraft || serverType?.title || "Meeting type"}</h1>
+        </div>
+        <div className="button-row">
+          <button type="button" className="button" onClick={handleExportYaml}>
+            Export YAML
+          </button>
+          <button
+            type="button"
+            className="button button--danger"
+            onClick={() => { setConfirmDelete(true); }}
+          >
+            Delete type
+          </button>
+        </div>
+      </header>
+
+      {confirmDelete ? (
+        <div className="meeting-confirm" role="alertdialog" aria-label="Confirm delete meeting type">
+          <p>Delete this meeting type? Past run summaries stay readable.</p>
+          <div className="button-row">
+            <button
+              type="button"
+              className="button button--danger"
+              disabled={deleteType.isPending}
+              onClick={() => { void handleConfirmDelete(); }}
+            >
+              {deleteType.isPending ? "Deleting…" : "Confirm delete"}
+            </button>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={() => { setConfirmDelete(false); }}
+            >
+              Cancel
+            </button>
+          </div>
+          {deleteError ? <p className="field__error">{deleteError}</p> : null}
+        </div>
+      ) : null}
+
+      <section className="meeting-card meeting-card--current" aria-labelledby="start-meeting-heading">
+        <h2 id="start-meeting-heading">Start meeting</h2>
+        <form className="form" onSubmit={(e) => { void handleStartMeeting(e); }} noValidate>
+          <div className="field-row">
+            <div className="field">
+              <label htmlFor="meeting-start-local">Start time</label>
+              <input
+                id="meeting-start-local"
+                type="datetime-local"
+                className="numeric"
+                value={startLocal}
+                onChange={(e) => { setStartLocal(e.target.value); }}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="meeting-start-duration">Duration (minutes)</label>
+              <input
+                id="meeting-start-duration"
+                type="number"
+                min={1}
+                step={1}
+                className="numeric"
+                value={durationDraft}
+                onChange={(e) => { setDurationDraft(e.target.value); }}
+              />
+            </div>
+          </div>
+
+          <p className="meeting-paper__subtitle numeric">
+            Planned end: {plannedEnd ? formatLocalTimestamp(plannedEnd) : "Enter a valid start and duration"}
+          </p>
+
+          <div className="button-row">
+            <button
+              type="button"
+              className="button"
+              onClick={() => { setStartLocal(toDateTimeLocalValue(new Date())); }}
+            >
+              Set start to now
+            </button>
+            <button
+              type="submit"
+              className="button button--primary"
+              disabled={!parsed.ok || createRun.isPending}
+            >
+              {createRun.isPending ? "Starting…" : "Start & open HUD"}
+            </button>
+          </div>
+
+          {startError ? (
+            <p className="field__error" role="alert">
+              {startError}
+            </p>
+          ) : null}
+        </form>
+      </section>
+
+      <div className="meeting-editor-grid">
+        <section className="meeting-card" aria-labelledby="yaml-editor-heading">
+          <h2 id="yaml-editor-heading">Agenda YAML</h2>
+
+          {!parsed.ok ? (
+            <div className="meeting-errors" role="alert" id="yaml-editor-errors">
+              <p className="meeting-errors__title">
+                Fix {parsed.errors.length === 1 ? "this error" : `these ${parsed.errors.length} errors`} before saving:
+              </p>
+              <ul className="meeting-errors__list">
+                {parsed.errors.map((err, idx) => (
+                  <li key={`${err.line}:${err.column}:${idx}`}>
+                    Line {err.line}, column {err.column}: {err.message}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          <form className="form" onSubmit={(e) => { void handleSave(e); }} noValidate>
+            <div className="field">
+              <label htmlFor="meeting-type-title">Title</label>
+              <input
+                id="meeting-type-title"
+                type="text"
+                value={titleDraft}
+                onChange={(e) => { setTitleDraft(e.target.value); }}
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="meeting-yaml-editor">YAML definition</label>
+              <textarea
+                id="meeting-yaml-editor"
+                className="meeting-yaml-textarea"
+                spellCheck={false}
+                value={yamlDraft}
+                onChange={(e) => {
+                  setYamlDraft(e.target.value);
+                  setSaveStatus(null);
+                }}
+                aria-invalid={!parsed.ok ? "true" : undefined}
+                aria-describedby={!parsed.ok ? "yaml-editor-errors" : undefined}
+              />
+            </div>
+
+            <div className="button-row">
+              <button
+                type="submit"
+                className="button button--primary"
+                disabled={!parsed.ok || saveType.isPending}
+              >
+                {saveType.isPending ? "Saving…" : "Save"}
+              </button>
+              <span
+                className={`status-line ${saveError ? "status-line--failed" : ""}`}
+                role="status"
+              >
+                {saveError ?? saveStatus ?? ""}
+              </span>
+            </div>
+          </form>
+        </section>
+
+        {parsed.ok ? (
+          <AgendaPreview template={parsed.template} />
+        ) : (
+          <section className="meeting-card meeting-card--warn">
+            <h2>Live preview</h2>
+            <p className="meeting-empty">Fix the YAML errors above to preview the agenda.</p>
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default MeetingTypePage;
