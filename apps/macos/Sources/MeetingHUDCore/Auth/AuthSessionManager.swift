@@ -34,7 +34,7 @@ private struct TokenErrorResponseDTO: Decodable {
 /// Manages OAuth 2.0 Authorization Code + PKCE sign-in, token persistence,
 /// refresh, and revocation without touching local SQLite meeting data.
 public actor AuthSessionManager {
-    public let configuration: AuthConfiguration
+    public nonisolated let configuration: AuthConfiguration
     private let tokenStore: any TokenStore
     private let session: URLSession
     private let clock: @Sendable () -> Date
