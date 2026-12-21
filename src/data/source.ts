@@ -15,11 +15,13 @@ import {
   type AppRunCreateRequest,
   type AppPlanForecast,
   type AppPlanUpdate,
-  type AppItemsClient,
   type AppMeasurementBulkResponse,
+  type AppModelCalculateRequest,
+  type AppModelCalculateResult,
   type AppModelRunRequest,
   type AppModelVersionCreateRequest,
 } from "@haakco/custd-sdk/browser";
+import type { DoneWhenItemsClient } from "./items-client";
 import { rememberShareToken } from "../lib/device";
 import { tokenFromPaste } from "../lib/links";
 import type { DashboardRow } from "../lib/exports";
@@ -90,6 +92,8 @@ export type DoneWhenData = {
   saveModelVersion(owner: ItemAccess, request: AppModelVersionCreateRequest): Promise<void>;
   /** Runs the latest version and stores the run every viewer sees. */
   runModel(owner: ItemAccess, request: Omit<AppModelRunRequest, "seed">): Promise<void>;
+  /** Calculates a version with overridden inputs without storing a run. */
+  calculateModel(access: ItemAccess, request: AppModelCalculateRequest): Promise<AppModelCalculateResult>;
 
   readPlanPart(pasted: string): Promise<{ item: AppItemRead; token: string }>;
   createPlan(name: string): Promise<CreatedItem>;
@@ -118,7 +122,7 @@ export type DoneWhenData = {
   unsubscribeEmail(owner: ItemAccess): Promise<void>;
 };
 
-export function createDoneWhenData(items: AppItemsClient, trackModel?: (event: ModelEvent) => void): DoneWhenData {
+export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (event: ModelEvent) => void): DoneWhenData {
   const created = (kind: CreatedItem["kind"], result: { item: AppItemRead; ownerToken: string; shareToken: string }): CreatedItem => {
     rememberShareToken(result.item.item.itemUuid, result.shareToken);
     return { kind, itemUuid: result.item.item.itemUuid, ownerToken: result.ownerToken, shareToken: result.shareToken };
@@ -248,6 +252,7 @@ export function createDoneWhenData(items: AppItemsClient, trackModel?: (event: M
       await items.runModel(owner, { ...request, seed: Math.floor(Math.random() * 2 ** 31) });
       trackModel?.(MODEL_EVENTS.run);
     },
+    calculateModel: (access, request) => items.calculateModel(access, request),
 
     async readPlanPart(pasted) {
       const token = pastedToken(pasted);
@@ -370,7 +375,7 @@ export function explainError(error: unknown): string {
     const known = PLAIN_ERRORS[error.code];
     if (known) return known;
     if (error.code === APP_ITEM_ERROR_CODES.invalid || error.status === 400 || error.status === 422) {
-      return error.problem?.detail ?? "Custd could not accept that. Check the values and try again.";
+      return error.problem?.detail ?? "Done When could not accept that. Check the values and try again.";
     }
     if (error.status === 429) return "Too many requests just now. Wait a moment and try again.";
   }

@@ -50,6 +50,25 @@ impl ClientError {
     pub fn is_network(&self) -> bool {
         matches!(self, Self::Network(_))
     }
+
+    /// HTTP status code associated with this error, if it originated from an HTTP response.
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Http { status, .. } => Some(*status),
+            Self::Unauthorized(_) => Some(401),
+            Self::NotFound(_) => Some(404),
+            Self::Conflict(_) | Self::RunFinished(_) => Some(409),
+            _ => None,
+        }
+    }
+
+    /// Problem error code returned by the server, when present.
+    pub fn problem_code(&self) -> Option<&str> {
+        match self {
+            Self::Http { code, .. } => Some(code.as_str()),
+            _ => None,
+        }
+    }
 }
 
 impl From<TemplateError> for ClientError {

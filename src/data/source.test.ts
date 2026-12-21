@@ -1,6 +1,6 @@
-import { AppItemsClient } from "@haakco/custd-sdk/browser";
 import { describe, expect, it } from "vitest";
 import { FakeCustd, type FakeCustdOptions } from "../../e2e/fake-custd";
+import { DoneWhenItemsClient } from "./items-client";
 import { toCounter } from "./mappers";
 import { createDoneWhenData, explainError, MODEL_EVENTS } from "./source";
 
@@ -14,12 +14,11 @@ function setUp(options: Partial<FakeCustdOptions> = {}, userToken?: string) {
     const answer = fake.handle({ method: init?.method ?? "GET", url: input instanceof Request ? input.url : input.toString(), headers, body: (init?.body as string | null | undefined) ?? null });
     return Promise.resolve(new Response(answer.status === 204 || answer.status === 304 ? null : (answer.body ?? null), { status: answer.status, headers: answer.headers }));
   };
-  const { apiBaseUrl, browserKey } = fake.discovery();
-  const items = new AppItemsClient({ apiBaseUrl, siteKey: browserKey, fetch: fetchFake, userToken: () => userToken });
+  const items = new DoneWhenItemsClient({ baseUrl: ORIGIN, fetch: fetchFake, userToken: () => userToken });
   return { fake, items, data: createDoneWhenData(items) };
 }
 
-async function counterRead(items: AppItemsClient, token: string) {
+async function counterRead(items: DoneWhenItemsClient, token: string) {
   const read = await items.readItem(token);
   const story = await items.forecastStory(token);
   const run = await items.latestForecast(token).catch(() => null);

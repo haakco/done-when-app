@@ -5,6 +5,7 @@ pub mod api;
 pub mod dto;
 pub mod error;
 pub mod import;
+pub mod items_api;
 pub mod local_store;
 pub mod session;
 pub mod sync;
@@ -23,6 +24,7 @@ pub use dto::{
 };
 pub use error::{ClientError, ClientResult};
 pub use import::{ImportReport, import_workspace};
+pub use items_api::{DoneWhenItemLink, DoneWhenItemsClient, USER_TOKEN_HEADER};
 pub use local_store::{LocalRunSnapshot, LocalStore, OutboxOp, OutboxOpKind};
 pub use session::{ClientSession, DEFAULT_HOST, fetch_card};
 pub use sync::{FlushReport, SyncClient};

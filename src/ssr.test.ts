@@ -159,6 +159,17 @@ describe("hybrid SSR server & entry-server", () => {
         res.end(JSON.stringify(FAKE_RUN_SNAPSHOT));
         return;
       }
+      if (url === "/api/v1/app/item") {
+        const etag = '"item-v7"';
+        if (req.headers["if-none-match"] === etag) {
+          res.writeHead(304, { ETag: etag });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json", ETag: etag });
+        res.end(JSON.stringify({ item: { itemUuid: "item-7", version: 7 } }));
+        return;
+      }
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "not_found", message: "Missing" }));
     });
@@ -238,6 +249,26 @@ describe("hybrid SSR server & entry-server", () => {
       expect(body.types[0]?.title).toContain("Sprint Review");
       expect(lastApiHeaders.authorization).toBe("Bearer test-jwt");
       expect(lastApiHeaders["x-donewhen-owner-token"]).toBe("tok-123");
+
+      const itemRes = await fetch(`${baseUrl}/api/v1/app/item`, {
+        headers: {
+          Authorization: "Bearer share-tok-7",
+          "X-Custd-User-Token": "user-jwt-7",
+        },
+      });
+      expect(itemRes.status).toBe(200);
+      expect(itemRes.headers.get("etag")).toBe('"item-v7"');
+      expect(lastApiHeaders.authorization).toBe("Bearer share-tok-7");
+      expect(lastApiHeaders["x-custd-user-token"]).toBe("user-jwt-7");
+
+      const notModRes = await fetch(`${baseUrl}/api/v1/app/item`, {
+        headers: {
+          Authorization: "Bearer share-tok-7",
+          "If-None-Match": '"item-v7"',
+        },
+      });
+      expect(notModRes.status).toBe(304);
+      expect(notModRes.headers.get("etag")).toBe('"item-v7"');
     } finally {
       await closeServer(server);
     }

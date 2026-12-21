@@ -1,15 +1,16 @@
 //! The operations behind the commands and the MCP tools. Each one resolves an item reference,
-//! calls the SDK and returns a typed report. Writes check the link's role first, so a share
-//! link never sends a write.
+//! calls Done When's own `/api/v1/app/*` client and returns a typed report. Writes check the
+//! link's role first, so a share link never sends a write.
 
 use custd_sdk::{
     APP_ITEM_KIND_LINK_COLLECTION, APP_ITEM_KIND_MEASUREMENT_PROJECT, APP_ITEM_KIND_MEETING,
-    APP_ITEM_KIND_PLAN, APP_ITEM_KIND_UNCERTAINTY_MODEL, ApiError, AppClient, AppForecastStory,
-    AppItemCreate, AppItemRead, AppLink, AppMeasurementProjectCreate, AppMeeting, AppModelRun,
-    AppModelRunRequest, AppReadOptions, Conditional, Error, MeasurementForecastRun,
-    MeasurementForecastRunRequest, MeasurementObservation, MeasurementObservationBulk,
-    MeasurementSeriesCreate, MeasurementTargetCreate, ProjectComplete, ProjectEstimateCreate,
+    APP_ITEM_KIND_PLAN, APP_ITEM_KIND_UNCERTAINTY_MODEL, AppForecastStory, AppItemCreate,
+    AppItemRead, AppMeasurementProjectCreate, AppMeeting, AppModelRun, AppModelRunRequest,
+    AppReadOptions, Conditional, MeasurementForecastRun, MeasurementForecastRunRequest,
+    MeasurementObservation, MeasurementObservationBulk, MeasurementSeriesCreate,
+    MeasurementTargetCreate, ProjectComplete, ProjectEstimateCreate,
 };
+use done_when_client::{DoneWhenItemLink, DoneWhenItemsClient};
 use serde::Serialize;
 
 use crate::context::Context;
@@ -47,10 +48,10 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    pub fn link<'a>(&self, app: &'a AppClient) -> AppLink<'a> {
+    pub fn link<'a>(&self, client: &'a DoneWhenItemsClient) -> DoneWhenItemLink<'a> {
         match &self.reach {
-            Reach::Link(token) => app.link(token.clone()),
-            Reach::Owned(item_uuid) => app.owned_item(item_uuid.clone()),
+            Reach::Link(token) => client.link(token.clone()),
+            Reach::Owned(item_uuid) => client.owned_item(item_uuid.clone()),
         }
     }
 
@@ -77,7 +78,7 @@ pub fn resolve(ctx: &Context, reference: &str) -> CliResult<Resolved> {
         });
     }
     if !reference.contains("://") && ctx.signed_in()? {
-        let mine = ctx.app()?.list_my_items()?;
+        let mine = ctx.items_client()?.list_my_items()?;
         let found = mine
             .items
             .iter()
@@ -98,8 +99,8 @@ pub fn resolve(ctx: &Context, reference: &str) -> CliResult<Resolved> {
 
 /// Reads an item with any link, or as its signed-in owner.
 pub fn read_item(ctx: &Context, resolved: &Resolved) -> CliResult<AppItemRead> {
-    let app = ctx.app()?;
-    match resolved.link(&app).read(&AppReadOptions::default())? {
+    let client = ctx.items_client()?;
+    match resolved.link(&client).read(&AppReadOptions::default())? {
         Conditional::Modified { value, .. } => Ok(value),
         Conditional::NotModified => Err(CliError::Fetch(
             "unexpected 304 without If-None-Match".to_owned(),
@@ -151,23 +152,23 @@ pub fn latest_forecast(
     ctx: &Context,
     resolved: &Resolved,
 ) -> CliResult<Option<MeasurementForecastRun>> {
-    let app = ctx.app()?;
+    let client = ctx.items_client()?;
     match resolved
-        .link(&app)
+        .link(&client)
         .latest_forecast(&AppReadOptions::default())
     {
         Ok(Conditional::Modified { value, .. }) => Ok(Some(value)),
         Ok(Conditional::NotModified) => Ok(None),
-        Err(Error::Api(ApiError { status: 404, .. })) => Ok(None),
+        Err(error) if error.http_status() == Some(404) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 
 pub fn show_model_run(ctx: &Context, reference: &str) -> CliResult<AppModelRun> {
     let resolved = resolve(ctx, reference)?;
-    let app = ctx.app()?;
+    let client = ctx.items_client()?;
     match resolved
-        .link(&app)
+        .link(&client)
         .latest_model_run(&AppReadOptions::default())?
     {
         Conditional::Modified { value, .. } => Ok(value),
@@ -182,8 +183,8 @@ pub fn run_model(ctx: &Context, reference: &str, seed: Option<i64>) -> CliResult
     if item_kind(&read) != ItemKind::Model {
         return Err(CliError::WrongKind("this item is not a model".to_owned()));
     }
-    let app = ctx.app()?;
-    Ok(resolved.link(&app).run_model(&AppModelRunRequest {
+    let client = ctx.items_client()?;
+    Ok(resolved.link(&client).run_model(&AppModelRunRequest {
         seed: seed.unwrap_or_else(now_seconds),
         sample_count: None,
         sensitivity_output: None,
@@ -504,7 +505,7 @@ pub fn create_counter(ctx: &Context, draft: &CounterDraft) -> CliResult<CreatedR
         measurement_project: Some(counter_project(draft, deadline)),
         ..AppItemCreate::default()
     };
-    let created = ctx.app()?.create_item(&request)?;
+    let created = ctx.items_client()?.create_item(&request)?;
     let item_uuid = created.item.item.item_uuid.clone();
     save_item(
         ctx,
@@ -630,8 +631,8 @@ fn add_rows(
             })
             .collect(),
     };
-    let app = ctx.app()?;
-    let link = owner.link(&app);
+    let client = ctx.items_client()?;
+    let link = owner.link(&client);
     let import = link.add_measurements(&request)?;
     let (forecast, forecast_error) = if import.accepted > 0 {
         match refresh_forecast(ctx, owner, read, &link, import.accepted) {
@@ -666,7 +667,7 @@ fn refresh_forecast(
     ctx: &Context,
     owner: &Resolved,
     item: &AppItemRead,
-    link: &AppLink,
+    link: &DoneWhenItemLink,
     accepted: i64,
 ) -> CliResult<Option<MeasurementForecastRun>> {
     let count = read_forecast_story(link)?.map_or(accepted, |story| story.trust.observation_count);
@@ -737,13 +738,13 @@ pub fn timestamp(text: &str) -> CliResult<String> {
 
 // ---- Reads ----
 
-pub fn read_forecast_story(link: &AppLink) -> CliResult<Option<AppForecastStory>> {
+pub fn read_forecast_story(link: &DoneWhenItemLink) -> CliResult<Option<AppForecastStory>> {
     match link.forecast_story(&AppReadOptions::default()) {
         Ok(Conditional::Modified { value, .. }) => Ok(Some(value)),
         Ok(Conditional::NotModified) => Err(CliError::Fetch(
             "forecast story was not returned".to_owned(),
         )),
-        Err(Error::Api(ApiError { status: 404, .. })) => Ok(None),
+        Err(error) if error.http_status() == Some(404) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -760,8 +761,8 @@ pub fn show(ctx: &Context, reference: &str) -> CliResult<ItemReport> {
     };
     let mut report = item_report(&read, kind, resolved.stored.as_ref(), forecast);
     if kind == ItemKind::Plan {
-        let app = ctx.app()?;
-        report.plan_forecast = Some(resolved.link(&app).plan_forecast()?.into());
+        let client = ctx.items_client()?;
+        report.plan_forecast = Some(resolved.link(&client).plan_forecast()?.into());
     }
     Ok(report)
 }
@@ -860,7 +861,7 @@ pub fn list(ctx: &Context) -> CliResult<ListReport> {
         .collect();
     let signed_in = ctx.signed_in()?;
     if signed_in {
-        for summary in ctx.app()?.list_my_items()?.items {
+        for summary in ctx.items_client()?.list_my_items()?.items {
             let uuid = &summary.item.item_uuid;
             if let Some(known) = items.iter_mut().find(|item| &item.item_uuid == uuid) {
                 known.mine = true;
@@ -918,9 +919,9 @@ pub fn claim(ctx: &Context, reference: &str) -> CliResult<ClaimReport> {
     let Some(owner_token) = resolved.token() else {
         return Err(CliError::Usage("that item is already yours".to_owned()));
     };
-    let app = ctx.app()?;
-    let read = match resolved.link(&app).claim() {
-        Err(Error::Api(error)) if error.code() == Some(CLAIMED_BY_SOMEONE_ELSE) => {
+    let client = ctx.items_client()?;
+    let read = match resolved.link(&client).claim() {
+        Err(error) if error.problem_code() == Some(CLAIMED_BY_SOMEONE_ELSE) => {
             return Err(CliError::Usage(
                 "someone else has already claimed that item".to_owned(),
             ));
@@ -1007,8 +1008,8 @@ pub fn estimate(
         high_date: timestamp(high)?,
         note,
     };
-    let app = ctx.app()?;
-    let estimate = resolved.link(&app).create_estimate(&request)?;
+    let client = ctx.items_client()?;
+    let estimate = resolved.link(&client).create_estimate(&request)?;
     Ok(EstimateReport {
         estimated_at: estimate.estimated_at,
         low_date: estimate.low_date,
@@ -1027,9 +1028,9 @@ pub fn complete(ctx: &Context, reference: &str, at: Option<&str>) -> CliResult<S
         )));
     }
     let completed_at = at.map(timestamp).transpose()?.unwrap_or_else(now_rfc3339);
-    let app = ctx.app()?;
+    let client = ctx.items_client()?;
     let read = resolved
-        .link(&app)
+        .link(&client)
         .complete(&ProjectComplete { completed_at })?;
     Ok(StatusReport {
         item_uuid: read.item.item_uuid,
@@ -1046,7 +1047,7 @@ pub fn create_dashboard(ctx: &Context, name: &str) -> CliResult<CreatedReport> {
         kind: APP_ITEM_KIND_LINK_COLLECTION.to_owned(),
         ..AppItemCreate::default()
     };
-    let created = ctx.app()?.create_item(&request)?;
+    let created = ctx.items_client()?.create_item(&request)?;
     let item_uuid = created.item.item.item_uuid.clone();
     save_item(
         ctx,
@@ -1084,8 +1085,8 @@ pub fn dashboard_add(ctx: &Context, dashboard: &str, item: &str) -> CliResult<En
         .ok_or_else(|| {
             CliError::Usage("add that item by its share link; none is saved here".to_owned())
         })?;
-    let app = ctx.app()?;
-    let entry = board.link(&app).add_entry(&token)?;
+    let client = ctx.items_client()?;
+    let entry = board.link(&client).add_entry(&token)?;
     Ok(EntryReport {
         entry_uuid: entry.entry_uuid,
         item_uuid: entry.item_uuid,
@@ -1105,8 +1106,8 @@ pub fn dashboard_remove(ctx: &Context, dashboard: &str, entry: &str) -> CliResul
         .ok_or_else(|| {
             CliError::Usage("that dashboard has no such entry; see `show`".to_owned())
         })?;
-    let app = ctx.app()?;
-    board.link(&app).remove_entry(&found.entry_uuid)?;
+    let client = ctx.items_client()?;
+    board.link(&client).remove_entry(&found.entry_uuid)?;
     Ok(EntryReport {
         entry_uuid: found.entry_uuid.clone(),
         item_uuid: found.item_uuid.clone(),
