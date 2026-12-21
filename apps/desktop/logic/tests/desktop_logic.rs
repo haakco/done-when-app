@@ -6,7 +6,7 @@ use done_when_core::{CommandAction, MachineAction, MeetingSection, MeetingTempla
 use done_when_desktop_logic::{
     ActionDecision, ActionEffect, ActionError, ActionPattern, ActionRule, ActionRuleStore,
     ActionSpec, DEFAULT_BACKGROUND_COLOR, DEFAULT_OPACITY, OverlayError, OverlaySettings,
-    actions_inventory, evaluate_action, execute_command, execute_shortcut, load_action_rule_store,
+    actions_inventory, evaluate_action, execute_command, load_action_rule_store,
     load_overlay_settings, parse_rule_pattern, reset_to_meeting_hud, save_action_rule_store,
     save_overlay_settings,
 };

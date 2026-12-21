@@ -340,8 +340,8 @@ dependencies = [
 
 [[package]]
 name = "custd-sdk"
-version = "3.149.0"
-source = "git+https://github.com/haakco/custd-sdk?tag=v3.149.0#fc527b945777e3395f7d755b8d97b52289d69a3e"
+version = "3.173.0"
+source = "git+https://github.com/haakco/custd-sdk?tag=v3.173.0#0511151aa514a6948f19bb868cec71698fe16383"
 dependencies = [
  "base64",
  "keyring",

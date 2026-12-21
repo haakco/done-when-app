@@ -3,12 +3,12 @@
 //! link's role first, so a share link never sends a write.
 
 use custd_sdk::{
-    APP_ITEM_KIND_LINK_COLLECTION, APP_ITEM_KIND_MEASUREMENT_PROJECT, APP_ITEM_KIND_MEETING,
-    APP_ITEM_KIND_PLAN, APP_ITEM_KIND_UNCERTAINTY_MODEL, AppForecastStory, AppItemCreate,
-    AppItemRead, AppMeasurementProjectCreate, AppMeeting, AppModelRun, AppModelRunRequest,
-    AppReadOptions, Conditional, MeasurementForecastRun, MeasurementForecastRunRequest,
-    MeasurementObservation, MeasurementObservationBulk, MeasurementSeriesCreate,
-    MeasurementTargetCreate, ProjectComplete, ProjectEstimateCreate,
+    APP_ITEM_KIND_LINK_COLLECTION, APP_ITEM_KIND_MEASUREMENT_PROJECT, APP_ITEM_KIND_PLAN,
+    APP_ITEM_KIND_UNCERTAINTY_MODEL, AppForecastStory, AppItemCreate, AppItemRead,
+    AppMeasurementProjectCreate, AppModelRun, AppModelRunRequest, AppReadOptions, Conditional,
+    MeasurementForecastRun, MeasurementForecastRunRequest, MeasurementObservation,
+    MeasurementObservationBulk, MeasurementSeriesCreate, MeasurementTargetCreate, ProjectComplete,
+    ProjectEstimateCreate,
 };
 use done_when_client::{DoneWhenItemLink, DoneWhenItemsClient};
 use serde::Serialize;
@@ -122,7 +122,6 @@ fn read_owned(ctx: &Context, reference: &str) -> CliResult<(Resolved, AppItemRea
 pub fn kind_of_item_kind(kind: &str) -> Option<ItemKind> {
     match kind {
         APP_ITEM_KIND_LINK_COLLECTION => Some(ItemKind::Dashboard),
-        APP_ITEM_KIND_MEETING => Some(ItemKind::Meeting),
         APP_ITEM_KIND_PLAN => Some(ItemKind::Plan),
         APP_ITEM_KIND_UNCERTAINTY_MODEL => Some(ItemKind::Model),
         _ => None,
@@ -327,7 +326,6 @@ pub struct ItemReport {
     pub estimates: Vec<EstimateReport>,
     pub entries: Vec<EntryReport>,
     pub forecast: Option<ForecastSummary>,
-    pub meeting: Option<MeetingReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_forecast: Option<PlanForecastReport>,
 }
@@ -364,47 +362,6 @@ impl From<custd_sdk::AppPlanForecast> for PlanForecastReport {
             upper: forecast.upper,
             deadline_probability: forecast.deadline_probability,
             horizon_miss_fraction: forecast.horizon_miss_fraction,
-        }
-    }
-}
-
-/// A meeting as it runs; the CLI only reads meetings.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MeetingReport {
-    pub status: String,
-    pub started_at: Option<String>,
-    pub ends_at: Option<String>,
-    pub overrun_ms: i64,
-    pub blocks: Vec<MeetingBlockReport>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MeetingBlockReport {
-    pub title: String,
-    pub status: String,
-    pub predicted_ms: i64,
-    pub actual_ms: i64,
-}
-
-impl MeetingReport {
-    fn from_meeting(meeting: &AppMeeting) -> Self {
-        Self {
-            status: meeting.status.clone(),
-            started_at: meeting.started_at.clone(),
-            ends_at: meeting.ends_at.clone(),
-            overrun_ms: meeting.summary.overrun_ms,
-            blocks: meeting
-                .blocks
-                .iter()
-                .map(|block| MeetingBlockReport {
-                    title: block.title.clone(),
-                    status: block.status.clone(),
-                    predicted_ms: block.predicted_ms,
-                    actual_ms: block.actual_ms,
-                })
-                .collect(),
         }
     }
 }
@@ -781,10 +738,8 @@ pub fn item_report(
 ) -> ItemReport {
     let project = read.measurement_project.as_ref();
     let target = project.and_then(|p| p.target.as_ref());
-    let meeting = read.meeting.as_ref();
     let name = project
         .map(|p| p.name.clone())
-        .or_else(|| meeting.map(|m| m.name.clone()))
         .or_else(|| read.plan.as_ref().and_then(|plan| plan.name.clone()))
         .or_else(|| {
             read.uncertainty_model
@@ -800,7 +755,6 @@ pub fn item_report(
         access: read.item.role.clone(),
         status: project
             .map(|p| p.status.clone())
-            .or_else(|| meeting.map(|m| m.status.clone()))
             .unwrap_or_else(|| "active".to_owned()),
         target_value: target.map(|t| t.target_value),
         unit: project.and_then(unit_label),
@@ -831,7 +785,6 @@ pub fn item_report(
             })
             .collect(),
         forecast,
-        meeting: meeting.map(MeetingReport::from_meeting),
         plan_forecast: None,
     }
 }

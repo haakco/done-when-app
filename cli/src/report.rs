@@ -5,7 +5,7 @@ use serde::Serialize;
 use crate::links::ItemKind;
 use crate::ops::{
     AddReport, ClaimReport, CreatedReport, EntryReport, EstimateReport, ItemReport, ListReport,
-    LoginReport, MeetingReport, ShareReport, StatusReport,
+    LoginReport, ShareReport, StatusReport,
 };
 
 pub trait Report: Serialize {
@@ -119,9 +119,6 @@ impl Report for ItemReport {
                 ));
             }
         }
-        if let Some(meeting) = &self.meeting {
-            lines.extend(meeting_lines(meeting));
-        }
         for estimate in &self.estimates {
             lines.push(format!(
                 "Estimate {}: {} to {} {}",
@@ -143,35 +140,6 @@ impl Report for ItemReport {
         lines.push(format!("Deleted if unchanged until {}", self.expires_at));
         lines.join("\n")
     }
-}
-
-fn meeting_lines(meeting: &MeetingReport) -> Vec<String> {
-    let mut lines = Vec::new();
-    if let Some(ends_at) = &meeting.ends_at {
-        lines.push(format!("Planned to end: {ends_at}"));
-    }
-    if meeting.overrun_ms > 0 {
-        lines.push(format!("Overran by {}", minutes(meeting.overrun_ms)));
-    }
-    for (index, block) in meeting.blocks.iter().enumerate() {
-        let mut line = format!(
-            "{}. {} ({}, {} planned",
-            index + 1,
-            block.title,
-            block.status,
-            minutes(block.predicted_ms)
-        );
-        if block.actual_ms > 0 {
-            line.push_str(&format!(", {} taken", minutes(block.actual_ms)));
-        }
-        lines.push(line + ")");
-    }
-    lines
-}
-
-fn minutes(ms: i64) -> String {
-    let seconds = ms / 1000;
-    format!("{}m{:02}s", seconds / 60, seconds % 60)
 }
 
 impl Report for ListReport {

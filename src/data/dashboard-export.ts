@@ -45,7 +45,7 @@ export async function dashboardRow(items: DoneWhenItemsClient, access: AppItemAc
     }
     if (kind === "meeting") {
       return {
-        name: read.meeting?.name || "Meeting",
+        name: "Meeting",
         kind,
         status: "legacy",
         headline: "Legacy block meeting",

@@ -327,7 +327,6 @@ function myItemKind(kind: string): MyItem["kind"] {
   if (kind === APP_ITEM_KINDS.plan) return "plan";
   if (kind === APP_ITEM_KINDS.linkCollection) return "dashboard";
   if (kind === APP_ITEM_KINDS.uncertaintyModel) return "model";
-  if (kind === APP_ITEM_KINDS.meeting) return "meeting";
   return "item";
 }
 
