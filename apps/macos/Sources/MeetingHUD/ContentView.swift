@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(MeetingStore.self) private var store
+    @Environment(AppSessionController.self) private var session
     @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.openWindow) private var openWindow
     @State private var deletion: MeetingRun?
@@ -10,7 +11,6 @@ struct ContentView: View {
     @State private var exportError: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let windowController: HUDWindowController?
-    let onPickWorkspace: () -> Void
 
     var body: some View {
         Group {
@@ -107,6 +107,7 @@ struct ContentView: View {
                 }
             }
             Spacer(minLength: 0)
+            SyncStatusLabel(state: session.syncState, compact: true)
             if let current = store.currentRun {
                 Button("Cancel") { deletion = current }
                     .buttonStyle(HudChipStyle(tint: HUD.danger))
@@ -148,7 +149,7 @@ struct ContentView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                Button("Choose workspace folder…", action: onPickWorkspace)
+                Button("Retry") { store.reloadFromRepository() }
                     .buttonStyle(HudChipStyle(tint: HUD.accent))
             }
             .padding(14)

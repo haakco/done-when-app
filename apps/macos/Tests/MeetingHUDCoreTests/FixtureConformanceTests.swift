@@ -22,11 +22,15 @@ struct FixtureConformanceTests {
         if FileManager.default.fileExists(atPath: parent.appending(path: "timing-and-pacing.json").path) {
             return parent
         }
-        if let root = Workspace.walkUp(from: here) {
-            let candidate = root.appending(path: "fixtures/meeting-hud")
+        var current = here.standardizedFileURL
+        for _ in 0..<12 {
+            let candidate = current.appending(path: "fixtures/meeting-hud")
             if FileManager.default.fileExists(atPath: candidate.appending(path: "timing-and-pacing.json").path) {
                 return candidate
             }
+            let parent = current.deletingLastPathComponent().standardizedFileURL
+            if parent == current { break }
+            current = parent
         }
         throw CocoaError(.fileNoSuchFile)
     }

@@ -1,14 +1,18 @@
+import AppKit
 import MeetingHUDCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct MeetingLibrary: View {
     @Environment(MeetingStore.self) private var store
+    @Environment(AppSessionController.self) private var session
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var meeting: String?
     @State private var instanceID: String?
     @State private var titles: [String: String] = [:]
-    let onPickWorkspace: () -> Void
+    @State private var transferMessage: String?
+    @State private var transferError: String?
 
     private var meetingIDs: [String] {
         Set(store.availableTemplates + store.runs.map(\.templateId)).sorted()
@@ -17,20 +21,33 @@ struct MeetingLibrary: View {
     var body: some View {
         Group {
             if store.status == .error {
-                VStack {
+                VStack(spacing: 12) {
                     ContentUnavailableView(
                         "Could not load meetings", systemImage: "exclamationmark.triangle",
                         description: Text(store.errorMessages.joined(separator: "\n")))
-                    Button("Choose Workspace Folder…", action: onPickWorkspace)
+                    Button("Retry") { store.reloadFromRepository() }
                 }.padding()
             } else {
                 NavigationSplitView {
-                    List(selection: $meeting) {
-                        Section("Meeting types") {
-                            ForEach(meetingIDs, id: \.self) { id in
-                                Label(titles[id] ?? id, systemImage: "calendar").tag(id)
+                    VStack(spacing: 0) {
+                        List(selection: $meeting) {
+                            Section("Meeting types") {
+                                ForEach(meetingIDs, id: \.self) { id in
+                                    Label(titles[id] ?? id, systemImage: "calendar").tag(id)
+                                }
                             }
                         }
+                        Divider()
+                        HStack {
+                            SyncStatusLabel(state: session.syncState)
+                            Spacer()
+                            Button("Sign out") { session.signOut() }
+                                .buttonStyle(.plain)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
                     }
                     .navigationSplitViewColumnWidth(min: 170, ideal: 215)
                 } detail: {
@@ -53,17 +70,86 @@ struct MeetingLibrary: View {
             }
         }
         .frame(minWidth: 640, minHeight: 440)
-        .task(id: store.workspace) {
-            titles = [:]
-            for id in meetingIDs { titles[id] = try? store.definition(id).title }
-            meeting = store.currentRun?.templateId ?? meetingIDs.first
-            instanceID = nil
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button("Import folder…", action: importFolder)
+                Button("Export meeting type…", action: exportMeetingType)
+                    .disabled(meeting == nil || !store.availableTemplates.contains(meeting ?? ""))
+            }
+        }
+        .alert(
+            "Import complete",
+            isPresented: Binding(get: { transferMessage != nil }, set: { if !$0 { transferMessage = nil } })
+        ) {
+            Button("OK") { transferMessage = nil }
+        } message: {
+            Text(transferMessage ?? "")
+        }
+        .alert(
+            "Transfer failed",
+            isPresented: Binding(get: { transferError != nil }, set: { if !$0 { transferError = nil } })
+        ) {
+            Button("OK") { transferError = nil }
+        } message: {
+            Text(transferError ?? "")
+        }
+        .task(id: store.availableTemplates) {
+            refreshTitles()
+        }
+        .task(id: store.runs.count) {
+            refreshTitles()
         }
         .onChange(of: store.run?.id) { old, _ in
             if old != nil { dismissWindow(id: "hud") }
         }
         .onChange(of: meeting) { _, new in
             if store.runs.first(where: { $0.id == instanceID })?.templateId != new { instanceID = nil }
+        }
+    }
+
+    private func refreshTitles() {
+        var next: [String: String] = [:]
+        for id in meetingIDs { next[id] = try? store.definition(id).title }
+        titles = next
+        if meeting == nil || !meetingIDs.contains(meeting ?? "") {
+            meeting = store.currentRun?.templateId ?? meetingIDs.first
+            instanceID = nil
+        }
+    }
+
+    private func importFolder() {
+        guard let repository = store.repository else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Import"
+        panel.message = "Choose a legacy meeting-hud folder containing meetings/ and optional meeting-hud.db."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let result = try WorkspaceImporter.importFolder(url, into: repository)
+            store.reloadFromRepository()
+            session.scheduleSync()
+            transferMessage =
+                "Imported \(result.importedTypes.count) type(s) and \(result.importedRuns.count) run(s) "
+                + "(\(result.skippedRuns.count) already present)."
+        } catch {
+            transferError = String(describing: error)
+        }
+    }
+
+    private func exportMeetingType() {
+        guard let repository = store.repository, let id = meeting else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(id).yaml"
+        panel.allowedContentTypes = [UTType(filenameExtension: "yaml") ?? .plainText]
+        panel.prompt = "Export"
+        panel.message = "Choose where to save \(id).yaml."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try WorkspaceImporter.exportMeetingType(id: id, from: repository, to: url)
+        } catch {
+            transferError = String(describing: error)
         }
     }
 

@@ -43,8 +43,9 @@ public final class MeetingStore {
 
     public private(set) var pacing: PacingState?
     public var workspace: Workspace? { repository?.workspace }
+    public var onLocalMutation: (() -> Void)?
 
-    private var repository: Repository?
+    public private(set) var repository: Repository?
 
     private let clock: () -> Date
     private let calendar: Calendar
@@ -79,10 +80,11 @@ public final class MeetingStore {
     public func initialize(workspace: Workspace?) {
         status = .loading
         guard let workspace else {
-            fail(["No meeting-hud workspace found. Set MEETING_HUD_ROOT, or pick the folder that holds meetings/."])
+            fail(["Could not open local meeting storage."])
             return
         }
         do {
+            try workspace.ensureDirectories()
             let repository = try Repository(workspace: workspace)
             let ids = try repository.templateIds()
             let (history, loaded) = try repository.transaction {
@@ -106,11 +108,36 @@ public final class MeetingStore {
         }
     }
 
+    /// Refresh template list and run history from SQLite after background sync or import.
+    public func reloadFromRepository() {
+        guard let repository else { return }
+        do {
+            let ids = try repository.templateIds()
+            let (history, loaded) = try repository.transaction {
+                let history = try repository.allRuns()
+                let latestID = try repository.latestRunID()
+                let targetID = run?.id ?? latestID
+                let target = history.first { $0.id == targetID }
+                return (history, try target.map { try readRun($0, history: history, repository: repository) })
+            }
+            availableTemplates = ids
+            if let loaded {
+                present(loaded)
+            } else {
+                clearSession()
+                runs = history
+            }
+        } catch {
+            report(error)
+        }
+    }
+
     public func deleteInstance(id: String) throws {
         guard let repository else { throw CocoaError(.fileNoSuchFile) }
         try repository.deleteRun(id: id)
         if run?.id == id { clearSession() }
         runs.removeAll { $0.id == id }
+        onLocalMutation?()
     }
 
     private func clearSession() {
@@ -166,12 +193,21 @@ public final class MeetingStore {
             display.durationMinutes = run.durationMinutes
             var events: [TimingEvent] = []
             if let first = display.sections.first?.items.first?.path {
-                events.append(
-                    try repository.addEvent(
-                        runId: run.id, path: first, eventType: .activated, timestamp: min(anchor.startedAt, now)
-                    ))
-                try repository.updateRun(id: run.id, [.activePath(first)])
+                let initialEvent = try repository.addEvent(
+                    runId: run.id,
+                    path: first,
+                    eventType: .activated,
+                    timestamp: min(anchor.startedAt, now),
+                    enqueueSync: false
+                )
+                events.append(initialEvent)
+                try repository.updateRun(id: run.id, [.activePath(first)], enqueueSync: false)
                 run.activePath = first
+                try repository.enqueueCreateRun(
+                    run: run,
+                    resolvedTemplateYaml: content,
+                    initialEvent: initialEvent
+                )
             }
             history.insert(run, at: 0)
             return LoadedRun(
@@ -179,6 +215,7 @@ public final class MeetingStore {
                 rollCall: nil, ratings: [:])
         }
         present(loaded)
+        onLocalMutation?()
     }
 
     private func readRun(
@@ -332,6 +369,7 @@ public final class MeetingStore {
                 self.run?.activePath = destination
             }
             tick()
+            onLocalMutation?()
             return true
         } catch {
             fail([String(describing: error)])
@@ -408,6 +446,7 @@ public final class MeetingStore {
             self.run?.durationMinutes = duration
             template?.durationMinutes = duration
             tick()
+            onLocalMutation?()
         } catch {
             fail([String(describing: error)])
         }
@@ -428,6 +467,7 @@ public final class MeetingStore {
             self.run?.durationMinutes = minutes
             template?.durationMinutes = minutes
             tick()
+            onLocalMutation?()
         } catch {
             fail([String(describing: error)])
         }
@@ -508,6 +548,7 @@ public final class MeetingStore {
                 events = try repository.events(runId: run.id)
             }
             recompute()
+            onLocalMutation?()
             return true
         } catch {
             report(error)
@@ -522,6 +563,7 @@ public final class MeetingStore {
         do {
             try repository.saveRating(runId: run.id, path: path, participant: participant, score: score)
             ratings[path, default: [:]][participant] = score
+            onLocalMutation?()
         } catch {
             report(error)
         }
@@ -538,6 +580,7 @@ public final class MeetingStore {
             } else {
                 notes.append(updated)
             }
+            onLocalMutation?()
         } catch {
             fail([String(describing: error)])
         }
@@ -551,6 +594,7 @@ public final class MeetingStore {
         guard !stopped, let repository, let run else { return }
         do {
             notes.append(try repository.addSpinOff(runId: run.id, body: body, path: activePath))
+            onLocalMutation?()
         } catch {
             fail([String(describing: error)])
         }
@@ -577,11 +621,50 @@ public final class MeetingStore {
             ratings: ratings,
             finishedAt: finishedAt
         )
-        try repository.updateRun(id: run.id, [.completedAt(finishedAt)])
+        let summary = Self.finishSummary(
+            run: run,
+            template: template,
+            events: events,
+            finishedAt: finishedAt
+        )
+        try repository.transaction {
+            try repository.updateRun(id: run.id, [.completedAt(finishedAt)], enqueueSync: false)
+            try repository.enqueueFinishRun(runId: run.id, completedAt: finishedAt, summary: summary)
+        }
         self.run?.completedAt = finishedAt
         doneActive = false
         recompute()
+        onLocalMutation?()
         return result.relativePath
+    }
+
+    static func finishSummary(
+        run: MeetingRun,
+        template: MeetingTemplate,
+        events: [TimingEvent],
+        finishedAt: Date
+    ) -> FinishSummaryDTO {
+        let elapsedByPath = computeMeetingElapsedTimes(
+            template: template,
+            events: events,
+            startedAt: run.startedAt,
+            now: finishedAt
+        )
+        var sectionElapsed: [String: Int64] = [:]
+        var leafElapsed: [String: Int64] = [:]
+        for section in template.sections {
+            let totalMs = section.items.reduce(0.0) { $0 + (elapsedByPath[$1.path] ?? 0) }
+            sectionElapsed[section.slug] = max(0, Int64((totalMs / 1000).rounded()))
+            for item in section.items {
+                leafElapsed[item.path] = max(0, Int64(((elapsedByPath[item.path] ?? 0) / 1000).rounded()))
+            }
+        }
+        let actualSeconds = max(0, Int64(finishedAt.timeIntervalSince(run.startedAt).rounded()))
+        return FinishSummaryDTO(
+            actualDurationSeconds: actualSeconds,
+            sectionElapsedSeconds: sectionElapsed,
+            leafElapsedSeconds: leafElapsed
+        )
     }
 
     public var exportedPath: String? {

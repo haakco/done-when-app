@@ -1,16 +1,10 @@
 import Foundation
 
-/// Where the meeting-hud data lives: the repository checkout holding
-/// `meetings/*.yaml`, `meetings/history/` and `meeting-hud.db`.
+/// Local storage root holding `meetings/*.yaml`, `meetings/history/` and
+/// `meeting-hud.db`.
 ///
-/// Existing meeting data stays in this folder. Workspace resolution order:
-///
-/// 1. `MEETING_HUD_ROOT` in the environment,
-/// 2. a folder the user picked before (stored in UserDefaults, as a security-
-///    scoped bookmark so a sandboxed or translocated build keeps access),
-/// 3. walking up from the executable — this is how a build living inside the
-///    checkout (`dist/MeetingHUD.app`) finds its own repository,
-/// 4. the current working directory and its parents.
+/// The app stores its local cache in Application Support (`DoneWhen/`).
+/// Users can also import legacy workspace folders and export meeting types as YAML.
 public struct Workspace: Sendable, Equatable {
     public let root: URL
 
@@ -20,47 +14,25 @@ public struct Workspace: Sendable, Equatable {
     public var historyDirectory: URL { meetingsDirectory.appending(path: "history") }
     public var databaseURL: URL { root.appending(path: "meeting-hud.db") }
 
-    /// A directory is a workspace when it holds a `meetings/` folder.
-    public static func isWorkspace(_ url: URL) -> Bool {
-        var isDir: ObjCBool = false
-        let path = url.appending(path: "meetings").path(percentEncoded: false)
-        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+    /// Default local cache location inside the user's Application Support directory.
+    public static func applicationSupport(fileManager: FileManager = .default) -> Workspace {
+        let base =
+            fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fileManager.temporaryDirectory
+        return Workspace(root: base.appending(path: "DoneWhen"))
     }
 
-    static func walkUp(from start: URL) -> URL? {
-        var current = start.standardizedFileURL
-        for _ in 0..<12 {
-            if isWorkspace(current) { return current }
-            let parent = current.deletingLastPathComponent().standardizedFileURL
-            if parent == current { break }
-            current = parent
-        }
-        return nil
-    }
-
-    /// Best guess at the workspace, or nil when the user needs to pick one.
-    public static func discover(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        bookmarked: URL? = nil
-    ) -> Workspace? {
-        if let raw = environment["MEETING_HUD_ROOT"], !raw.isEmpty {
-            let url = URL(filePath: (raw as NSString).expandingTildeInPath)
-            if isWorkspace(url) { return Workspace(root: url) }
-        }
-        if let bookmarked, isWorkspace(bookmarked) { return Workspace(root: bookmarked) }
-        if let fromBundle = walkUp(from: Bundle.main.bundleURL) { return Workspace(root: fromBundle) }
-        if let fromExecutable = walkUp(from: URL(filePath: CommandLine.arguments[0]).deletingLastPathComponent()) {
-            return Workspace(root: fromExecutable)
-        }
-        if let fromCwd = walkUp(from: URL(filePath: FileManager.default.currentDirectoryPath)) {
-            return Workspace(root: fromCwd)
-        }
-        return nil
+    /// Ensure the root and `meetings/` directories exist on disk.
+    public func ensureDirectories(fileManager: FileManager = .default) throws {
+        try fileManager.createDirectory(at: meetingsDirectory, withIntermediateDirectories: true)
     }
 
     /// Template ids (filename without extension) for every `.yaml`/`.yml` in
     /// `meetings/`, sorted by filename for stable default selection.
     public func templateIds() throws -> [String] {
+        guard FileManager.default.fileExists(atPath: meetingsDirectory.path(percentEncoded: false)) else {
+            return []
+        }
         let files = try FileManager.default.contentsOfDirectory(
             at: meetingsDirectory,
             includingPropertiesForKeys: [.isRegularFileKey]
@@ -87,5 +59,11 @@ public struct Workspace: Sendable, Equatable {
 
     public func readTemplate(_ id: String) throws -> String {
         try String(contentsOf: templateURL(id), encoding: .utf8)
+    }
+
+    public func writeTemplate(id: String, content: String) throws {
+        try ensureDirectories()
+        let url = meetingsDirectory.appending(path: "\(id).yaml")
+        try content.write(to: url, atomically: true, encoding: .utf8)
     }
 }

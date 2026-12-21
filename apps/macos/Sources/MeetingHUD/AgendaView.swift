@@ -52,10 +52,13 @@ struct AgendaView: View {
 
 private struct SectionBlockView: View {
     @Environment(MeetingStore.self) private var store
+    @Environment(AppSessionController.self) private var session
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let section: MeetingSection
     @State private var actionRunning = false
     @State private var actionError: String?
+    @State private var pendingShortcutName: String?
+    @State private var deniedShortcutName: String?
 
     private var allocation: SectionAllocation? {
         store.pacing?.sections.first { $0.slug == section.slug }
@@ -109,6 +112,57 @@ private struct SectionBlockView: View {
             }
         }
         .alert(
+            "Run shortcut?",
+            isPresented: Binding(
+                get: { pendingShortcutName != nil },
+                set: { if !$0 { pendingShortcutName = nil } }
+            ),
+            presenting: pendingShortcutName
+        ) { name in
+            Button("Run once") {
+                pendingShortcutName = nil
+                executeShortcut(name: name)
+            }
+            Button("Always allow this") {
+                pendingShortcutName = nil
+                session.shortcutPermissions.setDecision(.allow, for: name)
+                executeShortcut(name: name)
+            }
+            Button("Don't allow", role: .destructive) {
+                pendingShortcutName = nil
+                session.shortcutPermissions.setDecision(.deny, for: name)
+            }
+            Button("Cancel", role: .cancel) {
+                pendingShortcutName = nil
+            }
+        } message: { name in
+            Text(
+                "This meeting template wants to run the macOS Shortcut \"\(name)\". "
+                    + "Shortcuts only run when you click them."
+            )
+        }
+        .alert(
+            "Shortcut blocked",
+            isPresented: Binding(
+                get: { deniedShortcutName != nil },
+                set: { if !$0 { deniedShortcutName = nil } }
+            ),
+            presenting: deniedShortcutName
+        ) { name in
+            Button("Allow and run") {
+                deniedShortcutName = nil
+                session.shortcutPermissions.setDecision(.allow, for: name)
+                executeShortcut(name: name)
+            }
+            Button("Reset to ask") {
+                deniedShortcutName = nil
+                session.shortcutPermissions.setDecision(.ask, for: name)
+            }
+            Button("OK", role: .cancel) { deniedShortcutName = nil }
+        } message: { name in
+            Text("\"\(name)\" is set to Don't allow on this Mac.")
+        }
+        .alert(
             "Could not run shortcut",
             isPresented: Binding(
                 get: { actionError != nil }, set: { if !$0 { actionError = nil } }
@@ -126,14 +180,27 @@ private struct SectionBlockView: View {
 
     private func run(_ action: MachineAction) {
         guard !actionRunning else { return }
+        switch action {
+        case .shortcut(let name):
+            switch session.shortcutPermissions.decision(for: name) {
+            case .allow:
+                executeShortcut(name: name)
+            case .ask:
+                pendingShortcutName = name
+            case .deny:
+                deniedShortcutName = name
+            }
+        }
+    }
+
+    private func executeShortcut(name: String) {
+        guard !actionRunning else { return }
         actionRunning = true
         Task {
             do {
                 let process = Process()
                 process.executableURL = URL(filePath: "/usr/bin/shortcuts")
-                switch action {
-                case .shortcut(let name): process.arguments = ["run", name]
-                }
+                process.arguments = ["run", name]
                 let status = try await withCheckedThrowingContinuation { continuation in
                     process.terminationHandler = { finished in
                         continuation.resume(returning: finished.terminationStatus)

@@ -11,27 +11,42 @@ import SwiftUI
 enum Snapshot {
     static func render(to url: URL, size: CGSize = CGSize(width: 440, height: 1000)) {
         let store = MeetingStore()
-        let access = WorkspaceAccess()
-        defer { withExtendedLifetime(access) {} }
-        store.initialize(workspace: access.resolve())
+        let session = AppSessionController(tokenStore: InMemoryTokenStore())
+        let appSupport = Workspace.applicationSupport()
+        store.initialize(workspace: appSupport)
 
         let preview = Workspace(root: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
         defer { try? FileManager.default.removeItem(at: preview.root) }
-        if store.run == nil, let workspace = store.workspace, let first = store.availableTemplates.first {
+        if store.run == nil {
             do {
-                try FileManager.default.createDirectory(
-                    at: preview.meetingsDirectory, withIntermediateDirectories: true)
-                try workspace.readTemplate(first).write(
-                    to: preview.templateURL(first), atomically: true, encoding: .utf8)
-                store.initialize(workspace: preview)
-                store.startNewRun(templateId: first)
+                try preview.ensureDirectories()
+                if let workspace = store.workspace, let first = store.availableTemplates.first {
+                    try workspace.readTemplate(first).write(
+                        to: preview.templateURL(first), atomically: true, encoding: .utf8)
+                    store.initialize(workspace: preview)
+                    store.startNewRun(templateId: first)
+                } else {
+                    try """
+                    title: Sample Meeting
+                    durationMinutes: 30
+                    sections:
+                      - slug: checkin
+                        title: Check-in
+                        todos:
+                          - slug: status
+                            title: Quick status
+                    """.write(to: preview.templateURL("sample"), atomically: true, encoding: .utf8)
+                    store.initialize(workspace: preview)
+                    store.startNewRun(templateId: "sample")
+                }
             } catch {
                 FileHandle.standardError.write(Data("snapshot: \(error)\n".utf8))
                 exit(1)
             }
         }
-        let view = ContentView(windowController: nil, onPickWorkspace: {})
+        let view = ContentView(windowController: nil)
             .environment(store)
+            .environment(session)
             .environment(\.hudSnapshot, true)
             .frame(width: size.width, height: size.height)
             .preferredColorScheme(.dark)
