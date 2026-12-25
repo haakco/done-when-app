@@ -484,6 +484,63 @@ type ForecastWarningDTO struct {
 	Message  string `json:"message"`
 }
 
+// ForecastSeverityWarning is the severity of every forecast warning.
+const ForecastSeverityWarning = "warning"
+
+// ForecastCounterDTO mirrors AppForecastCounterResult, the JSON held in ForecastRunDTO.Counter.
+type ForecastCounterDTO struct {
+	CompletionInterval  *ForecastIntervalDTO `json:"completionInterval,omitempty"`
+	DeadlineProbability *float64             `json:"deadlineProbability,omitempty"`
+	Rate                ForecastRateDTO      `json:"rate"`
+	PooledRunCount      int                  `json:"pooledRunCount"`
+	Detail              ForecastDetailDTO    `json:"detail"`
+}
+
+// ForecastIntervalDTO mirrors AppForecastInterval.
+type ForecastIntervalDTO struct {
+	Confidence float64   `json:"confidence"`
+	Lower      time.Time `json:"lower"`
+	Upper      time.Time `json:"upper"`
+}
+
+// ForecastRateDTO is one rate expressed per unit of time.
+type ForecastRateDTO struct {
+	PerDay    float64 `json:"perDay"`
+	PerHour   float64 `json:"perHour"`
+	PerMinute float64 `json:"perMinute"`
+	PerSecond float64 `json:"perSecond"`
+}
+
+// ForecastDetailDTO holds the chart data behind a counter forecast.
+type ForecastDetailDTO struct {
+	ArrivalHistogram ForecastHistogramDTO `json:"arrivalHistogram"`
+	PosteriorLines   []ForecastLineDTO    `json:"posteriorLines"`
+}
+
+// ForecastHistogramDTO counts simulated finishes by date.
+type ForecastHistogramDTO struct {
+	Bins       []ForecastHistogramBinDTO `json:"bins"`
+	NeverCount int                       `json:"neverCount"`
+}
+
+// ForecastHistogramBinDTO is one date range of ForecastHistogramDTO.
+type ForecastHistogramBinDTO struct {
+	Start time.Time `json:"start"`
+	End   time.Time `json:"end"`
+	Count int       `json:"count"`
+}
+
+// ForecastLineDTO is one possible path to the target.
+type ForecastLineDTO struct {
+	Points []ForecastPointDTO `json:"points"`
+}
+
+// ForecastPointDTO mirrors AppForecastPoint.
+type ForecastPointDTO struct {
+	At    time.Time `json:"at"`
+	Value float64   `json:"value"`
+}
+
 // ForecastRunDTO mirrors AppForecastRun.
 type ForecastRunDTO struct {
 	ForecastRunUUID string               `json:"forecastRunUuid"`
