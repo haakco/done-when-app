@@ -26,6 +26,7 @@ type RoutingRules = {
   indexFile: string;
   notFoundPage: string;
   spaFallbacks: { prefix: string; file: string }[];
+  headers: { route: string; headers: { name: string; value: string }[] }[];
   cache: { match: string; mode: string }[];
   shareableRoutes: (Card & { route: string; kind: string })[];
   siteCard: Card;
@@ -61,6 +62,16 @@ describe("custd-app.json routing rules", () => {
       expect(file, prefix).toBe("app.html");
     }
     expect(rules.cache).toEqual([{ match: "assets/**", mode: "immutable" }]);
+  });
+
+  it("keeps the app's own screens out of search, and the public pages in it", () => {
+    const noindex = rules.headers
+      .filter((rule) => rule.headers.some(({ name, value }) => name === "X-Robots-Tag" && value === "noindex"))
+      .map(({ route }) => route);
+    expect(noindex).toEqual(expect.arrayContaining(["/new/**", "/mine/**", "/meet/**", "/api/**"]));
+    for (const { path } of PUBLIC_ROUTES) {
+      expect(noindex.some((route) => `${path}/`.startsWith(route.replace("**", ""))), path).toBe(false);
+    }
   });
 
   it("shares only the read-only routes, each with its item kind and a card", () => {

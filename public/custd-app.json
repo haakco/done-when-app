@@ -80,6 +80,22 @@
           "value": "noindex"
         }
       ]
+    },
+    {
+      "route": "/new/**",
+      "headers": [{ "name": "X-Robots-Tag", "value": "noindex" }]
+    },
+    {
+      "route": "/mine/**",
+      "headers": [{ "name": "X-Robots-Tag", "value": "noindex" }]
+    },
+    {
+      "route": "/meet/**",
+      "headers": [{ "name": "X-Robots-Tag", "value": "noindex" }]
+    },
+    {
+      "route": "/api/**",
+      "headers": [{ "name": "X-Robots-Tag", "value": "noindex" }]
     }
   ],
   "cache": [
