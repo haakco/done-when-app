@@ -553,8 +553,8 @@ jobs:
             echo "SWIFT_TEMP_CERT=$cert_path"
           } >> "$GITHUB_ENV"
 
-      - name: Install librsvg for icon rendering
-        run: brew install librsvg
+      - name: Install librsvg and ImageMagick for icon rendering
+        run: brew install librsvg imagemagick
 
       - name: Build and package MeetingHUD.app
         env:
