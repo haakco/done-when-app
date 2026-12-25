@@ -23,6 +23,36 @@ const (
 	NoteKindSpinOff = "spin-off"
 )
 
+// Default and maximum paging bounds for list endpoints.
+const (
+	DefaultPageLimit = 100
+	MaxPageLimit     = 200
+)
+
+// PageParams defines bounded offset pagination parameters for list endpoints.
+type PageParams struct {
+	Limit  int
+	Offset int
+}
+
+// DeriveActivePath replays ordered timing events (seq ASC) to find the currently active path.
+// Returns nil when no item is active (for example after deactivation or completion of the active item).
+func DeriveActivePath(events []TimingEvent) *string {
+	var active *string
+	for _, ev := range events {
+		switch ev.EventType {
+		case EventActivated:
+			path := ev.Path
+			active = &path
+		case EventDeactivated, EventCompleted:
+			if active != nil && *active == ev.Path {
+				active = nil
+			}
+		}
+	}
+	return active
+}
+
 // Owner identifies the tenant boundary for every meeting query and write.
 type Owner struct {
 	Kind string `json:"kind"`
@@ -171,14 +201,17 @@ type LibraryView struct {
 	Unfinished  []RunSummary         `json:"unfinished"`
 	Completed   []RunSummary         `json:"completed"`
 	Types       []LibraryTypeSummary `json:"types"`
+	Limit       int                  `json:"limit,omitempty"`
+	Offset      int                  `json:"offset,omitempty"`
 	ServerTime  time.Time            `json:"serverTime"`
 }
 
 // ClaimResult summarizes records moved from an owner link to an authenticated account.
 type ClaimResult struct {
-	MovedTypes           int `json:"movedTypes"`
-	SkippedConflictTypes int `json:"skippedConflictTypes"`
-	MovedRuns            int `json:"movedRuns"`
+	MovedTypes           int  `json:"movedTypes"`
+	RenamedConflictTypes int  `json:"renamedConflictTypes,omitempty"`
+	SkippedConflictTypes int  `json:"skippedConflictTypes"`
+	MovedRuns            int  `json:"movedRuns"`
 	UpdatedSessionState  bool `json:"updatedSessionState"`
 }
 

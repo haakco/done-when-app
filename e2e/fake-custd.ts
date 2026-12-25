@@ -373,7 +373,8 @@ export class FakeCustd {
       modelRuns: [],
       alerts: { rules: [], webhooks: [], subscribers: new Set(), deliveries: [] },
     };
-    if (request.kind === "plan") item.plan = { revision: 1, parts: [], ...(request.name ? { name: request.name } : {}) };
+    const maybePlan = request as { kind: string; name?: string };
+    if (maybePlan.kind === "plan") item.plan = { revision: 1, parts: [], ...(maybePlan.name ? { name: maybePlan.name } : {}) };
     if (request.kind === "uncertainty_model") {
       const create = request.uncertaintyModel;
       item.model = { modelUuid: crypto.randomUUID(), name: create.name, description: create.description ?? "", latestVersion: 0, createdAt: now, updatedAt: now };

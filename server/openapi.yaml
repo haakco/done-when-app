@@ -1,10 +1,12 @@
 openapi: 3.1.0
 info:
-  title: Done When Meeting HUD API
-  version: 0.1.0
+  title: Done When Backend API
+  version: 0.2.0
   description: >
-    Backend API for Done When meeting types, runs, append-only timing events,
-    notes, roll calls, ratings, library summaries, owner links, and read-only share links.
+    Backend API for Done When items (counters, projects, dashboards, dependency plans,
+    uncertainty models, forecasts, alerts, links) under `/api/v1/app/*` and Meeting HUD
+    meeting types, runs, append-only timing events, notes, roll calls, ratings, library
+    summaries, owner links, and read-only share links under `/api/v1/*`.
 servers:
   - url: http://localhost:8080
 paths:
@@ -459,12 +461,913 @@ paths:
           $ref: "#/components/responses/NotFound"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /api/v1/app/items:
+    get:
+      summary: List items owned by the signed-in account
+      tags: [App Items]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      responses:
+        "200":
+          description: Account item summaries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemList"
+        "401":
+          $ref: "#/components/responses/AppProblemUnauthorized"
+        "503":
+          $ref: "#/components/responses/AppProblemUnavailable"
+    post:
+      summary: Create a counter/project, link collection (dashboard), plan, or uncertainty model
+      tags: [App Items]
+      security:
+        - {}
+        - bearerAuth: []
+        - userTokenAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppCreateItemRequest"
+      responses:
+        "201":
+          description: Created item with one-time ownerToken and shareToken
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemCreated"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "401":
+          $ref: "#/components/responses/AppProblemUnauthorized"
+  /api/v1/app/item:
+    get:
+      summary: Read an item using a link token or signed-in account + item query parameter
+      tags: [App Items]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/IfNoneMatch"
+      responses:
+        "200":
+          description: Item snapshot with ETag header
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemRead"
+        "304":
+          description: Not modified
+        "401":
+          $ref: "#/components/responses/AppProblemUnauthorized"
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+    patch:
+      summary: Update item settings, idle expiry, or measurement project metadata
+      tags: [App Items]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppUpdateSettingsRequest"
+      responses:
+        "200":
+          description: Updated item snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemRead"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "401":
+          $ref: "#/components/responses/AppProblemUnauthorized"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+  /api/v1/app/item/claim:
+    post:
+      summary: Claim an unowned item into the signed-in account
+      tags: [App Items]
+      security:
+        - bearerAuth: []
+          userTokenAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      responses:
+        "200":
+          description: Claimed item snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemRead"
+        "401":
+          $ref: "#/components/responses/AppProblemUnauthorized"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+        "409":
+          $ref: "#/components/responses/AppProblemConflict"
+  /api/v1/app/item/links/{linkUuid}/rotate:
+    post:
+      summary: Rotate an owner or share link token, invalidating the previous token
+      tags: [App Links]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/LinkUUID"
+      responses:
+        "200":
+          description: Rotated link metadata and replacement token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemLinkRotated"
+        "401":
+          $ref: "#/components/responses/AppProblemUnauthorized"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+  /api/v1/app/item/links/{linkUuid}:
+    delete:
+      summary: Revoke a link on an item
+      tags: [App Links]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/LinkUUID"
+      responses:
+        "204":
+          description: Link revoked
+        "401":
+          $ref: "#/components/responses/AppProblemUnauthorized"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+  /api/v1/app/item/entries:
+    post:
+      summary: Add a shared item to a link collection (dashboard)
+      tags: [App Links]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppAddEntryRequest"
+      responses:
+        "201":
+          description: Updated collection item snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemRead"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+        "409":
+          $ref: "#/components/responses/AppProblemConflict"
+  /api/v1/app/item/entries/{entryUuid}:
+    delete:
+      summary: Remove an entry from a link collection (dashboard)
+      tags: [App Links]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/EntryUUID"
+      responses:
+        "204":
+          description: Entry removed
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+  /api/v1/app/item/measurements:
+    get:
+      summary: List paginated measurements for a counter item
+      tags: [App Measurements]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/MeasurementRunFilter"
+        - $ref: "#/components/parameters/AfterCursor"
+        - $ref: "#/components/parameters/LimitQuery"
+      responses:
+        "200":
+          description: Measurement page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemMeasurementPage"
+        "401":
+          $ref: "#/components/responses/AppProblemUnauthorized"
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+    post:
+      summary: Add one or more measurements (up to 1000 per batch) with optional idempotency keys
+      tags: [App Measurements]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppMeasurementBulkRequest"
+      responses:
+        "200":
+          description: Per-row acceptance results and completed target UUID if reached
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppMeasurementBulkResponse"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/item/measurements/csv:
+    post:
+      summary: Bulk import measurements from two-column CSV text
+      tags: [App Measurements]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppMeasurementCSVRequest"
+      responses:
+        "200":
+          description: Per-row CSV import results
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppMeasurementBulkResponse"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/item/runs:
+    get:
+      summary: List paginated measurement runs for a counter series
+      tags: [App Measurements]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AfterCursor"
+        - $ref: "#/components/parameters/LimitQuery"
+      responses:
+        "200":
+          description: Measurement runs page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemRunPage"
+        "401":
+          $ref: "#/components/responses/AppProblemUnauthorized"
+    post:
+      summary: Start a new measurement run on an existing counter item
+      tags: [App Measurements]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppCreateRunRequest"
+      responses:
+        "201":
+          description: Updated item snapshot including the new active run
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemRead"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/item/estimates:
+    post:
+      summary: Append a delivery-date range estimate (lowDate..highDate) to a project item
+      tags: [App Estimates]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppCreateEstimateRequest"
+      responses:
+        "201":
+          description: Stored estimate record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppProjectEstimate"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/item/complete:
+    post:
+      summary: Mark a measurement project or counter completed at a timestamp
+      tags: [App Estimates]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppCompleteProjectRequest"
+      responses:
+        "200":
+          description: Updated item snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemRead"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/item/cancel:
+    post:
+      summary: Mark a measurement project or counter canceled
+      tags: [App Estimates]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      responses:
+        "200":
+          description: Updated item snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemRead"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/item/reopen:
+    post:
+      summary: Reopen a completed or canceled project or counter
+      tags: [App Estimates]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      responses:
+        "200":
+          description: Updated item snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemRead"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/forecast/runs:
+    post:
+      summary: Run and persist a deterministic forecast for a counter item
+      tags: [App Forecasts]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppRunForecastRequest"
+      responses:
+        "201":
+          description: Persisted forecast run
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppForecastRun"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/forecast/latest:
+    get:
+      summary: Read the latest persisted forecast run for a counter item
+      tags: [App Forecasts]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/IfNoneMatch"
+      responses:
+        "200":
+          description: Latest forecast run with ETag header
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppForecastRun"
+        "304":
+          description: Not modified
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+  /api/v1/app/forecast/runs/{runUuid}:
+    get:
+      summary: Read a specific persisted forecast run by UUID
+      tags: [App Forecasts]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppRunUUID"
+        - $ref: "#/components/parameters/IfNoneMatch"
+      responses:
+        "200":
+          description: Forecast run with ETag header
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppForecastRun"
+        "304":
+          description: Not modified
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+  /api/v1/app/forecast/story:
+    get:
+      summary: Read the historical convergence story for a counter or project item
+      tags: [App Forecasts]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/IfNoneMatch"
+      responses:
+        "200":
+          description: Forecast story with ETag header
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppForecastStory"
+        "304":
+          description: Not modified
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+  /api/v1/app/item/plan:
+    patch:
+      summary: Update a dependency plan's parts, prerequisites, and deadline using optimistic concurrency
+      tags: [App Plans]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppPlanUpdateRequest"
+      responses:
+        "200":
+          description: Updated plan item snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemRead"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+        "409":
+          $ref: "#/components/responses/AppProblemConflict"
+  /api/v1/app/item/plan/forecast:
+    get:
+      summary: Compute and return the critical-path forecast for a dependency plan
+      tags: [App Plans]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      responses:
+        "200":
+          description: Plan forecast result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppPlanForecast"
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+  /api/v1/app/item/model/versions:
+    post:
+      summary: Save a new immutable version of an uncertainty model's quantities and counter bindings
+      tags: [App Models]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppModelVersionCreateRequest"
+      responses:
+        "201":
+          description: Updated model item snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemRead"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/item/model/copy:
+    post:
+      summary: Copy a readable uncertainty model (at latest or specified version) into a new owned item
+      tags: [App Models]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppModelCopyRequest"
+      responses:
+        "201":
+          description: Newly created model copy with fresh ownerToken and shareToken
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppItemCreated"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+  /api/v1/app/models/runs:
+    post:
+      summary: Execute and persist a Monte Carlo run for an uncertainty model (optionally with sensitivity and VOI decision analysis)
+      tags: [App Models]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppModelRunRequest"
+      responses:
+        "201":
+          description: Persisted model run result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppModelRun"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/models/latest:
+    get:
+      summary: Read the latest persisted model run
+      tags: [App Models]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/IfNoneMatch"
+      responses:
+        "200":
+          description: Latest model run with ETag header
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppModelRun"
+        "304":
+          description: Not modified
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+  /api/v1/app/models/runs/{runUuid}:
+    get:
+      summary: Read a specific persisted model run by UUID
+      tags: [App Models]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppRunUUID"
+        - $ref: "#/components/parameters/IfNoneMatch"
+      responses:
+        "200":
+          description: Model run with ETag header
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppModelRun"
+        "304":
+          description: Not modified
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+  /api/v1/app/models/calculate:
+    post:
+      summary: Run an ephemeral what-if calculation on a readable uncertainty model with optional input overrides
+      tags: [App Models]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppModelCalculateRequest"
+      responses:
+        "200":
+          description: Ephemeral calculation summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppModelCalculateResult"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+  /api/v1/app/item/alerts:
+    get:
+      summary: Read configured alert rules, webhooks, and email subscription for an owned item
+      tags: [App Alerts]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      responses:
+        "200":
+          description: Alert settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppAlertSettings"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/item/alerts/deliveries:
+    get:
+      summary: List recent alert deliveries for an owned item
+      tags: [App Alerts]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      responses:
+        "200":
+          description: Recent alert deliveries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppAlertDeliveryList"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/item/alerts/rules:
+    post:
+      summary: Add an alert rule to an owned item
+      tags: [App Alerts]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppAlertRuleSpec"
+      responses:
+        "201":
+          description: Created alert rule
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppAlertRule"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/item/alerts/rules/{ruleUuid}:
+    delete:
+      summary: Delete an alert rule from an owned item
+      tags: [App Alerts]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/RuleUUID"
+      responses:
+        "204":
+          description: Rule deleted
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+  /api/v1/app/item/alerts/webhooks:
+    post:
+      summary: Add a signed webhook destination to an owned item (returns signingSecret once)
+      tags: [App Alerts]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppCreateWebhookRequest"
+      responses:
+        "201":
+          description: Created webhook and one-time signing secret
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppAlertWebhookCreated"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/item/alerts/slack:
+    post:
+      summary: Add a Slack incoming webhook destination to an owned item
+      tags: [App Alerts]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AppCreateSlackRequest"
+      responses:
+        "201":
+          description: Created Slack webhook destination
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppAlertWebhook"
+        "400":
+          $ref: "#/components/responses/AppProblemBadRequest"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/item/alerts/webhooks/{webhookUuid}:
+    delete:
+      summary: Remove a webhook or Slack destination from an owned item
+      tags: [App Alerts]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/WebhookUUID"
+      responses:
+        "204":
+          description: Webhook removed
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+  /api/v1/app/item/alerts/subscription:
+    post:
+      summary: Subscribe the signed-in user's verified email to alerts for an owned item
+      tags: [App Alerts]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      responses:
+        "201":
+          description: Active email subscription
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppAlertSubscription"
+        "401":
+          $ref: "#/components/responses/AppProblemUnauthorized"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+    delete:
+      summary: Unsubscribe the signed-in user from email alerts for an owned item
+      tags: [App Alerts]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      responses:
+        "204":
+          description: Subscription removed
+        "401":
+          $ref: "#/components/responses/AppProblemUnauthorized"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
-      bearerFormat: JWT
+      bearerFormat: JWT or item link token
+    userTokenAuth:
+      type: apiKey
+      in: header
+      name: X-Custd-User-Token
     ownerLinkAuth:
       type: apiKey
       in: header
@@ -490,7 +1393,113 @@ components:
         type: integer
         format: int64
         minimum: 0
+    AppItemUUIDQuery:
+      in: query
+      name: item
+      required: false
+      description: Item UUID when addressing a claimed item via signed-in account token instead of a link token
+      schema:
+        type: string
+        format: uuid
+    IfNoneMatch:
+      in: header
+      name: If-None-Match
+      required: false
+      schema:
+        type: string
+    LinkUUID:
+      in: path
+      name: linkUuid
+      required: true
+      schema:
+        type: string
+        format: uuid
+    EntryUUID:
+      in: path
+      name: entryUuid
+      required: true
+      schema:
+        type: string
+        format: uuid
+    AppRunUUID:
+      in: path
+      name: runUuid
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RuleUUID:
+      in: path
+      name: ruleUuid
+      required: true
+      schema:
+        type: string
+        format: uuid
+    WebhookUUID:
+      in: path
+      name: webhookUuid
+      required: true
+      schema:
+        type: string
+        format: uuid
+    MeasurementRunFilter:
+      in: query
+      name: run
+      required: false
+      schema:
+        type: string
+    AfterCursor:
+      in: query
+      name: after
+      required: false
+      schema:
+        type: string
+    LimitQuery:
+      in: query
+      name: limit
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 1000
+        default: 200
   responses:
+    AppProblemBadRequest:
+      description: Invalid request input
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/AppProblemResponse"
+    AppProblemUnauthorized:
+      description: Missing or refused token or sign-in required
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/AppProblemResponse"
+    AppProblemForbidden:
+      description: Read-only link or forbidden operation
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/AppProblemResponse"
+    AppProblemNotFound:
+      description: Item or child resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/AppProblemResponse"
+    AppProblemConflict:
+      description: Version conflict, already claimed, or collection limit reached
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/AppProblemResponse"
+    AppProblemUnavailable:
+      description: Account verifier unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/AppProblemResponse"
     BadRequest:
       description: Invalid input or malformed JSON
       content:
@@ -888,3 +1897,671 @@ components:
         completed: { type: array, items: { $ref: "#/components/schemas/RunSummary" } }
         types: { type: array, items: { $ref: "#/components/schemas/LibraryTypeSummary" } }
         serverTime: { type: string, format: date-time }
+    AppProblemResponse:
+      type: object
+      required: [status, code]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code: { type: string }
+    AppItem:
+      type: object
+      required: [itemUuid, kind, role, ownership, version, idleExpirySeconds, updatedAt, expiresAt]
+      properties:
+        itemUuid: { type: string, format: uuid }
+        kind: { type: string, enum: [measurement_project, link_collection, plan, uncertainty_model] }
+        role: { type: string, enum: [owner, share] }
+        ownership: { type: string, enum: [unowned, yours, other] }
+        version: { type: integer, format: int64 }
+        idleExpirySeconds: { type: integer }
+        updatedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+    AppItemLink:
+      type: object
+      required: [linkUuid, role, createdAt]
+      properties:
+        linkUuid: { type: string, format: uuid }
+        role: { type: string, enum: [owner, share] }
+        shareToken: { type: string }
+        createdAt: { type: string, format: date-time }
+    AppItemSummary:
+      allOf:
+        - $ref: "#/components/schemas/AppItem"
+        - type: object
+          required: [name, status]
+          properties:
+            name: { type: string }
+            status: { type: string }
+            seriesCode: { type: string }
+    AppItemList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/AppItemSummary" }
+    AppMeasurementSeries:
+      type: object
+      required: [seriesUuid, seriesCode, name, unitSlug, completionDirection, source]
+      properties:
+        seriesUuid: { type: string, format: uuid }
+        seriesCode: { type: string }
+        name: { type: string }
+        unitSlug: { type: string }
+        unitLabel: { type: string }
+        completionDirection: { type: string, enum: [increase, decrease] }
+        source: { type: string }
+    AppMeasurementTarget:
+      type: object
+      required: [targetUuid, targetCode, name, targetValue, state]
+      properties:
+        targetUuid: { type: string, format: uuid }
+        targetCode: { type: string }
+        name: { type: string }
+        targetValue: { type: number }
+        targetDate: { type: string, format: date-time }
+        state: { type: string }
+        completedAt: { type: string, format: date-time }
+    AppMeasurementProject:
+      type: object
+      required: [projectUuid, projectCode, kind, status, name, description, delivery, run, createdAt, updatedAt]
+      properties:
+        projectUuid: { type: string, format: uuid }
+        projectCode: { type: string }
+        kind: { type: string }
+        status: { type: string }
+        name: { type: string }
+        description: { type: string }
+        series:
+          type: array
+          items: { $ref: "#/components/schemas/AppMeasurementSeries" }
+        target: { $ref: "#/components/schemas/AppMeasurementTarget" }
+        delivery:
+          type: object
+          required: [definitionOfDone]
+          properties:
+            definitionOfDone: { type: string }
+            targetDate: { type: string, format: date-time }
+            completedAt: { type: string, format: date-time }
+        run:
+          type: object
+          required: [similar]
+          properties:
+            seriesRootUuid: { type: string, format: uuid }
+            similar: { type: boolean }
+            forecastMethod: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    AppProjectEstimate:
+      type: object
+      required: [estimateUuid, estimatedAt, lowDate, highDate, note]
+      properties:
+        estimateUuid: { type: string, format: uuid }
+        estimatedAt: { type: string, format: date-time }
+        lowDate: { type: string, format: date }
+        highDate: { type: string, format: date }
+        note: { type: string }
+    AppProjectEstimateList:
+      type: object
+      required: [estimates]
+      properties:
+        deliveryTargetDate: { type: string, format: date }
+        estimates:
+          type: array
+          items: { $ref: "#/components/schemas/AppProjectEstimate" }
+        latest:
+          type: object
+          properties:
+            estimate: { $ref: "#/components/schemas/AppProjectEstimate" }
+            chanceByDeliveryTarget: { type: number }
+            ageDays: { type: integer }
+            movementDays: { type: integer }
+    AppLinkCollectionEntry:
+      type: object
+      required: [entryUuid, itemUuid, kind, position, createdAt]
+      properties:
+        entryUuid: { type: string, format: uuid }
+        itemUuid: { type: string, format: uuid }
+        kind: { type: string }
+        position: { type: integer }
+        shareToken: { type: string }
+        createdAt: { type: string, format: date-time }
+    AppLinkCollection:
+      type: object
+      required: [entries]
+      properties:
+        name: { type: string }
+        entries:
+          type: array
+          items: { $ref: "#/components/schemas/AppLinkCollectionEntry" }
+    AppPlanPart:
+      type: object
+      required: [itemUuid, required, prerequisites]
+      properties:
+        itemUuid: { type: string, format: uuid }
+        required: { type: boolean }
+        prerequisites:
+          type: array
+          items: { type: string, format: uuid }
+    AppPlan:
+      type: object
+      required: [revision, parts]
+      properties:
+        name: { type: string }
+        revision: { type: integer, format: int64 }
+        deadline: { type: string, format: date-time }
+        parts:
+          type: array
+          items: { $ref: "#/components/schemas/AppPlanPart" }
+    AppPlanForecast:
+      type: object
+      required: [revision, asOf, horizon, model, requiredParts, completedParts, missingParts]
+      properties:
+        revision: { type: integer, format: int64 }
+        asOf: { type: string, format: date-time }
+        horizon: { type: string, format: date-time }
+        model: { type: string }
+        requiredParts: { type: integer }
+        completedParts: { type: integer }
+        missingParts:
+          type: array
+          items: { type: string }
+        deadlineProbability: { type: number }
+        median: { type: string, format: date-time }
+        previousMedian: { type: string, format: date-time }
+        lower: { type: string, format: date-time }
+        upper: { type: string, format: date-time }
+        horizonMissFraction: { type: number }
+        observedProgress:
+          type: array
+          items:
+            type: object
+            required: [at, completed]
+            properties:
+              at: { type: string, format: date-time }
+              completed: { type: integer }
+        projectedProgress:
+          type: array
+          items:
+            type: object
+            required: [at, lower, median, upper]
+            properties:
+              at: { type: string, format: date-time }
+              lower: { type: number }
+              median: { type: number }
+              upper: { type: number }
+    AppModelVersion:
+      type: object
+      required: [versionUuid, versionNumber, note, quantities, createdAt]
+      properties:
+        versionUuid: { type: string, format: uuid }
+        versionNumber: { type: integer }
+        note: { type: string }
+        quantities: {}
+        createdAt: { type: string, format: date-time }
+    AppUncertaintyModel:
+      type: object
+      required: [modelUuid, name, description, latestVersion, createdAt, updatedAt]
+      properties:
+        modelUuid: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        latestVersion: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        version: { $ref: "#/components/schemas/AppModelVersion" }
+        queuedRunFailure:
+          type: object
+          properties:
+            error: { type: string }
+            failedAt: { type: string, format: date-time }
+            attempts: { type: integer }
+    AppItemRun:
+      type: object
+      required: [runUuid, name, status, createdAt]
+      properties:
+        runUuid: { type: string, format: uuid }
+        name: { type: string }
+        status: { type: string }
+        createdAt: { type: string, format: date-time }
+    AppItemRunPage:
+      type: object
+      required: [runs]
+      properties:
+        runs:
+          type: array
+          items: { $ref: "#/components/schemas/AppItemRun" }
+        nextCursor: { type: string }
+    AppItemMeasurement:
+      type: object
+      required: [observationUuid, seriesUuid, observedAt, value]
+      properties:
+        observationUuid: { type: string, format: uuid }
+        seriesUuid: { type: string, format: uuid }
+        observedAt: { type: string, format: date-time }
+        value: { type: number }
+    AppItemMeasurementPage:
+      type: object
+      required: [runUuid, rows]
+      properties:
+        runUuid: { type: string, format: uuid }
+        rows:
+          type: array
+          items: { $ref: "#/components/schemas/AppItemMeasurement" }
+        nextCursor: { type: string }
+    AppItemRead:
+      type: object
+      required: [item]
+      properties:
+        item: { $ref: "#/components/schemas/AppItem" }
+        links:
+          type: array
+          items: { $ref: "#/components/schemas/AppItemLink" }
+        measurementProject: { $ref: "#/components/schemas/AppMeasurementProject" }
+        estimates: { $ref: "#/components/schemas/AppProjectEstimateList" }
+        linkCollection: { $ref: "#/components/schemas/AppLinkCollection" }
+        plan: { $ref: "#/components/schemas/AppPlan" }
+        uncertaintyModel: { $ref: "#/components/schemas/AppUncertaintyModel" }
+        measurementRuns: { $ref: "#/components/schemas/AppItemRunPage" }
+        counterProgress:
+          type: object
+          properties:
+            current: { type: number }
+            percent: { type: number }
+            forecastP50: { type: string, format: date-time }
+        modelPreview:
+          type: object
+          properties:
+            quantity: { type: string }
+            p5: { type: number }
+            p50: { type: number }
+            p95: { type: number }
+    AppItemCreated:
+      type: object
+      required: [item, ownerToken, shareToken]
+      properties:
+        item: { $ref: "#/components/schemas/AppItemRead" }
+        ownerToken: { type: string }
+        shareToken: { type: string }
+    AppItemLinkRotated:
+      type: object
+      required: [link, token]
+      properties:
+        link: { $ref: "#/components/schemas/AppItemLink" }
+        token: { type: string }
+    AppCreateItemRequest:
+      type: object
+      required: [kind]
+      properties:
+        kind: { type: string, enum: [measurement_project, link_collection, plan, uncertainty_model] }
+        idleExpirySeconds: { type: integer }
+        name: { type: string }
+        measurementProject:
+          type: object
+          properties:
+            kind: { type: string }
+            name: { type: string }
+            description: { type: string }
+            series:
+              type: array
+              items:
+                type: object
+                required: [seriesCode, name, unitSlug, completionDirection, source]
+                properties:
+                  seriesCode: { type: string }
+                  name: { type: string }
+                  unitSlug: { type: string }
+                  unitLabel: { type: string }
+                  completionDirection: { type: string }
+                  source: { type: string }
+            target:
+              type: object
+              required: [targetCode, name, targetValue, state]
+              properties:
+                targetCode: { type: string }
+                name: { type: string }
+                targetValue: { type: number }
+                targetDate: { type: string, format: date-time }
+                state: { type: string }
+        uncertaintyModel:
+          type: object
+          properties:
+            name: { type: string }
+            description: { type: string }
+            quantities: {}
+            note: { type: string }
+    AppUpdateSettingsRequest:
+      type: object
+      properties:
+        name: { type: string }
+        idleExpirySeconds: { type: integer }
+        project:
+          type: object
+          properties:
+            name: { type: string }
+            description: { type: string }
+            status: { type: string }
+            definitionOfDone: { type: string }
+            deliveryTargetDate: { type: string }
+            forecastMethod: { type: string }
+            runSimilar: { type: boolean }
+    AppAddEntryRequest:
+      type: object
+      required: [token]
+      properties:
+        token: { type: string }
+    AppMeasurementBulkRequest:
+      type: object
+      required: [rows]
+      properties:
+        rows:
+          type: array
+          maxItems: 1000
+          items:
+            type: object
+            required: [observedAt, value]
+            properties:
+              seriesUuid: { type: string, format: uuid }
+              observedAt: { type: string, format: date-time }
+              value: { type: number }
+              idempotencyKey: { type: string }
+              observationUuid: { type: string, format: uuid }
+    AppMeasurementCSVRequest:
+      type: object
+      required: [csv]
+      properties:
+        csv: { type: string }
+    AppMeasurementBulkResponse:
+      type: object
+      required: [importId, accepted, rejected, results]
+      properties:
+        importId: { type: string }
+        accepted: { type: integer }
+        rejected: { type: integer }
+        completedTargetUuid: { type: string, format: uuid }
+        results:
+          type: array
+          items:
+            type: object
+            required: [rowIndex, success]
+            properties:
+              rowIndex: { type: integer }
+              success: { type: boolean }
+              observationUuid: { type: string, format: uuid }
+              status: { type: integer }
+              title: { type: string }
+              detail: { type: string }
+    AppCreateRunRequest:
+      type: object
+      required: [projectCode]
+      properties:
+        projectCode: { type: string }
+        name: { type: string }
+        targetDate: { type: string, format: date-time }
+    AppCreateEstimateRequest:
+      type: object
+      required: [lowDate, highDate]
+      properties:
+        estimatedAt: { type: string, format: date-time }
+        lowDate: { type: string, format: date }
+        highDate: { type: string, format: date }
+        note: { type: string }
+    AppCompleteProjectRequest:
+      type: object
+      required: [completedAt]
+      properties:
+        completedAt: { type: string, format: date-time }
+    AppRunForecastRequest:
+      type: object
+      properties:
+        seed: { type: integer, format: int64 }
+        sampleCount: { type: integer }
+        method: { type: string, enum: [bayesian_linear_regression, seasonal_7_day, bootstrap_quantile] }
+        forecastFrom: { type: string, format: date-time }
+    AppForecastWarning:
+      type: object
+      required: [code, severity, message]
+      properties:
+        code: { type: string }
+        severity: { type: string }
+        message: { type: string }
+    AppForecastRun:
+      type: object
+      required: [forecastRunUuid, projectUuid, status, method, generatedAt, inputCount, sampleCount, seed, percentiles, provenance]
+      properties:
+        forecastRunUuid: { type: string, format: uuid }
+        projectUuid: { type: string, format: uuid }
+        status: { type: string }
+        method: { type: string }
+        generatedAt: { type: string, format: date-time }
+        inputCount: { type: integer }
+        sampleCount: { type: integer }
+        seed: { type: integer, format: int64 }
+        forecastFrom: { type: string, format: date-time }
+        percentiles:
+          type: object
+          additionalProperties: { type: string }
+        warnings:
+          type: array
+          items: { $ref: "#/components/schemas/AppForecastWarning" }
+        provenance:
+          type: object
+          additionalProperties: { type: string }
+        counter:
+          type: object
+          description: Counter forecast rate, completion interval, arrival histogram, and posterior paths
+    AppForecastStory:
+      type: object
+      required: [projectUuid, projectName, projectKind, state, truncated, target, observations, snapshots, delivery, presentation, trust, provenance]
+      properties:
+        projectUuid: { type: string, format: uuid }
+        projectName: { type: string }
+        projectKind: { type: string }
+        state: { type: string }
+        currentSnapshotUuid: { type: string, format: uuid }
+        truncated: { type: boolean }
+        target: { type: object }
+        observations:
+          type: array
+          items:
+            type: object
+            required: [observedAt, value]
+            properties:
+              observedAt: { type: string, format: date-time }
+              value: { type: number }
+        snapshots:
+          type: array
+          items: { type: object }
+        delivery: { type: object }
+        presentation: {}
+        trust: { type: object }
+        provenance: { type: object }
+    AppPlanUpdateRequest:
+      type: object
+      required: [expectedRevision, parts]
+      properties:
+        expectedRevision: { type: integer, format: int64 }
+        deadline: { type: string, format: date-time, nullable: true }
+        parts:
+          type: array
+          items:
+            type: object
+            required: [itemUuid, required, prerequisites]
+            properties:
+              itemUuid: { type: string, format: uuid }
+              required: { type: boolean }
+              prerequisites:
+                type: array
+                items: { type: string, format: uuid }
+              linkToken: { type: string }
+    AppModelVersionCreateRequest:
+      type: object
+      required: [quantities]
+      properties:
+        quantities: {}
+        counterLinks:
+          type: array
+          items: { type: string }
+        note: { type: string }
+    AppModelCopyRequest:
+      type: object
+      properties:
+        name: { type: string }
+        versionNumber: { type: integer }
+    AppModelDecision:
+      type: object
+      required: [output, threshold, valuePerUnit]
+      properties:
+        output: { type: string }
+        threshold: { type: number }
+        valuePerUnit: { type: number }
+        minimumWorthwhile: { type: number }
+    AppModelRunRequest:
+      type: object
+      required: [seed]
+      properties:
+        versionNumber: { type: integer }
+        seed: { type: integer, format: int64 }
+        sampleCount: { type: integer }
+        sensitivityOutput: { type: string }
+        decision: { $ref: "#/components/schemas/AppModelDecision" }
+    AppModelRun:
+      type: object
+      required: [runUuid, modelUuid, versionNumber, trigger, seed, sampleCount, createdAt, quantities, boundInputs]
+      properties:
+        runUuid: { type: string, format: uuid }
+        modelUuid: { type: string, format: uuid }
+        versionNumber: { type: integer }
+        trigger: { type: string }
+        sourceForecastRunUuid: { type: string, format: uuid }
+        seed: { type: integer, format: int64 }
+        sampleCount: { type: integer }
+        createdAt: { type: string, format: date-time }
+        sensitivityOutput: { type: string }
+        decision: { $ref: "#/components/schemas/AppModelDecision" }
+        quantities: {}
+        sensitivity: {}
+        information: {}
+        boundInputs:
+          type: array
+          items: { type: object }
+        queuedRunFailure: { type: object }
+    AppModelCalculateRequest:
+      type: object
+      required: [outputs]
+      properties:
+        versionNumber: { type: integer }
+        seed: { type: integer, format: int64 }
+        sampleCount: { type: integer }
+        inputs:
+          type: array
+          items:
+            type: object
+            required: [name, input]
+            properties:
+              name: { type: string }
+              input: {}
+        outputs:
+          type: array
+          items: { type: string }
+    AppModelCalculateResult:
+      type: object
+      required: [modelUuid, versionNumber, seed, sampleCount, quantities]
+      properties:
+        modelUuid: { type: string, format: uuid }
+        versionNumber: { type: integer }
+        seed: { type: integer, format: int64 }
+        sampleCount: { type: integer }
+        quantities: {}
+    AppAlertRuleSpec:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum:
+            - deadline_probability_below
+            - model_range_above
+            - target_reached
+            - estimate_stale
+            - forecast_moved_inside_target
+        threshold: { type: number }
+        modelOutput: { type: string }
+        staleDays: { type: integer }
+    AppAlertRule:
+      allOf:
+        - $ref: "#/components/schemas/AppAlertRuleSpec"
+        - type: object
+          required: [ruleUuid, conditionMet, crossings, createdAt]
+          properties:
+            ruleUuid: { type: string, format: uuid }
+            conditionMet: { type: boolean }
+            crossings: { type: integer }
+            createdAt: { type: string, format: date-time }
+    AppAlertWebhook:
+      type: object
+      required: [webhookUuid, kind, endpoint, createdAt]
+      properties:
+        webhookUuid: { type: string, format: uuid }
+        kind: { type: string, enum: [webhook, slack] }
+        endpoint: { type: string, format: uri }
+        createdAt: { type: string, format: date-time }
+    AppAlertWebhookCreated:
+      type: object
+      required: [webhook, signingSecret]
+      properties:
+        webhook: { $ref: "#/components/schemas/AppAlertWebhook" }
+        signingSecret: { type: string }
+    AppAlertSubscription:
+      type: object
+      required: [subscriptionUuid, createdAt]
+      properties:
+        subscriptionUuid: { type: string, format: uuid }
+        createdAt: { type: string, format: date-time }
+    AppAlertSettings:
+      type: object
+      required: [rules, webhooks, deliveryAvailable]
+      properties:
+        rules:
+          type: array
+          items: { $ref: "#/components/schemas/AppAlertRule" }
+        webhooks:
+          type: array
+          items: { $ref: "#/components/schemas/AppAlertWebhook" }
+        subscription: { $ref: "#/components/schemas/AppAlertSubscription" }
+        deliveryAvailable: { type: boolean }
+    AppAlertDelivery:
+      type: object
+      required: [deliveryUuid, ruleUuid, ruleType, crossing, channel, outcome, attempts, createdAt, updatedAt]
+      properties:
+        deliveryUuid: { type: string, format: uuid }
+        ruleUuid: { type: string, format: uuid }
+        ruleType: { type: string }
+        crossing: { type: integer }
+        channel: { type: string, enum: [webhook, slack, email] }
+        webhookUuid: { type: string, format: uuid }
+        outcome: { type: string, enum: [pending, sent, failed] }
+        attempts: { type: integer }
+        lastErrorClass: { type: string }
+        lastStatusCode: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    AppAlertDeliveryList:
+      type: object
+      required: [deliveries]
+      properties:
+        deliveries:
+          type: array
+          items: { $ref: "#/components/schemas/AppAlertDelivery" }
+    AppCreateWebhookRequest:
+      type: object
+      required: [endpoint]
+      properties:
+        endpoint: { type: string, format: uri }
+    AppCreateSlackRequest:
+      type: object
+      required: [webhookUrl]
+      properties:
+        webhookUrl: { type: string, format: uri }

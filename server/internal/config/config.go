@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -17,29 +18,50 @@ const (
 	defaultDBMaxConnIdleTime = 5 * time.Minute
 	defaultAuthAudiences     = "app,app-native"
 	defaultRealtimeAudience  = "custd"
+	defaultErrorEnvironment  = "production"
 )
 
 // Config holds runtime configuration parsed from environment variables.
 type Config struct {
-	Port                 string
-	DatabaseURL          string
-	DBMaxConns           int32
-	DBMinConns           int32
-	DBMaxConnLifetime    time.Duration
-	DBMaxConnIdleTime    time.Duration
-	AuthIssuer           string
-	AuthEnvironmentID    string
-	AuthAudiences        []string
-	AuthJWKSURL          string
-	RealtimeAPIURL       string
-	RealtimeAppSlug      string
-	RealtimeToken        string
-	RealtimeTokenURL     string
-	RealtimeAPIAudience  string
-	RealtimeClientID     string
-	RealtimeClientSecret string
-	InternalToken        string
-	RunMigrationsOnStart bool
+	Port                    string
+	DatabaseURL             string
+	DBMaxConns              int32
+	DBMinConns              int32
+	DBMaxConnLifetime       time.Duration
+	DBMaxConnIdleTime       time.Duration
+	AuthIssuer              string
+	AuthEnvironmentID       string
+	AuthAudiences           []string
+	AuthJWKSURL             string
+	RealtimeAPIURL          string
+	RealtimeEnvironmentID   string
+	RealtimeAppSlug         string
+	RealtimeToken           string
+	RealtimeTokenURL        string
+	RealtimeAPIAudience     string
+	RealtimeClientID        string
+	RealtimeClientSecret    string
+	SSRUpstreamURL          string
+	ErrorCaptureBaseURL     string
+	ErrorCaptureWriteKey    string
+	ErrorCaptureEnvironment string
+	ErrorCaptureRelease     string
+	NotificationToken       string
+	NotificationTemplateKey string
+	RunMigrationsOnStart    bool
+}
+
+// ErrorCaptureEnabled reports whether Custd error capture has both a base URL and write key.
+func (c Config) ErrorCaptureEnabled() bool {
+	return c.ErrorCaptureBaseURL != "" && c.ErrorCaptureWriteKey != ""
+}
+
+// NotificationsEnabled reports whether Custd app notification email delivery is configured.
+func (c Config) NotificationsEnabled() bool {
+	if c.RealtimeAPIURL == "" || c.RealtimeAppSlug == "" || c.NotificationTemplateKey == "" {
+		return false
+	}
+	return c.NotificationToken != "" || c.RealtimeToken != "" || c.RealtimeClientCredsConfigured()
 }
 
 // RealtimeClientCredsConfigured reports whether all OAuth2 client-credentials settings are present.
@@ -47,10 +69,18 @@ func (c Config) RealtimeClientCredsConfigured() bool {
 	return c.RealtimeClientID != "" && c.RealtimeClientSecret != "" && c.RealtimeTokenURL != ""
 }
 
+// RealtimeTargetID returns the Custd environment ID when set, falling back to the app slug.
+func (c Config) RealtimeTargetID() string {
+	if c.RealtimeEnvironmentID != "" {
+		return c.RealtimeEnvironmentID
+	}
+	return c.RealtimeAppSlug
+}
+
 // RealtimeEnabled reports whether Custd realtime settings are complete (either via static token
 // or via the Custd app server OAuth2 client credential).
 func (c Config) RealtimeEnabled() bool {
-	if c.RealtimeAPIURL == "" || c.RealtimeAppSlug == "" {
+	if c.RealtimeAPIURL == "" || c.RealtimeTargetID() == "" {
 		return false
 	}
 	return c.RealtimeToken != "" || c.RealtimeClientCredsConfigured()
@@ -84,15 +114,22 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		AuthIssuer:           strings.TrimRight(firstNonEmpty(lookup, "CUSTD_ISSUER", "CUSTD_AUTH_ISSUER"), "/"),
 		AuthEnvironmentID:    firstNonEmpty(lookup, "CUSTD_ENVIRONMENT_ID", "CUSTD_AUTH_ENVIRONMENT_ID"),
 		AuthJWKSURL:          strings.TrimSpace(getString(lookup, "CUSTD_AUTH_JWKS_URL", "")),
-		RealtimeAPIURL:       strings.TrimRight(firstNonEmpty(lookup, "CUSTD_API_URL", "CUSTD_REALTIME_API_URL"), "/"),
-		RealtimeAppSlug:      firstNonEmpty(lookup, "CUSTD_APP_SLUG", "CUSTD_REALTIME_APP_SLUG"),
-		RealtimeToken:        strings.TrimSpace(getString(lookup, "CUSTD_REALTIME_TOKEN", "")),
-		RealtimeTokenURL:     strings.TrimSpace(getString(lookup, "CUSTD_TOKEN_URL", "")),
-		RealtimeAPIAudience:  strings.TrimSpace(getString(lookup, "CUSTD_API_AUDIENCE", "")),
-		RealtimeClientID:     strings.TrimSpace(getString(lookup, "CUSTD_APP_CLIENT_ID", "")),
-		RealtimeClientSecret: strings.TrimSpace(getString(lookup, "CUSTD_APP_CLIENT_SECRET", "")),
-		InternalToken:        strings.TrimSpace(getString(lookup, "INTERNAL_TOKEN", "")),
+		RealtimeAPIURL:          strings.TrimRight(firstNonEmpty(lookup, "CUSTD_API_URL", "CUSTD_REALTIME_API_URL"), "/"),
+		RealtimeEnvironmentID:   firstNonEmpty(lookup, "CUSTD_ENVIRONMENT_ID", "CUSTD_REALTIME_ENVIRONMENT_ID"),
+		RealtimeAppSlug:         firstNonEmpty(lookup, "CUSTD_APP_SLUG", "CUSTD_REALTIME_APP_SLUG"),
+		RealtimeToken:           strings.TrimSpace(getString(lookup, "CUSTD_REALTIME_TOKEN", "")),
+		RealtimeTokenURL:        strings.TrimSpace(getString(lookup, "CUSTD_TOKEN_URL", "")),
+		RealtimeAPIAudience:     strings.TrimSpace(getString(lookup, "CUSTD_API_AUDIENCE", "")),
+		RealtimeClientID:        strings.TrimSpace(getString(lookup, "CUSTD_APP_CLIENT_ID", "")),
+		RealtimeClientSecret:    strings.TrimSpace(getString(lookup, "CUSTD_APP_CLIENT_SECRET", "")),
+		SSRUpstreamURL:          strings.TrimRight(strings.TrimSpace(getString(lookup, "SSR_UPSTREAM_URL", "")), "/"),
+		NotificationToken:       strings.TrimSpace(getString(lookup, "CUSTD_NOTIFICATION_TOKEN", "")),
+		NotificationTemplateKey: strings.TrimSpace(getString(lookup, "CUSTD_NOTIFICATION_TEMPLATE_KEY", "")),
 	}
+	if err := validateSSRUpstreamURL(cfg.SSRUpstreamURL); err != nil {
+		return Config{}, err
+	}
+	loadErrorCaptureSettings(lookup, &cfg)
 	if cfg.RealtimeClientCredsConfigured() && cfg.RealtimeAPIAudience == "" {
 		cfg.RealtimeAPIAudience = defaultRealtimeAudience
 	}
@@ -180,6 +217,56 @@ func loadHostingAudiences(lookup func(string) (string, bool)) []string {
 		out = append(out, val)
 	}
 	return out
+}
+
+func loadErrorCaptureSettings(lookup func(string) (string, bool), cfg *Config) {
+	cfg.ErrorCaptureEnvironment = firstNonEmpty(lookup, "CUSTD_ERROR_ENVIRONMENT", "CUSTD_ENVIRONMENT")
+	if cfg.ErrorCaptureEnvironment == "" {
+		cfg.ErrorCaptureEnvironment = defaultErrorEnvironment
+	}
+	cfg.ErrorCaptureRelease = strings.TrimSpace(getString(lookup, "CUSTD_RELEASE", ""))
+	if rawDSN := strings.TrimSpace(getString(lookup, "CUSTD_ERRORS_DSN", "")); rawDSN != "" {
+		if baseURL, writeKey, ok := parseErrorDSN(rawDSN); ok {
+			cfg.ErrorCaptureBaseURL = baseURL
+			cfg.ErrorCaptureWriteKey = writeKey
+			return
+		}
+		// Invalid DSN fails closed without breaking startup.
+		return
+	}
+	writeKey := strings.TrimSpace(getString(lookup, "CUSTD_ERROR_WRITE_KEY", ""))
+	baseURL := strings.TrimRight(firstNonEmpty(lookup, "CUSTD_ERROR_API_URL", "CUSTD_API_URL"), "/")
+	if writeKey != "" && baseURL != "" {
+		cfg.ErrorCaptureBaseURL = baseURL
+		cfg.ErrorCaptureWriteKey = writeKey
+	}
+}
+
+func parseErrorDSN(raw string) (string, string, bool) {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed == nil || parsed.Host == "" || parsed.User == nil {
+		return "", "", false
+	}
+	if parsed.Scheme != "https" && parsed.Scheme != "http" {
+		return "", "", false
+	}
+	key := strings.TrimSpace(parsed.User.Username())
+	if key == "" {
+		return "", "", false
+	}
+	return parsed.Scheme + "://" + parsed.Host, key, true
+}
+
+func validateSSRUpstreamURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed == nil || (parsed.Scheme != "https" && parsed.Scheme != "http") ||
+		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("config: invalid SSR_UPSTREAM_URL %q", raw)
+	}
+	return nil
 }
 
 func firstNonEmpty(lookup func(string) (string, bool), keys ...string) string {

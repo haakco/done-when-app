@@ -1,7 +1,9 @@
 import { type SubmitEvent, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
+import { WithMeetingClient } from "../components/hud/use-meeting-session-client";
+import { getFirstCheckablePath } from "../components/hud/hud-helpers";
 import {
-  createBrowserMeetingClient,
+  MeetingHudApiClient,
   getOrMintOwnerToken,
   useMeetingMutations,
   useMeetingType,
@@ -134,10 +136,17 @@ function AgendaPreview({ template }: { readonly template: MeetingTemplate }) {
   );
 }
 
-export function MeetingTypePage() {
+export interface MeetingTypePageProps {
+  readonly client?: MeetingHudApiClient;
+}
+
+function MeetingTypePageContent({
+  client,
+}: {
+  readonly client: MeetingHudApiClient;
+}) {
   const { typeId } = useParams<{ typeId: string }>();
   const navigate = useNavigate();
-  const client = useMemo(() => createBrowserMeetingClient(), []);
   const typeQuery = useMeetingType(client, typeId);
   const { saveType, deleteType, createRun } = useMeetingMutations(client);
 
@@ -151,6 +160,7 @@ export function MeetingTypePage() {
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const [startLocal, setStartLocal] = useState(() => toDateTimeLocalValue(new Date()));
+  const [startTouched, setStartTouched] = useState(false);
   const [durationDraft, setDurationDraft] = useState("30");
   const [startError, setStartError] = useState<string | null>(null);
 
@@ -180,7 +190,7 @@ export function MeetingTypePage() {
     setSaveError(null);
     setSaveStatus(null);
     try {
-      if (!client.getOwnerToken()) {
+      if (!client.hasBearerAuth() && !client.getOwnerToken()) {
         await getOrMintOwnerToken(client);
       }
       const nextTitle = titleDraft.trim() || parsed.template.title;
@@ -217,7 +227,8 @@ export function MeetingTypePage() {
     if (!typeId) return;
     setStartError(null);
 
-    if (!startDate) {
+    const effectiveStartDate = startTouched ? startDate : client.serverNow();
+    if (!effectiveStartDate) {
       setStartError("Enter a valid start date and time.");
       return;
     }
@@ -226,7 +237,7 @@ export function MeetingTypePage() {
       return;
     }
 
-    const startIso = startDate.toISOString();
+    const startIso = effectiveStartDate.toISOString();
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
     const resolved = parseMeetingYamlAt(yamlDraft, startIso, timeZone);
     if (!resolved.ok) {
@@ -237,13 +248,12 @@ export function MeetingTypePage() {
       return;
     }
 
-    const firstSectionWithItem = resolved.template.sections.find((s) => s.items.length > 0);
-    const initialPath = firstSectionWithItem?.items[0]?.path ?? "agenda/section";
+    const initialPath = getFirstCheckablePath(resolved.template) ?? "agenda/section";
     const runId = crypto.randomUUID();
     const initialEventId = crypto.randomUUID();
 
     try {
-      if (!client.getOwnerToken()) {
+      if (!client.hasBearerAuth() && !client.getOwnerToken()) {
         await getOrMintOwnerToken(client);
       }
       await createRun.mutateAsync({
@@ -343,7 +353,10 @@ export function MeetingTypePage() {
                 type="datetime-local"
                 className="numeric"
                 value={startLocal}
-                onChange={(e) => { setStartLocal(e.target.value); }}
+                onChange={(e) => {
+                  setStartLocal(e.target.value);
+                  setStartTouched(true);
+                }}
               />
             </div>
             <div className="field">
@@ -368,7 +381,10 @@ export function MeetingTypePage() {
             <button
               type="button"
               className="button"
-              onClick={() => { setStartLocal(toDateTimeLocalValue(new Date())); }}
+              onClick={() => {
+                setStartLocal(toDateTimeLocalValue(new Date()));
+                setStartTouched(false);
+              }}
             >
               Set start to now
             </button>
@@ -463,6 +479,14 @@ export function MeetingTypePage() {
         )}
       </div>
     </div>
+  );
+}
+
+export function MeetingTypePage({ client: providedClient }: MeetingTypePageProps = {}) {
+  return (
+    <WithMeetingClient client={providedClient}>
+      {(client) => <MeetingTypePageContent client={client} />}
+    </WithMeetingClient>
   );
 }
 

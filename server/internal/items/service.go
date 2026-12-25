@@ -7,19 +7,36 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/haakco/done-when-app/server/internal/forecast"
+	"github.com/haakco/done-when-app/server/internal/modelcalc"
+)
+
+const (
+	defaultModelCalcGlobalMax = 4
+	defaultModelCalcPerKeyMax = 2
+	defaultModelCalcTimeout   = 5 * time.Second
+	defaultRetryAfterSeconds  = 2
 )
 
 // Service enforces Done When item access control, validation, forecasting, model runs, and alerts.
 type Service struct {
-	store      *Store
-	forecaster Forecaster
-	modelCalc  ModelCalculator
-	now        func() time.Time
+	store            *Store
+	forecaster       Forecaster
+	modelCalc        ModelCalculator
+	now              func() time.Time
+	limiter          *modelCalcLimiter
+	modelCalcTimeout time.Duration
+	alertDispatcher  AlertDispatcher
+	logger           *slog.Logger
 }
 
 // NewService constructs a Service. forecaster and modelCalc may be nil until wired.
@@ -28,10 +45,33 @@ func NewService(store *Store, forecaster Forecaster, modelCalc ModelCalculator, 
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	return &Service{
-		store:      store,
-		forecaster: forecaster,
-		modelCalc:  modelCalc,
-		now:        nowFn,
+		store:            store,
+		forecaster:       forecaster,
+		modelCalc:        modelCalc,
+		now:              nowFn,
+		limiter:          newModelCalcLimiter(defaultModelCalcGlobalMax, defaultModelCalcPerKeyMax),
+		modelCalcTimeout: defaultModelCalcTimeout,
+		logger:           slog.Default(),
+	}
+}
+
+// SetModelCalcLimits configures the global and per-link/item concurrency caps and per-request timeout.
+func (s *Service) SetModelCalcLimits(globalMax, perKeyMax int, timeout time.Duration) {
+	s.limiter = newModelCalcLimiter(globalMax, perKeyMax)
+	if timeout > 0 {
+		s.modelCalcTimeout = timeout
+	}
+}
+
+// SetAlertDispatcher configures the transport dispatcher used for alert deliveries.
+func (s *Service) SetAlertDispatcher(d AlertDispatcher) {
+	s.alertDispatcher = d
+}
+
+// SetLogger configures the structured logger used for operational alert/service diagnostics.
+func (s *Service) SetLogger(l *slog.Logger) {
+	if l != nil {
+		s.logger = l
 	}
 }
 
@@ -171,11 +211,18 @@ func validateCreateItem(req CreateItemRequest) error {
 			return newProblem(400, CodeInvalid, "Invalid idleExpirySeconds", "Must be between 60 and 31536000 seconds.")
 		}
 	}
-	if req.Kind == KindMeasurementProject && (req.MeasurementProject == nil || req.MeasurementProject.Name == "") {
+	if req.Kind == KindMeasurementProject && (req.MeasurementProject == nil || strings.TrimSpace(req.MeasurementProject.Name) == "") {
 		return newProblem(400, CodeInvalid, "Invalid measurement project", "measurementProject.name is required.")
 	}
-	if req.Kind == KindUncertaintyModel && (req.UncertaintyModel == nil || req.UncertaintyModel.Name == "") {
-		return newProblem(400, CodeInvalid, "Invalid model", "uncertaintyModel.name is required.")
+	if req.Kind == KindUncertaintyModel {
+		if req.UncertaintyModel == nil || strings.TrimSpace(req.UncertaintyModel.Name) == "" {
+			return newProblem(400, CodeInvalid, "Invalid model", "uncertaintyModel.name is required.")
+		}
+		if len(req.UncertaintyModel.Quantities) > 0 && string(req.UncertaintyModel.Quantities) != "null" {
+			if _, err := validateModelQuantitiesJSON(req.UncertaintyModel.Quantities); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -293,7 +340,7 @@ func (s *Service) ClaimItem(ctx context.Context, linkToken string, account *Acco
 	return read, err
 }
 
-// UpdateSettings updates item settings and returns the refreshed ItemReadDTO.
+// UpdateSettings updates item settings, recomputing any existing forecast when deliveryTargetDate changes.
 func (s *Service) UpdateSettings(ctx context.Context, access AccessContext, req UpdateSettingsRequest) (ItemReadDTO, error) {
 	if req.IdleExpirySeconds != nil {
 		v := *req.IdleExpirySeconds
@@ -301,11 +348,61 @@ func (s *Service) UpdateSettings(ctx context.Context, access AccessContext, req 
 			return ItemReadDTO{}, newProblem(400, CodeInvalid, "Invalid idleExpirySeconds", "Must be between 60 and 31536000 seconds.")
 		}
 	}
-	if err := s.store.UpdateItemSettings(ctx, access.ItemID, access.Kind, req, s.Now()); err != nil {
+	now := s.Now()
+	if err := s.store.UpdateItemSettings(ctx, access.ItemID, access.Kind, req, now); err != nil {
+		return ItemReadDTO{}, err
+	}
+	if access.Kind == KindMeasurementProject && req.Project != nil && req.Project.DeliveryTargetDate != nil && s.forecaster != nil {
+		s.recomputeLatestForecastIfPresent(ctx, access)
+	}
+	read, _, err := s.ReadItem(ctx, access)
+	return read, err
+}
+
+func (s *Service) recomputeLatestForecastIfPresent(ctx context.Context, access AccessContext) {
+	prev, err := s.store.GetLatestForecastRun(ctx, access.ItemID)
+	if err != nil {
+		return
+	}
+	seed := prev.Seed
+	samples := prev.SampleCount
+	req := RunForecastRequest{
+		Seed:         &seed,
+		Method:       prev.Method,
+		ForecastFrom: prev.ForecastFrom,
+	}
+	if samples > 0 {
+		req.SampleCount = &samples
+	}
+	if _, err := s.RunForecast(ctx, access, req); err != nil {
+		s.logger.Warn("forecast_recompute_after_date_change_failed", "item_uuid", access.ItemUUID, "err", err)
+	}
+}
+
+// CreateEstimate stores a delivery estimate and resets any estimate_stale alert rules.
+func (s *Service) CreateEstimate(ctx context.Context, access AccessContext, req CreateEstimateRequest) (ProjectEstimateDTO, error) {
+	now := s.Now()
+	est, err := s.store.CreateEstimate(ctx, access.ItemID, req, now)
+	if err != nil {
+		return ProjectEstimateDTO{}, err
+	}
+	age := 0
+	s.evaluateAndDispatchAlerts(ctx, access.ItemID, AlertEvent{EstimateAgeDays: &age}, now)
+	return est, nil
+}
+
+// UpdatePlan validates part access/graph and updates the plan.
+func (s *Service) UpdatePlan(ctx context.Context, access AccessContext, req PlanUpdateRequest) (ItemReadDTO, error) {
+	if err := s.store.UpdatePlan(ctx, access, req, s.Now()); err != nil {
 		return ItemReadDTO{}, err
 	}
 	read, _, err := s.ReadItem(ctx, access)
 	return read, err
+}
+
+// PlanForecast computes (or returns cached) real Monte Carlo forecast for a plan.
+func (s *Service) PlanForecast(ctx context.Context, access AccessContext) (PlanForecastDTO, error) {
+	return s.store.ComputeAndStorePlanForecast(ctx, access, s.Now())
 }
 
 // AddCollectionEntry resolves the pasted token and appends it to a link_collection item.
@@ -335,7 +432,7 @@ func (s *Service) AddMeasurements(ctx context.Context, access AccessContext, row
 		return MeasurementBulkResponseDTO{}, err
 	}
 	if resp.CompletedTargetUUID != "" {
-		_, _ = s.store.EvaluateAlerts(ctx, access.ItemID, AlertEvent{TargetReached: true}, now)
+		s.evaluateAndDispatchAlerts(ctx, access.ItemID, AlertEvent{TargetReached: true}, now)
 	}
 	return resp, nil
 }
@@ -376,7 +473,7 @@ func (s *Service) RunForecast(ctx context.Context, access AccessContext, req Run
 	}
 	run, err := s.forecaster.RunForecast(ctx, in)
 	if err != nil {
-		return ForecastRunDTO{}, err
+		return ForecastRunDTO{}, translateForecastErr(err)
 	}
 	stored, err := s.store.SaveForecastRun(ctx, access.ItemID, projID, run, in.ForecastFrom, now)
 	if err != nil {
@@ -403,7 +500,7 @@ func (s *Service) evaluateForecastAlerts(ctx context.Context, itemID int64, run 
 			ev.MovedInsideTarget = &inside
 		}
 	}
-	_, _ = s.store.EvaluateAlerts(ctx, itemID, ev, now)
+	s.evaluateAndDispatchAlerts(ctx, itemID, ev, now)
 }
 
 // CopyModel copies a model version into a brand-new uncertainty_model item.
@@ -446,14 +543,22 @@ func (s *Service) RunModel(ctx context.Context, access AccessContext, req ModelR
 	if s.modelCalc == nil {
 		return ModelRunDTO{}, newProblem(503, "model_calc_unavailable", "Model calculator unavailable", "No model calculator is configured.")
 	}
-	now := s.Now()
-	in, modelID, err := s.store.LoadModelCalcInput(ctx, access.ItemID, req.VersionNumber, req.Seed, req.SampleCount, nil, nil, req.SensitivityOutput, req.Decision, now)
+	release, err := s.acquireModelCalcSlot(access)
 	if err != nil {
 		return ModelRunDTO{}, err
 	}
-	out, err := s.modelCalc.RunModel(ctx, in)
+	defer release()
+
+	now := s.Now()
+	in, modelID, err := s.store.LoadModelCalcInput(ctx, access, req.VersionNumber, req.Seed, req.SampleCount, nil, nil, req.SensitivityOutput, req.Decision, now)
 	if err != nil {
 		return ModelRunDTO{}, err
+	}
+	calcCtx, cancel := context.WithTimeout(ctx, s.modelCalcTimeout)
+	defer cancel()
+	out, err := s.modelCalc.RunModel(calcCtx, in)
+	if err != nil {
+		return ModelRunDTO{}, translateModelCalcErr(err)
 	}
 	run := ModelRunDTO{
 		ModelUUID:         in.ModelUUID,
@@ -473,7 +578,7 @@ func (s *Service) RunModel(ctx context.Context, access AccessContext, req ModelR
 	if err != nil {
 		return ModelRunDTO{}, err
 	}
-	_, _ = s.store.EvaluateAlerts(ctx, access.ItemID, AlertEvent{ModelRun: &stored}, now)
+	s.evaluateAndDispatchAlerts(ctx, access.ItemID, AlertEvent{ModelRun: &stored}, now)
 	return stored, nil
 }
 
@@ -482,21 +587,29 @@ func (s *Service) CalculateModel(ctx context.Context, access AccessContext, req 
 	if s.modelCalc == nil {
 		return ModelCalculateResultDTO{}, newProblem(503, "model_calc_unavailable", "Model calculator unavailable", "No model calculator is configured.")
 	}
+	release, err := s.acquireModelCalcSlot(access)
+	if err != nil {
+		return ModelCalculateResultDTO{}, err
+	}
+	defer release()
+
 	var seed int64
 	if req.Seed != nil {
 		seed = *req.Seed
 	}
-	samples := 2000
-	if req.SampleCount != nil && *req.SampleCount > 0 {
+	samples := modelcalc.DefaultSampleCount
+	if req.SampleCount != nil {
 		samples = *req.SampleCount
 	}
-	in, _, err := s.store.LoadModelCalcInput(ctx, access.ItemID, req.VersionNumber, seed, samples, req.Inputs, req.Outputs, "", nil, s.Now())
+	in, _, err := s.store.LoadModelCalcInput(ctx, access, req.VersionNumber, seed, samples, req.Inputs, req.Outputs, "", nil, s.Now())
 	if err != nil {
 		return ModelCalculateResultDTO{}, err
 	}
-	out, err := s.modelCalc.RunModel(ctx, in)
+	calcCtx, cancel := context.WithTimeout(ctx, s.modelCalcTimeout)
+	defer cancel()
+	out, err := s.modelCalc.RunModel(calcCtx, in)
 	if err != nil {
-		return ModelCalculateResultDTO{}, err
+		return ModelCalculateResultDTO{}, translateModelCalcErr(err)
 	}
 	return ModelCalculateResultDTO{
 		ModelUUID:     in.ModelUUID,
@@ -507,12 +620,173 @@ func (s *Service) CalculateModel(ctx context.Context, access AccessContext, req 
 	}, nil
 }
 
+func (s *Service) acquireModelCalcSlot(access AccessContext) (func(), error) {
+	if s.limiter == nil {
+		return func() {}, nil
+	}
+	key := fmt.Sprintf("item:%d", access.ItemID)
+	if access.ViaLinkID != nil {
+		key = fmt.Sprintf("link:%d", *access.ViaLinkID)
+	}
+	release, ok := s.limiter.tryAcquire(key)
+	if !ok {
+		return nil, &ProblemError{
+			Status:            http.StatusTooManyRequests,
+			Code:              CodeTooManyRequests,
+			Title:             "Too many requests",
+			Detail:            "Model calculation capacity is currently saturated. Please retry shortly.",
+			RetryAfterSeconds: defaultRetryAfterSeconds,
+		}
+	}
+	return release, nil
+}
+
+// GetAlertSettings returns alert settings with accurate transport availability.
+func (s *Service) GetAlertSettings(ctx context.Context, access AccessContext) (AlertSettingsDTO, error) {
+	principalID := ""
+	if access.Account != nil {
+		principalID = access.Account.PrincipalID
+	}
+	available := s.alertDispatcher != nil && (s.alertDispatcher.ChannelEnabled(AlertChannelWebhook) || s.alertDispatcher.ChannelEnabled(AlertChannelEmail))
+	return s.store.GetAlertSettings(ctx, access.ItemID, principalID, available)
+}
+
+// AddAlertWebhook registers a webhook or Slack destination if that channel is enabled.
+func (s *Service) AddAlertWebhook(ctx context.Context, access AccessContext, kind, endpoint string) (AlertWebhookCreatedDTO, error) {
+	channel := AlertChannelWebhook
+	if kind == AlertDestSlack {
+		channel = AlertChannelSlack
+	}
+	if s.alertDispatcher != nil && !s.alertDispatcher.ChannelEnabled(channel) {
+		return AlertWebhookCreatedDTO{}, newProblem(http.StatusServiceUnavailable, CodeAlertChannelUnavail, "Alert channel unavailable", fmt.Sprintf("%s alert delivery is not configured on this server.", channel))
+	}
+	return s.store.AddAlertWebhook(ctx, access.ItemID, kind, endpoint, s.Now())
+}
+
+// SubscribeAlertEmail subscribes the caller's verified email when email transport is configured.
+func (s *Service) SubscribeAlertEmail(ctx context.Context, access AccessContext) (AlertSubscriptionDTO, error) {
+	if access.Account == nil || access.Account.PrincipalID == "" {
+		return AlertSubscriptionDTO{}, newProblem(401, CodeSignInRequired, "Sign in required", "Sign in to subscribe to email alerts.")
+	}
+	if s.alertDispatcher == nil || !s.alertDispatcher.ChannelEnabled(AlertChannelEmail) {
+		return AlertSubscriptionDTO{}, newProblem(http.StatusServiceUnavailable, CodeAlertChannelUnavail, "Email alerts unavailable", "Email alert delivery is not configured on this server.")
+	}
+	return s.store.UpsertAlertSubscription(ctx, access.ItemID, *access.Account, s.Now())
+}
+
+// EvaluateStaleEstimateAlerts sweeps all live items with estimate_stale rules and dispatches newly crossed alerts.
+func (s *Service) EvaluateStaleEstimateAlerts(ctx context.Context, now time.Time) (int, error) {
+	if now.IsZero() {
+		now = s.Now()
+	}
+	candidates, err := s.store.ListStaleEstimateCandidates(ctx, now.UTC())
+	if err != nil {
+		return 0, err
+	}
+	triggered := 0
+	for _, c := range candidates {
+		age := c.AgeDays
+		jobs, err := s.store.EvaluateAlerts(ctx, c.ItemID, AlertEvent{EstimateAgeDays: &age}, now.UTC())
+		if err != nil {
+			s.logger.Error("evaluate_stale_estimate_alert_failed", "item_id", c.ItemID, "err", err)
+			continue
+		}
+		triggered += len(jobs)
+		s.dispatchAlertJobs(ctx, jobs, now.UTC())
+	}
+	return triggered, nil
+}
+
+func (s *Service) evaluateAndDispatchAlerts(ctx context.Context, itemID int64, ev AlertEvent, now time.Time) {
+	jobs, err := s.store.EvaluateAlerts(ctx, itemID, ev, now)
+	if err != nil {
+		s.logger.Error("evaluate_alerts_failed", "item_id", itemID, "err", err)
+		return
+	}
+	s.dispatchAlertJobs(ctx, jobs, now)
+}
+
+func (s *Service) dispatchAlertJobs(ctx context.Context, jobs []AlertDeliveryJob, now time.Time) {
+	if len(jobs) == 0 || s.alertDispatcher == nil {
+		return
+	}
+	for _, job := range jobs {
+		res := s.alertDispatcher.Dispatch(ctx, job)
+		outcome := AlertOutcomeSent
+		if res.Err != nil {
+			outcome = AlertOutcomeFailed
+			s.logger.Error("alert_delivery_failed",
+				"delivery_uuid", job.DeliveryUUID,
+				"item_uuid", job.ItemUUID,
+				"rule_type", job.RuleType,
+				"channel", job.Channel,
+				"status_code", res.StatusCode,
+				"error_class", res.ErrorClass,
+				"err", res.Err,
+			)
+		}
+		if err := s.store.UpdateAlertDeliveryOutcome(ctx, job.DeliveryUUID, outcome, res.StatusCode, res.ErrorClass, now); err != nil {
+			s.logger.Error("alert_delivery_status_update_failed", "delivery_uuid", job.DeliveryUUID, "err", err)
+		}
+	}
+}
+
 // ExpireIdle deletes expired items and returns the count removed.
 func (s *Service) ExpireIdle(ctx context.Context, now time.Time) (int64, error) {
 	if now.IsZero() {
 		now = s.Now()
 	}
 	return s.store.ExpireIdle(ctx, now.UTC())
+}
+
+// PruneOldRuns prunes old forecast, plan-forecast, and model runs per item while keeping the newest run.
+func (s *Service) PruneOldRuns(ctx context.Context, now time.Time) (PruneRunsResult, error) {
+	if now.IsZero() {
+		now = s.Now()
+	}
+	return s.store.PruneOldRuns(ctx, now.UTC(), DefaultRetainRunsPerItem, DefaultRunRetentionAge)
+}
+
+func translateModelCalcErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var prob *ProblemError
+	if errors.As(err, &prob) {
+		return err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var mcErr *modelcalc.Error
+	if errors.As(err, &mcErr) {
+		return newProblem(http.StatusBadRequest, CodeInvalid, "Invalid model", mcErr.Error())
+	}
+	return err
+}
+
+func translateForecastErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var prob *ProblemError
+	if errors.As(err, &prob) {
+		return err
+	}
+	if errors.Is(err, forecast.ErrInvalidMethod) ||
+		errors.Is(err, forecast.ErrInvalidKind) ||
+		errors.Is(err, forecast.ErrInvalidDirection) ||
+		errors.Is(err, forecast.ErrInvalidSimulations) ||
+		errors.Is(err, forecast.ErrNonFiniteValue) ||
+		errors.Is(err, forecast.ErrInvalidPlanInput) ||
+		errors.Is(err, forecast.ErrEmptyPartUUID) ||
+		errors.Is(err, forecast.ErrDuplicatePart) ||
+		errors.Is(err, forecast.ErrMissingPrerequisite) ||
+		errors.Is(err, forecast.ErrDuplicatePrerequisite) ||
+		errors.Is(err, forecast.ErrDependencyCycle) {
+		return newProblem(http.StatusBadRequest, CodeInvalid, "Invalid forecast input", err.Error())
+	}
+	return err
 }
 
 // Shared small helpers.

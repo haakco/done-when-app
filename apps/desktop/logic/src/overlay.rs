@@ -35,7 +35,7 @@ pub enum OverlayError {
 
 /// Per-device appearance and window behavior preferences for the desktop HUD.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OverlaySettings {
     pub background_color: String,
     pub opacity: u8,

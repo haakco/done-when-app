@@ -29,8 +29,8 @@ func (forecastAdapter) RunForecast(_ context.Context, in items.ForecastInput) (i
 	for _, o := range in.Observations {
 		obs = append(obs, forecast.Observation{ObservedAt: o.ObservedAt, Value: o.Value})
 	}
-	direction := forecast.DirectionIncrease
-	if in.ProjectKind == forecast.KindRunwayForecast {
+	direction := in.CompletionDirection
+	if direction == "" && in.ProjectKind == forecast.KindRunwayForecast {
 		direction = forecast.DirectionDecrease
 	}
 	method := normalizeForecastMethod(in.Method)
@@ -175,7 +175,7 @@ func buildPosteriorLineDTOs(lines []forecast.PosteriorLine) []items.ForecastLine
 
 type modelCalcAdapter struct{}
 
-func (modelCalcAdapter) RunModel(_ context.Context, in items.ModelCalcInput) (items.ModelCalcOutput, error) {
+func (modelCalcAdapter) RunModel(ctx context.Context, in items.ModelCalcInput) (items.ModelCalcOutput, error) {
 	var quantities []modelcalc.Quantity
 	if err := json.Unmarshal(in.Quantities, &quantities); err != nil {
 		return items.ModelCalcOutput{}, fmt.Errorf("decode model quantities: %w", err)
@@ -185,7 +185,7 @@ func (modelCalcAdapter) RunModel(_ context.Context, in items.ModelCalcInput) (it
 	}
 	boundValues := make(map[string]modelcalc.BoundValue, len(in.BoundValues))
 	for _, b := range in.BoundValues {
-		if b.Value != nil && math.IsNaN(*b.Value) == false && !math.IsInf(*b.Value, 0) {
+		if b.Value != nil && !math.IsNaN(*b.Value) && !math.IsInf(*b.Value, 0) {
 			boundValues[b.Quantity] = modelcalc.BoundValue{Value: *b.Value}
 		} else {
 			reason := b.Detail
@@ -212,7 +212,7 @@ func (modelCalcAdapter) RunModel(_ context.Context, in items.ModelCalcInput) (it
 			req.Decision.MinimumWorthwhile = *in.Decision.MinimumWorthwhile
 		}
 	}
-	res, err := modelcalc.Run(req)
+	res, err := modelcalc.RunContext(ctx, req)
 	if err != nil {
 		return items.ModelCalcOutput{}, err
 	}

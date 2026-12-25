@@ -1,6 +1,8 @@
-//! RFC 3339 times as Custd sends them, converted to and from Unix seconds without a date crate.
+//! RFC 3339 times as Custd sends them, converted to and from Unix seconds without panicking.
 
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use chrono::NaiveDate;
 
 pub fn now_seconds() -> i64 {
     SystemTime::now()
@@ -27,12 +29,17 @@ pub fn format_rfc3339(seconds: i64) -> String {
 
 /// `2026-11-18`.
 pub fn format_date(seconds: i64) -> String {
-    format_rfc3339(seconds)[..10].to_owned()
+    let days = seconds.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// Parses `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM[:SS[.fff]](Z|±HH:MM)`.
 pub fn parse_rfc3339(text: &str) -> Option<i64> {
     let text = text.trim();
+    if !text.is_ascii() {
+        return None;
+    }
     let bytes = text.as_bytes();
     if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
@@ -40,17 +47,19 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
     let year = number(&text[0..4])?;
     let month = number(&text[5..7])?;
     let day = number(&text[8..10])?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let date = days_from_civil(year, month, day) * 86_400;
+    let year_i32 = i32::try_from(year).ok()?;
+    let month_u32 = u32::try_from(month).ok()?;
+    let day_u32 = u32::try_from(day).ok()?;
+    NaiveDate::from_ymd_opt(year_i32, month_u32, day_u32)?;
+
+    let date = days_from_civil(year, month, day).checked_mul(86_400)?;
     if bytes.len() == 10 {
         return Some(date);
     }
     if !matches!(bytes[10], b'T' | b't' | b' ') {
         return None;
     }
-    Some(date + time_of_day(&text[11..])?)
+    date.checked_add(time_of_day(&text[11..])?)
 }
 
 fn time_of_day(text: &str) -> Option<i64> {
@@ -60,22 +69,49 @@ fn time_of_day(text: &str) -> Option<i64> {
     let hour = number(parts.next()?)?;
     let minute = number(parts.next()?)?;
     let second = match parts.next() {
-        Some(seconds) => number(seconds.split('.').next()?)?,
+        Some(seconds) => match seconds.split_once('.') {
+            Some((whole, frac)) => {
+                if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                number(whole)?
+            }
+            None => number(seconds)?,
+        },
         None => 0,
     };
     if parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
-    Some(hour * 3600 + minute * 60 + second - zone_offset(zone)?)
+    let offset = zone_offset(zone)?;
+    hour.checked_mul(3600)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?
+        .checked_sub(offset)
 }
 
 fn zone_offset(zone: &str) -> Option<i64> {
     match zone {
         "" | "Z" | "z" => Some(0),
         _ => {
-            let sign = if zone.starts_with('-') { -1 } else { 1 };
-            let (hours, minutes) = zone[1..].split_once(':')?;
-            Some(sign * (number(hours)? * 3600 + number(minutes)? * 60))
+            let sign: i64 = match zone.as_bytes().first()? {
+                b'-' => -1,
+                b'+' => 1,
+                _ => return None,
+            };
+            let (hours_str, minutes_str) = zone[1..].split_once(':')?;
+            if hours_str.len() != 2 || minutes_str.len() != 2 {
+                return None;
+            }
+            let hours = number(hours_str)?;
+            let minutes = number(minutes_str)?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let total = hours
+                .checked_mul(3600)?
+                .checked_add(minutes.checked_mul(60)?)?;
+            sign.checked_mul(total)
         }
     }
 }
@@ -135,5 +171,25 @@ mod tests {
         );
         assert_eq!(parse_rfc3339("not a date"), None);
         assert_eq!(parse_rfc3339("2026-13-01"), None);
+    }
+
+    #[test]
+    fn malformed_and_utf8_dates_return_none_without_panicking() {
+        for bad in [
+            "2026-01-0é",
+            "2026-é-01",
+            "éééé-01-01",
+            "2026-01-01T00:00:00+éé:00",
+            "2026-01-01T00:00:00+999999999999999999:00",
+            "2026-01-01T00:00:00+25:00",
+            "2026-02-30",
+            "2025-02-29",
+            "2026-04-31",
+            "2026-01-01T00:00:00.abcZ",
+            "2026-01-01T00:00:00Zextra",
+            "🔥-🔥-🔥",
+        ] {
+            assert_eq!(parse_rfc3339(bad), None, "expected None for {bad:?}");
+        }
     }
 }

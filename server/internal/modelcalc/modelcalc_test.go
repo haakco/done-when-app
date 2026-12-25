@@ -1,6 +1,7 @@
 package modelcalc
 
 import (
+	"context"
 	"errors"
 	"math"
 	"reflect"
@@ -353,44 +354,36 @@ func TestRunIsolatesBoundAndFormulaFailures(t *testing.T) {
 	}
 }
 
-func TestCalculateOverrides(t *testing.T) {
-	quantities := []Quantity{
-		{Name: "hours", Kind: KindInput, Input: &QuantityInput{Shape: ShapeRange, Low: f64(5), High: f64(15), Distribution: DistNormal}},
-		{Name: "rate", Kind: KindInput, Input: &QuantityInput{Shape: ShapeFixed, Value: f64(100)}},
-		{Name: "linked", Kind: KindInput, Input: &QuantityInput{
-			Shape:  ShapeBound,
-			Source: &InputSource{Kind: SourceCounterForecast, ProjectUUID: "11111111-2222-3333-4444-555555555555", Field: FieldCompletionDays},
+func TestRunContextStopsOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	req := RunRequest{
+		Seed:        1,
+		SampleCount: MaxSampleCount,
+		Quantities: []Quantity{
+			{Name: "a", Kind: KindInput, Input: &QuantityInput{Shape: ShapeRange, Low: f64(1), High: f64(10), Distribution: DistNormal}},
+			{Name: "b", Kind: KindFormula, Formula: "a * 2 + 1"},
+		},
+	}
+	if _, err := RunContext(ctx, req); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunContext with cancelled ctx err = %v, want context.Canceled", err)
+	}
+}
+
+func TestValidateModelOutputSource(t *testing.T) {
+	err := ValidateQuantities([]Quantity{
+		{Name: "upstream", Kind: KindInput, Input: &QuantityInput{
+			Shape: ShapeBound,
+			Source: &InputSource{
+				Kind:        SourceModelOutput,
+				ProjectUUID: "11111111-2222-3333-4444-555555555555",
+				Field:       "total",
+			},
 		}},
-		{Name: "total", Kind: KindFormula, Formula: "hours * rate + linked"},
-	}
-
-	res, err := Calculate(CalculateRequest{
-		Quantities:  quantities,
-		BoundValues: map[string]BoundValue{"linked": {Value: 50}},
 	})
 	if err != nil {
-		t.Fatalf("Calculate baseline failed: %v", err)
-	}
-	if got := calcMap(res)["total"]; got != 1050 {
-		t.Fatalf("baseline total = %v, want 1050", got)
-	}
-
-	res, err = Calculate(CalculateRequest{
-		Quantities: quantities,
-		Overrides:  map[string]float64{"hours": 2, "linked": 10},
-	})
-	if err != nil {
-		t.Fatalf("Calculate override failed: %v", err)
-	}
-	if got := calcMap(res)["total"]; got != 210 {
-		t.Fatalf("override total = %v, want 210", got)
-	}
-
-	if _, err := Calculate(CalculateRequest{Quantities: quantities, Overrides: map[string]float64{"nope": 1}}); !hasErrorCode(err, ErrUnknownReference) {
-		t.Fatalf("unknown override err = %v, want %s", err, ErrUnknownReference)
-	}
-	if _, err := Calculate(CalculateRequest{Quantities: quantities, Overrides: map[string]float64{"hours": math.Inf(1)}}); !hasErrorCode(err, ErrNonFinite) {
-		t.Fatalf("non-finite override err = %v, want %s", err, ErrNonFinite)
+		t.Fatalf("expected model_output source to validate, got %v", err)
 	}
 }
 
@@ -403,16 +396,6 @@ func indexResults(items []QuantityResult) map[string]QuantityResult {
 	out := make(map[string]QuantityResult, len(items))
 	for _, item := range items {
 		out[item.Name] = item
-	}
-	return out
-}
-
-func calcMap(res CalculateResult) map[string]float64 {
-	out := make(map[string]float64, len(res.Values))
-	for _, item := range res.Values {
-		if item.Value != nil {
-			out[item.Name] = *item.Value
-		}
 	}
 	return out
 }

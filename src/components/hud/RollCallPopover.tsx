@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type SubmitEvent } from "react";
+import { useEffect, useId, useRef, useState, type SubmitEvent } from "react";
 import {
   validateGuestAddition,
   type RollCallData,
@@ -23,8 +23,13 @@ export function RollCallPopover({
 }: RollCallPopoverProps) {
   const inputId = useId();
   const errorId = useId();
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const [guestName, setGuestName] = useState("");
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    dialogRef.current?.focus();
+  }, []);
 
   const presentSet = new Set(rollCall.present);
   const additionalSet = new Set(rollCall.additional);
@@ -73,7 +78,13 @@ export function RollCallPopover({
   }
 
   return (
-    <div className="hud-popover" role="dialog" aria-label="Roll call">
+    <div
+      ref={dialogRef}
+      tabIndex={-1}
+      className="hud-popover"
+      role="dialog"
+      aria-label="Roll call"
+    >
       <div className="hud-popover-head">
         <h2 className="hud-popover-title">Roll call</h2>
         <button

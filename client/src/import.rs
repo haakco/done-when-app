@@ -1,8 +1,8 @@
 //! Idempotent importer for existing Meeting HUD workspaces (`meetings/*.yaml` + `meeting-hud.db`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use chrono_tz::Tz;
@@ -11,20 +11,30 @@ use done_when_core::{
     compute_pacing, get_completed_paths, parse_meeting_yaml, resolve_meeting_yaml,
 };
 use rusqlite::{Connection, OpenFlags, params};
+use serde::{Deserialize, Serialize};
 
 use crate::api::MeetingApiClient;
 use crate::dto::{
     AppendEventItem, AppendEventsRequest, CreateRunRequest, FinishRunRequest, FinishSummary,
-    RatingUpdate, RollCallData, SaveMeetingTypeRequest, UpdateRatingsRequest, UpsertNoteRequest,
-    UpsertRollCallRequest,
+    RatingUpdate, RollCallData, RunSnapshot, SaveMeetingTypeRequest, UpdateRatingsRequest,
+    UpsertNoteRequest, UpsertRollCallRequest,
 };
 use crate::error::{ClientError, ClientResult};
 use crate::sync::sha256_hex;
 
 const EVENT_BATCH_SIZE: usize = 500;
 
-/// Counts returned after importing a Meeting HUD workspace.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// One item that failed during workspace import without aborting remaining items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFailure {
+    pub item: String,
+    pub error: String,
+}
+
+/// Counts and per-item failures returned after importing a Meeting HUD workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportReport {
     pub types_imported: usize,
     pub types_skipped: usize,
@@ -33,6 +43,18 @@ pub struct ImportReport {
     pub events_imported: usize,
     pub notes_imported: usize,
     pub ratings_imported: usize,
+    pub failed_types: Vec<ImportFailure>,
+    pub failed_runs: Vec<ImportFailure>,
+}
+
+struct RawLegacyRun {
+    id: String,
+    template_id: String,
+    template_hash: String,
+    started_at_raw: String,
+    duration_minutes: i32,
+    active_path: Option<String>,
+    completed_at_raw: Option<String>,
 }
 
 struct LegacyRun {
@@ -60,14 +82,16 @@ struct LegacyNote {
 }
 
 /// Import meeting types from `<folder>/meetings/*.yaml|yml` and runs from optional
-/// `<folder>/meeting-hud.db` into the API server. Safe to re-run without duplicating writes.
+/// `<folder>/meeting-hud.db` into the API server. Fault-tolerant and resumable: individual
+/// failing files or runs are recorded in `failed_types`/`failed_runs` while valid items
+/// proceed, and re-running after fixing errors completes any half-finished runs idempotently.
 pub fn import_workspace(
     folder: &Path,
     api: &MeetingApiClient,
     tz: Tz,
 ) -> ClientResult<ImportReport> {
     let mut report = ImportReport::default();
-    let templates = load_workspace_templates(folder)?;
+    let template_files = discover_workspace_templates(folder)?;
     let existing_types: HashMap<String, (String, String)> = api
         .list_meeting_types()?
         .types
@@ -75,9 +99,36 @@ pub fn import_workspace(
         .map(|t| (t.id, (t.content_hash, t.title)))
         .collect();
 
-    for (id, yaml_content) in &templates {
-        let parsed = parse_meeting_yaml(yaml_content)?;
-        let hash = sha256_hex(yaml_content);
+    let mut templates: BTreeMap<String, String> = BTreeMap::new();
+    for (id, path) in &template_files {
+        let item_label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(id.as_str())
+            .to_owned();
+        let yaml_content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(err) => {
+                report.failed_types.push(ImportFailure {
+                    item: item_label,
+                    error: err.to_string(),
+                });
+                continue;
+            }
+        };
+        let parsed = match parse_meeting_yaml(&yaml_content) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                report.failed_types.push(ImportFailure {
+                    item: item_label,
+                    error: err.to_string(),
+                });
+                continue;
+            }
+        };
+        templates.insert(id.clone(), yaml_content.clone());
+
+        let hash = sha256_hex(&yaml_content);
         if let Some((existing_hash, existing_title)) = existing_types.get(id)
             && existing_hash == &hash
             && existing_title == &parsed.title
@@ -85,14 +136,19 @@ pub fn import_workspace(
             report.types_skipped += 1;
             continue;
         }
-        api.save_meeting_type(
+        match api.save_meeting_type(
             id,
             &SaveMeetingTypeRequest {
                 title: parsed.title,
-                yaml_content: yaml_content.clone(),
+                yaml_content,
             },
-        )?;
-        report.types_imported += 1;
+        ) {
+            Ok(_) => report.types_imported += 1,
+            Err(err) => report.failed_types.push(ImportFailure {
+                item: item_label,
+                error: err.to_string(),
+            }),
+        }
     }
 
     let db_path = folder.join("meeting-hud.db");
@@ -109,120 +165,300 @@ pub fn import_workspace(
     }
 
     let snapshots = load_template_snapshots(&conn)?;
-    let runs = load_runs(&conn)?;
+    let raw_runs = load_raw_runs(&conn)?;
 
-    for run in runs {
-        match api.get_run(&run.id, Some(0)) {
-            Ok(_) => {
-                report.runs_skipped += 1;
-                continue;
-            }
-            Err(ClientError::NotFound(_)) => {}
-            Err(err) => return Err(err),
-        }
-
-        let raw_yaml = snapshots
-            .get(&run.template_hash)
-            .or_else(|| templates.get(&run.template_id))
-            .ok_or_else(|| {
-                ClientError::NotFound(format!(
-                    "template snapshot {} / template {} not found for run {}",
-                    run.template_hash, run.template_id, run.id
-                ))
-            })?;
-        let resolved_yaml = resolve_meeting_yaml(raw_yaml, run.started_at, tz)?;
-        let parsed_template = parse_meeting_yaml(&resolved_yaml)?;
-
-        let events = load_events(&conn, &run.id)?;
-        let (initial_id, initial_path, initial_ts, remaining, used_legacy_initial) =
-            split_initial_event(&run, &parsed_template, &events);
-
-        api.create_run(&CreateRunRequest {
-            id: run.id.clone(),
-            template_id: run.template_id.clone(),
-            template_hash: run.template_hash.clone(),
-            resolved_template_yaml: resolved_yaml,
-            started_at: run.started_at,
-            duration_minutes: run.duration_minutes,
-            initial_event_id: initial_id,
-            initial_path,
-            initial_timestamp: Some(initial_ts),
-        })?;
-        report.runs_imported += 1;
-        if used_legacy_initial {
-            report.events_imported += 1;
-        }
-
-        for chunk in remaining.chunks(EVENT_BATCH_SIZE) {
-            api.append_events(
-                &run.id,
-                &AppendEventsRequest {
-                    events: chunk.to_vec(),
-                },
-            )?;
-            report.events_imported += chunk.len();
-        }
-
-        let notes = load_notes(&conn, &run.id)?;
-        for note in notes {
-            api.upsert_note(
-                &run.id,
-                &note.id,
-                &UpsertNoteRequest {
-                    path: note.path,
-                    kind: note.kind,
-                    body: note.body,
-                    revision: 1,
-                },
-            )?;
-            report.notes_imported += 1;
-        }
-
-        let roll_call = load_roll_call(&conn, &run.id)?;
-        if let Some(ref rc) = roll_call {
-            api.upsert_roll_call(
-                &run.id,
-                &UpsertRollCallRequest {
-                    data: rc.clone(),
-                    revision: 1,
-                },
-            )?;
-        }
-
-        let ratings = load_ratings(&conn, &run.id)?;
-        if !ratings.is_empty() {
-            api.update_ratings(
-                &run.id,
-                &UpdateRatingsRequest {
-                    ratings: ratings.clone(),
-                },
-            )?;
-            report.ratings_imported += ratings.len();
-        }
-
-        if let Some(completed_at) = run.completed_at {
-            let summary = build_finish_summary(
-                &parsed_template,
-                roll_call.as_ref(),
-                &run,
-                &events,
-                completed_at,
-            )?;
-            api.finish_run(
-                &run.id,
-                &FinishRunRequest {
-                    completed_at: Some(completed_at),
-                    summary,
-                },
-            )?;
+    for raw_run in raw_runs {
+        let run_id = raw_run.id.clone();
+        if let Err(err) =
+            import_single_run(&conn, api, tz, &templates, &snapshots, raw_run, &mut report)
+        {
+            report.failed_runs.push(ImportFailure {
+                item: run_id,
+                error: err.to_string(),
+            });
         }
     }
 
     Ok(report)
 }
 
-/// Reads `<folder>/meetings/*.yaml` and `*.yml`, preferring `.yaml` over `.yml` for the same stem.
-fn load_workspace_templates(folder: &Path) -> ClientResult<BTreeMap<String, String>> {
+fn import_single_run(
+    conn: &Connection,
+    api: &MeetingApiClient,
+    tz: Tz,
+    templates: &BTreeMap<String, String>,
+    snapshots: &HashMap<String, String>,
+    raw_run: RawLegacyRun,
+    report: &mut ImportReport,
+) -> ClientResult<()> {
+    let run = LegacyRun {
+        id: raw_run.id,
+        template_id: raw_run.template_id,
+        template_hash: raw_run.template_hash,
+        started_at: parse_legacy_ts(&raw_run.started_at_raw)?,
+        duration_minutes: raw_run.duration_minutes,
+        active_path: raw_run.active_path,
+        completed_at: raw_run
+            .completed_at_raw
+            .as_deref()
+            .map(parse_legacy_ts)
+            .transpose()?,
+    };
+
+    match api.get_run(&run.id, Some(0)) {
+        Ok(existing_snap) => resume_existing_run(conn, api, &run, &existing_snap, report),
+        Err(ClientError::NotFound(_)) => {
+            import_new_run(conn, api, tz, templates, snapshots, &run, report)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn import_new_run(
+    conn: &Connection,
+    api: &MeetingApiClient,
+    tz: Tz,
+    templates: &BTreeMap<String, String>,
+    snapshots: &HashMap<String, String>,
+    run: &LegacyRun,
+    report: &mut ImportReport,
+) -> ClientResult<()> {
+    let raw_yaml = snapshots
+        .get(&run.template_hash)
+        .or_else(|| templates.get(&run.template_id))
+        .ok_or_else(|| {
+            ClientError::NotFound(format!(
+                "template snapshot {} / template {} not found for run {}",
+                run.template_hash, run.template_id, run.id
+            ))
+        })?;
+    let resolved_yaml = resolve_meeting_yaml(raw_yaml, run.started_at, tz)?;
+    let parsed_template = parse_meeting_yaml(&resolved_yaml)?;
+
+    let events = load_events(conn, &run.id)?;
+    let (initial_id, initial_path, initial_ts, remaining, used_legacy_initial) =
+        split_initial_event(run, &parsed_template, &events);
+
+    api.create_run(&CreateRunRequest {
+        id: run.id.clone(),
+        template_id: run.template_id.clone(),
+        template_hash: run.template_hash.clone(),
+        resolved_template_yaml: resolved_yaml,
+        started_at: run.started_at,
+        duration_minutes: run.duration_minutes,
+        initial_event_id: initial_id,
+        initial_path,
+        initial_timestamp: Some(initial_ts),
+    })?;
+    report.runs_imported += 1;
+    if used_legacy_initial {
+        report.events_imported += 1;
+    }
+
+    for chunk in remaining.chunks(EVENT_BATCH_SIZE) {
+        api.append_events(
+            &run.id,
+            &AppendEventsRequest {
+                events: chunk.to_vec(),
+            },
+        )?;
+        report.events_imported += chunk.len();
+    }
+
+    let notes = load_notes(conn, &run.id)?;
+    for note in notes {
+        api.upsert_note(
+            &run.id,
+            &note.id,
+            &UpsertNoteRequest {
+                path: note.path,
+                kind: note.kind,
+                body: note.body,
+                revision: 1,
+            },
+        )?;
+        report.notes_imported += 1;
+    }
+
+    let roll_call = load_roll_call(conn, &run.id)?;
+    if let Some(ref rc) = roll_call {
+        api.upsert_roll_call(
+            &run.id,
+            &UpsertRollCallRequest {
+                data: rc.clone(),
+                revision: 1,
+            },
+        )?;
+    }
+
+    let ratings = load_ratings(conn, &run.id)?;
+    if !ratings.is_empty() {
+        api.update_ratings(
+            &run.id,
+            &UpdateRatingsRequest {
+                ratings: ratings.clone(),
+            },
+        )?;
+        report.ratings_imported += ratings.len();
+    }
+
+    if let Some(completed_at) = run.completed_at {
+        let summary = build_finish_summary(
+            &parsed_template,
+            roll_call.as_ref(),
+            run,
+            &events,
+            completed_at,
+        )?;
+        api.finish_run(
+            &run.id,
+            &FinishRunRequest {
+                completed_at: Some(completed_at),
+                summary,
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+fn resume_existing_run(
+    conn: &Connection,
+    api: &MeetingApiClient,
+    run: &LegacyRun,
+    existing_snap: &RunSnapshot,
+    report: &mut ImportReport,
+) -> ClientResult<()> {
+    let events = load_events(conn, &run.id)?;
+    let notes = load_notes(conn, &run.id)?;
+    let roll_call = load_roll_call(conn, &run.id)?;
+    let ratings = load_ratings(conn, &run.id)?;
+
+    let existing_event_ids: HashSet<&str> =
+        existing_snap.events.iter().map(|e| e.id.as_str()).collect();
+    let missing_events: Vec<AppendEventItem> = events
+        .iter()
+        .filter(|e| !existing_event_ids.contains(e.id.as_str()))
+        .map(|e| AppendEventItem {
+            id: e.id.clone(),
+            path: e.path.clone(),
+            event_type: e.event_type.clone(),
+            timestamp: e.timestamp,
+        })
+        .collect();
+
+    let existing_note_ids: HashSet<&str> =
+        existing_snap.notes.iter().map(|n| n.id.as_str()).collect();
+    let missing_notes: Vec<LegacyNote> = notes
+        .into_iter()
+        .filter(|n| !existing_note_ids.contains(n.id.as_str()))
+        .collect();
+
+    let needs_roll_call = roll_call.is_some() && existing_snap.roll_call.is_none();
+
+    let existing_ratings: HashMap<(&str, &str), i32> = existing_snap
+        .ratings
+        .iter()
+        .map(|r| ((r.path.as_str(), r.participant.as_str()), r.score))
+        .collect();
+    let missing_ratings: Vec<RatingUpdate> = ratings
+        .into_iter()
+        .filter(|r| {
+            existing_ratings
+                .get(&(r.path.as_str(), r.participant.as_str()))
+                .copied()
+                != r.score
+        })
+        .collect();
+
+    let needs_finish = run.completed_at.is_some() && existing_snap.run.completed_at.is_none();
+
+    let anything_missing = !missing_events.is_empty()
+        || !missing_notes.is_empty()
+        || needs_roll_call
+        || !missing_ratings.is_empty()
+        || needs_finish;
+
+    if !anything_missing {
+        report.runs_skipped += 1;
+        return Ok(());
+    }
+
+    if existing_snap.run.completed_at.is_some() {
+        return Err(ClientError::RunFinished(format!(
+            "run {} is already completed on server with missing items",
+            run.id
+        )));
+    }
+
+    for chunk in missing_events.chunks(EVENT_BATCH_SIZE) {
+        api.append_events(
+            &run.id,
+            &AppendEventsRequest {
+                events: chunk.to_vec(),
+            },
+        )?;
+        report.events_imported += chunk.len();
+    }
+
+    for note in missing_notes {
+        api.upsert_note(
+            &run.id,
+            &note.id,
+            &UpsertNoteRequest {
+                path: note.path,
+                kind: note.kind,
+                body: note.body,
+                revision: 1,
+            },
+        )?;
+        report.notes_imported += 1;
+    }
+
+    if needs_roll_call && let Some(ref rc) = roll_call {
+        api.upsert_roll_call(
+            &run.id,
+            &UpsertRollCallRequest {
+                data: rc.clone(),
+                revision: 1,
+            },
+        )?;
+    }
+
+    if !missing_ratings.is_empty() {
+        api.update_ratings(
+            &run.id,
+            &UpdateRatingsRequest {
+                ratings: missing_ratings.clone(),
+            },
+        )?;
+        report.ratings_imported += missing_ratings.len();
+    }
+
+    if needs_finish && let Some(completed_at) = run.completed_at {
+        let parsed_template = parse_meeting_yaml(&existing_snap.run.resolved_template_yaml)?;
+        let summary = build_finish_summary(
+            &parsed_template,
+            roll_call.as_ref(),
+            run,
+            &events,
+            completed_at,
+        )?;
+        api.finish_run(
+            &run.id,
+            &FinishRunRequest {
+                completed_at: Some(completed_at),
+                summary,
+            },
+        )?;
+    }
+
+    report.runs_imported += 1;
+    Ok(())
+}
+
+/// Discovers `<folder>/meetings/*.yaml` and `*.yml`, preferring `.yaml` over `.yml` for the same stem.
+fn discover_workspace_templates(folder: &Path) -> ClientResult<BTreeMap<String, PathBuf>> {
     let meetings_dir = folder.join("meetings");
     if !meetings_dir.is_dir() {
         return Err(ClientError::InvalidInput(format!(
@@ -230,7 +466,7 @@ fn load_workspace_templates(folder: &Path) -> ClientResult<BTreeMap<String, Stri
             meetings_dir.display()
         )));
     }
-    let mut chosen: BTreeMap<String, (bool, std::path::PathBuf)> = BTreeMap::new();
+    let mut chosen: BTreeMap<String, (bool, PathBuf)> = BTreeMap::new();
     for entry in fs::read_dir(&meetings_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -257,12 +493,10 @@ fn load_workspace_templates(folder: &Path) -> ClientResult<BTreeMap<String, Stri
         }
     }
 
-    let mut templates = BTreeMap::new();
-    for (stem, (_, path)) in chosen {
-        let content = fs::read_to_string(&path)?;
-        templates.insert(stem, content);
-    }
-    Ok(templates)
+    Ok(chosen
+        .into_iter()
+        .map(|(stem, (_, path))| (stem, path))
+        .collect())
 }
 
 fn table_exists(conn: &Connection, table: &str) -> ClientResult<bool> {
@@ -286,43 +520,26 @@ fn load_template_snapshots(conn: &Connection) -> ClientResult<HashMap<String, St
     Ok(out)
 }
 
-fn load_runs(conn: &Connection) -> ClientResult<Vec<LegacyRun>> {
+fn load_raw_runs(conn: &Connection) -> ClientResult<Vec<RawLegacyRun>> {
     let mut stmt = conn.prepare(
         "SELECT id, template_id, template_hash, started_at, duration_minutes, active_path, completed_at
          FROM meeting_runs
          ORDER BY rowid ASC",
     )?;
     let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, i32>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<String>>(6)?,
-        ))
+        Ok(RawLegacyRun {
+            id: r.get(0)?,
+            template_id: r.get(1)?,
+            template_hash: r.get(2)?,
+            started_at_raw: r.get(3)?,
+            duration_minutes: r.get(4)?,
+            active_path: r.get(5)?,
+            completed_at_raw: r.get(6)?,
+        })
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (
-            id,
-            template_id,
-            template_hash,
-            started_at,
-            duration_minutes,
-            active_path,
-            completed_at,
-        ) = row?;
-        out.push(LegacyRun {
-            id,
-            template_id,
-            template_hash,
-            started_at: parse_legacy_ts(&started_at)?,
-            duration_minutes,
-            active_path,
-            completed_at: completed_at.as_deref().map(parse_legacy_ts).transpose()?,
-        });
+        out.push(row?);
     }
     Ok(out)
 }

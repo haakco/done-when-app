@@ -26,7 +26,12 @@ pub struct Cli {
     #[arg(long, global = true, env = "DONE_WHEN_API_URL")]
     pub api_url: Option<String>,
     /// Owner-link capability token for the Meeting HUD API.
-    #[arg(long, global = true, env = "DONE_WHEN_OWNER_TOKEN")]
+    #[arg(
+        long,
+        global = true,
+        env = "DONE_WHEN_OWNER_TOKEN",
+        hide_env_values = true
+    )]
     pub owner_token: Option<String>,
     /// Print the result as JSON for scripts.
     #[arg(long, global = true)]
@@ -103,6 +108,25 @@ pub enum MeetingCommand {
     Import(MeetingImportArgs),
     /// Flush pending offline changes and pull library state.
     Sync(MeetingSyncArgs),
+    /// Inspect, retry, or discard parked offline outbox operations.
+    #[command(subcommand)]
+    Outbox(MeetingOutboxCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MeetingOutboxCommand {
+    /// List parked outbox operations refused by the server.
+    List,
+    /// Move a parked outbox operation back to pending and flush the outbox.
+    Retry {
+        /// Sequence ID of the parked outbox operation.
+        id: i64,
+    },
+    /// Permanently discard a parked outbox operation.
+    Discard {
+        /// Sequence ID of the parked outbox operation.
+        id: i64,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -143,7 +167,7 @@ pub struct MeetingStartArgs {
 pub struct MeetingRunArgs {
     /// Run ID to open (defaults to the current/latest run).
     pub run_id: Option<String>,
-    /// IANA timezone used for display (default UTC).
+    /// IANA timezone used for display (default system local timezone).
     #[arg(long)]
     pub tz: Option<String>,
 }
@@ -429,6 +453,15 @@ fn dispatch_meeting(
             json,
             &crate::meeting::sync_now(ctx, args.run.as_deref())?,
         ),
+        MeetingCommand::Outbox(MeetingOutboxCommand::List) => {
+            print(out, json, &crate::meeting::list_parked_ops(ctx)?)
+        }
+        MeetingCommand::Outbox(MeetingOutboxCommand::Retry { id }) => {
+            print(out, json, &crate::meeting::retry_parked_op(ctx, id)?)
+        }
+        MeetingCommand::Outbox(MeetingOutboxCommand::Discard { id }) => {
+            print(out, json, &crate::meeting::discard_parked_op(ctx, id)?)
+        }
     }
 }
 

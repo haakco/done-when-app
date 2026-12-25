@@ -1,6 +1,7 @@
 //! HTTP client for the Done When `/api/v1/*` API using `ureq` with bounded timeouts.
 
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
@@ -26,11 +27,14 @@ pub const OWNER_TOKEN_HEADER: &str = "X-DoneWhen-Owner-Token";
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE_BYTES: u64 = 16 << 20;
 
+#[derive(Clone, Copy)]
 enum AuthMode<'a> {
     None,
     Owner,
     AccountWithOwnerLink(&'a str),
 }
+
+type BearerTokenProvider = Arc<dyn Fn() -> ClientResult<Option<String>> + Send + Sync>;
 
 /// Client for the Done When Meeting HUD HTTP API.
 /// Tracks the clock offset between the server's `serverTime` field and local wall clock.
@@ -38,6 +42,7 @@ pub struct MeetingApiClient {
     base_url: String,
     bearer_token: Option<String>,
     owner_token: Option<String>,
+    token_provider: Option<BearerTokenProvider>,
     agent: ureq::Agent,
     server_time_offset_ms: AtomicI64,
 }
@@ -48,6 +53,7 @@ impl fmt::Debug for MeetingApiClient {
             .field("base_url", &self.base_url)
             .field("has_bearer_token", &self.bearer_token.is_some())
             .field("has_owner_token", &self.owner_token.is_some())
+            .field("has_token_provider", &self.token_provider.is_some())
             .field(
                 "server_time_offset_ms",
                 &self.server_time_offset_ms.load(Ordering::Relaxed),
@@ -81,9 +87,20 @@ impl MeetingApiClient {
             base_url: base_url.into().trim().trim_end_matches('/').to_owned(),
             bearer_token: normalize_token(bearer_token),
             owner_token: normalize_token(owner_token),
+            token_provider: None,
             agent: ureq::Agent::new_with_config(config),
             server_time_offset_ms: AtomicI64::new(0),
         }
+    }
+
+    /// Attach a dynamic bearer-token provider invoked on each authenticated request
+    /// (and retried once on `401 Unauthorized` when a fresher token is returned).
+    pub fn with_token_provider<F>(mut self, provider: F) -> Self
+    where
+        F: Fn() -> ClientResult<Option<String>> + Send + Sync + 'static,
+    {
+        self.token_provider = Some(Arc::new(provider));
+        self
     }
 
     /// Construct a client from a `ClientSession`, resolving any active bearer token.
@@ -91,6 +108,16 @@ impl MeetingApiClient {
         let bearer = session.access_token()?;
         let owner = session.owner_token().map(ToOwned::to_owned);
         Ok(Self::new(session.api_base_url(), bearer, owner))
+    }
+
+    /// Construct a lazy client from an `Arc<ClientSession>` without making any network or
+    /// discovery calls up front. Access tokens are fetched and refreshed on demand.
+    pub fn from_session_lazy(session: Arc<ClientSession>) -> Self {
+        let base_url = session.api_base_url().to_owned();
+        let owner = session.owner_token().map(ToOwned::to_owned);
+        let provider_session = Arc::clone(&session);
+        Self::new(base_url, None, owner)
+            .with_token_provider(move || provider_session.access_token_for_sync())
     }
 
     pub fn base_url(&self) -> &str {
@@ -176,8 +203,10 @@ impl MeetingApiClient {
     pub fn export_meeting_type(&self, id: &str) -> ClientResult<String> {
         let path = format!("/api/v1/meeting-types/{}/export", encode_segment(id));
         let url = format!("{}{path}", self.base_url);
-        let req = self.apply_auth(self.agent.get(&url), AuthMode::Owner)?;
-        let mut resp = req.call().map_err(map_transport_error)?;
+        let mut resp = self.call_with_auth_retry(AuthMode::Owner, |bearer| {
+            let req = self.apply_auth(self.agent.get(&url), AuthMode::Owner, bearer)?;
+            req.call().map_err(map_transport_error)
+        })?;
         let status = resp.status();
         let bytes = read_body(&mut resp)?;
         if !status.is_success() {
@@ -293,15 +322,52 @@ impl MeetingApiClient {
         Ok(resp)
     }
 
+    fn resolve_bearer(&self) -> ClientResult<Option<String>> {
+        if let Some(provider) = &self.token_provider {
+            match provider() {
+                Ok(Some(token)) => return Ok(normalize_token(Some(token))),
+                Ok(None) => return Ok(self.bearer_token.clone()),
+                Err(_) if self.owner_token.is_some() => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(self.bearer_token.clone())
+    }
+
+    fn call_with_auth_retry<F>(
+        &self,
+        mode: AuthMode<'_>,
+        mut send: F,
+    ) -> ClientResult<ureq::http::Response<ureq::Body>>
+    where
+        F: FnMut(Option<&str>) -> ClientResult<ureq::http::Response<ureq::Body>>,
+    {
+        let uses_bearer = !matches!(mode, AuthMode::None);
+        let initial_bearer = if uses_bearer {
+            self.resolve_bearer()?
+        } else {
+            None
+        };
+        let resp = send(initial_bearer.as_deref())?;
+        if resp.status().as_u16() == 401 && uses_bearer && self.token_provider.is_some() {
+            let refreshed = self.resolve_bearer()?;
+            if refreshed.is_some() && refreshed != initial_bearer {
+                return send(refreshed.as_deref());
+            }
+        }
+        Ok(resp)
+    }
+
     fn apply_auth<B>(
         &self,
         mut req: ureq::RequestBuilder<B>,
         mode: AuthMode<'_>,
+        bearer_override: Option<&str>,
     ) -> ClientResult<ureq::RequestBuilder<B>> {
         match mode {
             AuthMode::None => Ok(req),
             AuthMode::Owner => {
-                if let Some(bearer) = &self.bearer_token {
+                if let Some(bearer) = bearer_override {
                     req = req.header("Authorization", &format!("Bearer {bearer}"));
                 } else if let Some(owner) = &self.owner_token {
                     req = req.header(OWNER_TOKEN_HEADER, owner);
@@ -309,7 +375,7 @@ impl MeetingApiClient {
                 Ok(req)
             }
             AuthMode::AccountWithOwnerLink(owner_token) => {
-                let bearer = self.bearer_token.as_deref().ok_or_else(|| {
+                let bearer = bearer_override.ok_or_else(|| {
                     ClientError::Unauthorized("bearer token is required to claim owner link".into())
                 })?;
                 Ok(req
@@ -321,22 +387,28 @@ impl MeetingApiClient {
 
     fn get_json<T: DeserializeOwned>(&self, path: &str, mode: AuthMode<'_>) -> ClientResult<T> {
         let url = format!("{}{path}", self.base_url);
-        let req = self.apply_auth(self.agent.get(&url), mode)?;
-        let mut resp = req.call().map_err(map_transport_error)?;
+        let mut resp = self.call_with_auth_retry(mode, |bearer| {
+            let req = self.apply_auth(self.agent.get(&url), mode, bearer)?;
+            req.call().map_err(map_transport_error)
+        })?;
         decode_json_response(&mut resp)
     }
 
     fn post_empty<T: DeserializeOwned>(&self, path: &str, mode: AuthMode<'_>) -> ClientResult<T> {
         let url = format!("{}{path}", self.base_url);
-        let req = self.apply_auth(self.agent.post(&url), mode)?;
-        let mut resp = req.send_empty().map_err(map_transport_error)?;
+        let mut resp = self.call_with_auth_retry(mode, |bearer| {
+            let req = self.apply_auth(self.agent.post(&url), mode, bearer)?;
+            req.send_empty().map_err(map_transport_error)
+        })?;
         decode_json_response(&mut resp)
     }
 
     fn delete_empty(&self, path: &str, mode: AuthMode<'_>) -> ClientResult<()> {
         let url = format!("{}{path}", self.base_url);
-        let req = self.apply_auth(self.agent.delete(&url), mode)?;
-        let mut resp = req.call().map_err(map_transport_error)?;
+        let mut resp = self.call_with_auth_retry(mode, |bearer| {
+            let req = self.apply_auth(self.agent.delete(&url), mode, bearer)?;
+            req.call().map_err(map_transport_error)
+        })?;
         let status = resp.status();
         if status.is_success() {
             return Ok(());
@@ -355,20 +427,23 @@ impl MeetingApiClient {
         let payload = serde_json::to_vec(body)
             .map_err(|e| ClientError::InvalidInput(format!("encode request JSON: {e}")))?;
         let url = format!("{}{path}", self.base_url);
-        let builder = match method {
-            "POST" => self.agent.post(&url),
-            "PUT" => self.agent.put(&url),
-            "PATCH" => self.agent.patch(&url),
-            other => {
-                return Err(ClientError::InvalidInput(format!(
-                    "unsupported HTTP method {other}"
-                )));
-            }
-        };
-        let req = self
-            .apply_auth(builder, mode)?
-            .header("Content-Type", "application/json");
-        let mut resp = req.send(payload.as_slice()).map_err(map_transport_error)?;
+        if !matches!(method, "POST" | "PUT" | "PATCH") {
+            return Err(ClientError::InvalidInput(format!(
+                "unsupported HTTP method {method}"
+            )));
+        }
+        let mut resp = self.call_with_auth_retry(mode, |bearer| {
+            let builder = match method {
+                "POST" => self.agent.post(&url),
+                "PUT" => self.agent.put(&url),
+                "PATCH" => self.agent.patch(&url),
+                _ => unreachable!(),
+            };
+            let req = self
+                .apply_auth(builder, mode, bearer)?
+                .header("Content-Type", "application/json");
+            req.send(payload.as_slice()).map_err(map_transport_error)
+        })?;
         decode_json_response(&mut resp)
     }
 }

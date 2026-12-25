@@ -51,7 +51,7 @@ export async function dashboardRow(items: DoneWhenItemsClient, access: AppItemAc
     }
     const story = dataOf(await items.forecastStory(access, options));
     const forecast = await latestOrNull(items.latestForecast(access, options), APP_ITEM_ERROR_CODES.forecastMissing);
-    const counter = toCounter(read, story.observations ?? [], forecast, story.truncated);
+    const counter = toCounter(read, story.observations, forecast, story.truncated);
     const summary = counterSummary(counter);
     return { name: counter.name, kind: "counter", status: counter.status, headline: summary.headline, detail: summary.detail ?? "", updatedAt };
   } catch (error) {

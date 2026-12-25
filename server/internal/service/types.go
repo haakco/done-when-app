@@ -17,12 +17,16 @@ type SaveMeetingTypeInput struct {
 	YAMLContent string
 }
 
-// ListMeetingTypes returns non-deleted meeting types owned by owner.
-func (s *Service) ListMeetingTypes(ctx context.Context, owner model.Owner) ([]model.MeetingTypeSummary, error) {
+// ListMeetingTypes returns a bounded page of non-deleted meeting types owned by owner.
+func (s *Service) ListMeetingTypes(ctx context.Context, owner model.Owner, page model.PageParams) ([]model.MeetingTypeSummary, error) {
 	if !isValidOwner(owner) {
 		return nil, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	return s.repo.ListMeetingTypes(ctx, owner)
+	norm, err := normalizePageParams(page)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.ListMeetingTypes(ctx, owner, norm)
 }
 
 // GetMeetingType returns a single non-deleted meeting type owned by owner.
@@ -30,7 +34,7 @@ func (s *Service) GetMeetingType(ctx context.Context, owner model.Owner, id stri
 	if !isValidOwner(owner) {
 		return model.MeetingType{}, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	if err := requireNonEmpty("id", id); err != nil {
+	if err := validateTextField("id", id, maxIDLength, true); err != nil {
 		return model.MeetingType{}, err
 	}
 	return s.repo.GetMeetingType(ctx, owner, strings.TrimSpace(id))
@@ -41,11 +45,13 @@ func (s *Service) SaveMeetingType(ctx context.Context, owner model.Owner, input 
 	if !isValidOwner(owner) {
 		return model.MeetingType{}, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	id := strings.TrimSpace(input.ID)
-	if err := requireNonEmpty("id", id); err != nil {
+	if err := validateTextField("id", input.ID, maxIDLength, true); err != nil {
 		return model.MeetingType{}, err
 	}
-	if err := requireNonEmpty("yamlContent", input.YAMLContent); err != nil {
+	if err := validateTextField("yamlContent", input.YAMLContent, maxYAMLBytes, true); err != nil {
+		return model.MeetingType{}, err
+	}
+	if err := validateTextField("title", input.Title, maxTitleLength, false); err != nil {
 		return model.MeetingType{}, err
 	}
 	yamlTitle, err := parseYAMLTitle(input.YAMLContent)
@@ -56,12 +62,12 @@ func (s *Service) SaveMeetingType(ctx context.Context, owner model.Owner, input 
 	if title == "" {
 		title = yamlTitle
 	}
-	if title == "" {
-		return model.MeetingType{}, fmt.Errorf("%w: title is required", model.ErrInvalidInput)
+	if err := validateTextField("title", title, maxTitleLength, true); err != nil {
+		return model.MeetingType{}, err
 	}
 	now := s.ServerTime()
 	mt := model.MeetingType{
-		ID:          id,
+		ID:          strings.TrimSpace(input.ID),
 		Title:       title,
 		YAMLContent: input.YAMLContent,
 		ContentHash: sha256Hex(input.YAMLContent),
@@ -75,6 +81,9 @@ func (s *Service) SaveMeetingType(ctx context.Context, owner model.Owner, input 
 func (s *Service) ImportMeetingTypes(ctx context.Context, owner model.Owner, items []SaveMeetingTypeInput) ([]model.MeetingType, error) {
 	if len(items) == 0 {
 		return nil, fmt.Errorf("%w: at least one meeting type is required", model.ErrInvalidInput)
+	}
+	if len(items) > maxBatchItems {
+		return nil, fmt.Errorf("%w: import batch exceeds %d items", model.ErrInvalidInput, maxBatchItems)
 	}
 	out := make([]model.MeetingType, 0, len(items))
 	for _, item := range items {
@@ -92,7 +101,7 @@ func (s *Service) DeleteMeetingType(ctx context.Context, owner model.Owner, id s
 	if !isValidOwner(owner) {
 		return fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	if err := requireNonEmpty("id", id); err != nil {
+	if err := validateTextField("id", id, maxIDLength, true); err != nil {
 		return err
 	}
 	return s.repo.DeleteMeetingType(ctx, owner, strings.TrimSpace(id), s.ServerTime())

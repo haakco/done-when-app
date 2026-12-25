@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use chrono_tz::Tz;
 use done_when_client::dto::{AppendEventItem, MeetingRun, RunNote, TimingEvent};
 use done_when_client::{LocalRunSnapshot, SyncClient};
@@ -28,6 +28,36 @@ use crate::meeting::{
 
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_INPUT_LEN: usize = 512;
+
+/// Display timezone for HUD wall-clock times (system local by default, or explicit IANA zone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayTz {
+    Local,
+    Named(Tz),
+}
+
+impl DisplayTz {
+    pub fn parse(raw: Option<&str>) -> CliResult<Self> {
+        match raw {
+            None => Ok(Self::Local),
+            Some(name) => Ok(Self::Named(parse_tz(Some(name))?)),
+        }
+    }
+
+    pub fn format_time(self, dt: DateTime<Utc>) -> String {
+        match self {
+            Self::Local => dt.with_timezone(&Local).format("%H:%M").to_string(),
+            Self::Named(tz) => dt.with_timezone(&tz).format("%H:%M").to_string(),
+        }
+    }
+
+    pub fn format_clock(self, dt: DateTime<Utc>) -> String {
+        match self {
+            Self::Local => dt.with_timezone(&Local).format("%H:%M:%S %:z").to_string(),
+            Self::Named(tz) => dt.with_timezone(&tz).format("%H:%M:%S %Z").to_string(),
+        }
+    }
+}
 
 /// Sync state displayed in the HUD footer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +123,7 @@ pub struct HudApp {
     pub input_mode: Option<InputMode>,
     pub sync_status: SyncStatus,
     pub message: Option<String>,
-    pub tz: Tz,
+    pub tz: DisplayTz,
     pub finished: bool,
     rows: Vec<LeafRow>,
     roll_call: Option<done_when_client::dto::RunRollCall>,
@@ -102,11 +132,16 @@ pub struct HudApp {
 
 impl HudApp {
     /// Build a `HudApp` from a loaded run snapshot and initial outbox count.
-    pub fn from_snapshot(snap: LocalRunSnapshot, tz: Tz, pending_ops: usize) -> CliResult<Self> {
+    pub fn from_snapshot(
+        snap: LocalRunSnapshot,
+        tz: DisplayTz,
+        pending_ops: usize,
+    ) -> CliResult<Self> {
         let template = materialize_for_run(
             &snap.run.resolved_template_yaml,
             snap.roll_call.as_ref().map(|r| &r.data),
             &snap.run.id,
+            snap.run.duration_minutes,
         )?;
         let original_weights = template.sections.iter().map(|s| s.weight).collect();
         let rows = collect_rows(&template);
@@ -175,24 +210,12 @@ impl HudApp {
                 self.selected = self.selected.saturating_sub(1);
             }
             KeyCode::Char(' ') => self.handle_space(now, sync),
-            KeyCode::Char('n') => {
-                let path = self.rows.get(self.selected).map(|r| r.path.clone());
-                self.input_mode = Some(InputMode::Note {
-                    path,
-                    buffer: String::new(),
-                });
-                self.message = None;
-            }
+            KeyCode::Char('n') => self.open_note_editor(),
             KeyCode::Enter => {
                 if self.selected >= self.rows.len() {
                     self.finish_meeting(now, sync);
                 } else {
-                    let path = self.rows.get(self.selected).map(|r| r.path.clone());
-                    self.input_mode = Some(InputMode::Note {
-                        path,
-                        buffer: String::new(),
-                    });
-                    self.message = None;
+                    self.open_note_editor();
                 }
             }
             KeyCode::Char('p') => {
@@ -232,13 +255,28 @@ impl HudApp {
             KeyCode::Char(ch) if !ch.is_control() => {
                 if let Some(InputMode::Note { buffer, .. } | InputMode::SpinOff { buffer, .. }) =
                     &mut self.input_mode
-                    && buffer.len() < MAX_INPUT_LEN
+                    && buffer.chars().count() < MAX_INPUT_LEN
                 {
                     buffer.push(ch);
                 }
             }
             _ => {}
         }
+    }
+
+    fn open_note_editor(&mut self) {
+        let path = self.rows.get(self.selected).map(|r| r.path.clone());
+        let existing_body = self
+            .notes
+            .iter()
+            .find(|n| n.kind == "item" && n.path == path)
+            .map(|n| n.body.clone())
+            .unwrap_or_default();
+        self.input_mode = Some(InputMode::Note {
+            path,
+            buffer: existing_body,
+        });
+        self.message = None;
     }
 
     fn commit_input(&mut self, mode: InputMode, sync: &mut SyncClient) {
@@ -343,6 +381,11 @@ impl HudApp {
             Ok(updated_events) => {
                 self.events = updated_events;
                 if let Some(run) = sync.store().get_run(&self.run.id).ok().flatten() {
+                    if let Ok(dur) = u32::try_from(run.duration_minutes)
+                        && dur > 0
+                    {
+                        self.template.duration_minutes = dur;
+                    }
                     self.run = run;
                 }
                 self.message = Some(format!("Completed {}", row.title));
@@ -457,7 +500,7 @@ impl HudApp {
 
         let footer_height = if self.input_mode.is_some() { 4 } else { 3 };
         let [header_area, body_area, footer_area] = Layout::vertical([
-            Constraint::Length(3),
+            Constraint::Length(4),
             Constraint::Min(4),
             Constraint::Length(footer_height),
         ])
@@ -466,13 +509,19 @@ impl HudApp {
         let [agenda_area, rail_area] =
             Layout::horizontal([Constraint::Min(24), Constraint::Length(14)]).areas(body_area);
 
-        self.render_header(frame, header_area, &pacing);
+        self.render_header(frame, header_area, &pacing, effective_now);
         self.render_agenda(frame, agenda_area, &pacing, &completed);
         self.render_rail(frame, rail_area, &rail);
         self.render_footer(frame, footer_area);
     }
 
-    fn render_header(&self, frame: &mut Frame, area: Rect, pacing: &PacingState) {
+    fn render_header(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        pacing: &PacingState,
+        now: DateTime<Utc>,
+    ) {
         let banked_label = format_banked(pacing.banked_ms);
         let equal_tag = if self.equalised_weights {
             " · [equalised]"
@@ -480,8 +529,12 @@ impl HudApp {
             ""
         };
         let done_tag = if self.finished { " · [finished]" } else { "" };
+        let clock_label = self.tz.format_clock(now);
+        let planned_end = self.run.started_at
+            + chrono::Duration::minutes(i64::from(self.template.duration_minutes));
+        let end_label = self.tz.format_time(planned_end);
         let text = format!(
-            "{}{equal_tag}{done_tag}\nElapsed {} / {} · Remaining {} · {banked_label}",
+            "{}{equal_tag}{done_tag} · {clock_label} · Ends {end_label}\nElapsed {} / {} · Remaining {} · {banked_label}",
             self.template.title,
             format_duration(pacing.elapsed_ms),
             format_duration(pacing.total_ms),
@@ -683,7 +736,7 @@ impl HudApp {
 
 /// Launch the interactive Ratatui Meeting HUD terminal UI for `run_id` (or latest run).
 pub fn run(ctx: &Context, run_id: Option<&str>, tz_raw: Option<&str>) -> CliResult<()> {
-    let tz = parse_tz(tz_raw)?;
+    let tz = DisplayTz::parse(tz_raw)?;
     let mut sync = ctx.meeting_sync_client()?;
     let snap = load_run_snapshot(&mut sync, run_id)?;
     let pending = sync.pending_outbox_count()?;
@@ -701,7 +754,7 @@ fn run_loop(
     sync: &mut SyncClient,
 ) -> CliResult<()> {
     loop {
-        let now = Utc::now();
+        let now = sync.api().server_now();
         terminal.draw(|frame| app.render(frame, now))?;
         if !event::poll(TICK_INTERVAL)? {
             continue;
@@ -709,7 +762,7 @@ fn run_loop(
         let Event::Key(key) = event::read()? else {
             continue;
         };
-        if app.handle_key(key, Utc::now(), sync) {
+        if app.handle_key(key, sync.api().server_now(), sync) {
             return Ok(());
         }
     }
@@ -822,7 +875,7 @@ sections:
             initial_timestamp: Some(started),
         })?;
         let pending = sync.pending_outbox_count()?;
-        let app = HudApp::from_snapshot(snap, chrono_tz::UTC, pending)?;
+        let app = HudApp::from_snapshot(snap, DisplayTz::Named(chrono_tz::UTC), pending)?;
         Ok((app, sync, started))
     }
 
@@ -966,6 +1019,88 @@ sections:
         assert!(screen.contains("Wins"), "{screen}");
         assert!(screen.contains("[ok]"), "{screen}");
         assert!(screen.contains("pending:"), "{screen}");
+        Ok(())
+    }
+
+    #[test]
+    fn uses_run_duration_instead_of_template_default() -> Result<(), Box<dyn std::error::Error>> {
+        let store = LocalStore::open_in_memory()?;
+        let api = MeetingApiClient::with_timeout(
+            "http://127.0.0.1:1",
+            None,
+            None,
+            Duration::from_millis(50),
+        );
+        let mut sync = SyncClient::new(store, api);
+        let started = Utc
+            .with_ymd_and_hms(2026, 12, 1, 9, 0, 0)
+            .single()
+            .ok_or("invalid sample date")?;
+        // SAMPLE_YAML declares durationMinutes: 30, but the run was created with 45 minutes.
+        let snap = sync.start_run(CreateRunRequest {
+            id: "run-duration-override".to_owned(),
+            template_id: "weekly".to_owned(),
+            template_hash: "hash-1".to_owned(),
+            resolved_template_yaml: SAMPLE_YAML.to_owned(),
+            started_at: started,
+            duration_minutes: 45,
+            initial_event_id: "ev-init".to_owned(),
+            initial_path: "check-in/wins".to_owned(),
+            initial_timestamp: Some(started),
+        })?;
+        let app = HudApp::from_snapshot(snap, DisplayTz::Named(chrono_tz::UTC), 1)?;
+        let (pacing, _) = app.compute_view_state(started + chrono::Duration::minutes(5));
+        assert_eq!(
+            pacing.total_ms,
+            45.0 * 60_000.0,
+            "HUD pacing must use run.duration_minutes (45m), not template YAML default (30m)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn editing_existing_note_populates_buffer_and_preserves_text()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, mut sync, started) = setup()?;
+        // Create initial note on selected item.
+        assert!(!app.handle_key(press(KeyCode::Char('n')), started, &mut sync));
+        for ch in "initial".chars() {
+            assert!(!app.handle_key(press(KeyCode::Char(ch)), started, &mut sync));
+        }
+        assert!(!app.handle_key(press(KeyCode::Enter), started, &mut sync));
+        assert_eq!(app.notes.len(), 1);
+        assert_eq!(app.notes[0].body, "initial");
+
+        // Re-opening note editor must pre-populate existing note body.
+        assert!(!app.handle_key(press(KeyCode::Char('n')), started, &mut sync));
+        match &app.input_mode {
+            Some(InputMode::Note { buffer, .. }) => {
+                assert_eq!(buffer, "initial", "existing note text must be pre-loaded");
+            }
+            _ => return Err("expected note input mode".into()),
+        }
+        for ch in " updated".chars() {
+            assert!(!app.handle_key(press(KeyCode::Char(ch)), started, &mut sync));
+        }
+        assert!(!app.handle_key(press(KeyCode::Enter), started, &mut sync));
+        assert_eq!(app.notes.len(), 1);
+        assert_eq!(app.notes[0].body, "initial updated");
+        Ok(())
+    }
+
+    #[test]
+    fn display_tz_defaults_to_system_local_and_header_renders_clock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(DisplayTz::parse(None)?, DisplayTz::Local);
+        assert_eq!(
+            DisplayTz::parse(Some("UTC"))?,
+            DisplayTz::Named(chrono_tz::UTC)
+        );
+        let (app, _sync, started) = setup()?;
+        let now = started + chrono::Duration::minutes(5);
+        let screen = render_to_string(&app, now)?;
+        assert!(screen.contains("09:05:00 UTC"), "{screen}");
+        assert!(screen.contains("Ends 09:30"), "{screen}");
         Ok(())
     }
 }

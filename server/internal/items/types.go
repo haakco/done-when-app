@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"time"
 )
@@ -77,6 +78,8 @@ const (
 	CodeAlertLimit          = "app_alert_limit"
 	CodeAlertNoVerifiedMail = "app_alert_no_verified_email"
 	CodeAlertRuleInvalid    = "app_alert_rule_invalid"
+	CodeAlertChannelUnavail = "app_alert_channel_unavailable"
+	CodeTooManyRequests     = "too_many_requests"
 	CodeConflict            = "conflict"
 )
 
@@ -86,6 +89,9 @@ const (
 	MinIdleExpirySeconds     = 60
 	MaxIdleExpirySeconds     = 365 * 24 * 60 * 60
 	MaxMeasurementsPerBatch  = 1000
+	MaxForecastObservations  = 10000
+	DefaultRetainRunsPerItem = 50
+	DefaultRunRetentionAge   = 90 * 24 * time.Hour
 	MaxCollectionEntries     = 100
 	MaxMyItemsList           = 200
 	MaxAlertRulesPerItem     = 10
@@ -100,10 +106,11 @@ const UserTokenHeader = "X-Custd-User-Token"
 
 // ProblemError represents an HTTP problem+json error matching the Done When SDK contract.
 type ProblemError struct {
-	Status int
-	Code   string
-	Title  string
-	Detail string
+	Status            int
+	Code              string
+	Title             string
+	Detail            string
+	RetryAfterSeconds int
 }
 
 func (e *ProblemError) Error() string {
@@ -143,19 +150,20 @@ type Forecaster interface {
 
 // ForecastInput carries the inputs passed to Forecaster.
 type ForecastInput struct {
-	ProjectUUID  string
-	ProjectCode  string
-	ProjectKind  string
-	ProjectName  string
-	TargetValue  float64
-	TargetDate   *time.Time
-	Method       string
-	Seed         int64
-	SampleCount  int
-	ForecastFrom *time.Time
-	Observations []ObservationInput
-	PooledRuns   int
-	Now          time.Time
+	ProjectUUID         string
+	ProjectCode         string
+	ProjectKind         string
+	ProjectName         string
+	CompletionDirection string
+	TargetValue         float64
+	TargetDate          *time.Time
+	Method              string
+	Seed                int64
+	SampleCount         int
+	ForecastFrom        *time.Time
+	Observations        []ObservationInput
+	PooledRuns          int
+	Now                 time.Time
 }
 
 // ObservationInput is a single timestamped observation passed to Forecaster.
@@ -963,18 +971,19 @@ type ProblemResponse struct {
 	Code   string `json:"code"`
 }
 
-// ExpireResponse is returned by POST /api/v1/internal/expire.
-type ExpireResponse struct {
-	Deleted int64  `json:"deleted"`
-	AsOf    string `json:"asOf"`
+// PruneRunsResult summarizes runs removed by retention pruning.
+type PruneRunsResult struct {
+	ForecastRunsDeleted     int64
+	PlanForecastRunsDeleted int64
+	ModelRunsDeleted        int64
 }
 
 // HandlerConfig configures the items HTTP Handler.
 type HandlerConfig struct {
 	VerifyAccount  AccountVerifier
 	ContextAccount ContextAccountExtractor
-	InternalToken  string
 	Now            func() time.Time
+	Logger         *slog.Logger
 	WriteErrorHook func(r *http.Request, err error)
 }
 

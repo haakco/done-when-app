@@ -226,9 +226,10 @@ fn call_tool(ctx: &Context, params: &Value) -> Result<Value, String> {
         "add_measurement" => {
             let item = text_arg(&args, "item")?;
             let value = number_arg(&args, "value")?;
-            let at = match args.get("at").and_then(Value::as_str) {
-                Some(at) => ops::timestamp(at).map_err(|e| e.to_string())?,
-                None => crate::time::now_rfc3339(),
+            let at = match args.get("at") {
+                None | Some(Value::Null) => crate::time::now_rfc3339(),
+                Some(Value::String(at)) => ops::timestamp(at).map_err(|e| e.to_string())?,
+                Some(_) => return Err("argument \"at\" must be a string".to_owned()),
             };
             as_json(
                 ops::add_measurements(ctx, &item, &[(at, value)], None).and_then(|report| {

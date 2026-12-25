@@ -114,6 +114,8 @@ struct ServerState {
     get_run_queries: Vec<String>,
     clock_offset_secs: i64,
     next_create_conflict: bool,
+    fail_routes: HashMap<(String, String), (u16, String, String)>,
+    required_bearer: Option<String>,
 }
 
 impl ServerState {
@@ -192,6 +194,25 @@ impl MockServer {
 
     pub fn force_next_create_conflict(&self, value: bool) {
         self.state.lock().expect("lock state").next_create_conflict = value;
+    }
+
+    pub fn fail_route(&self, method: &str, path: &str, status: u16, code: &str, message: &str) {
+        self.state.lock().expect("lock state").fail_routes.insert(
+            (method.to_owned(), path.to_owned()),
+            (status, code.to_owned(), message.to_owned()),
+        );
+    }
+
+    pub fn clear_fail_route(&self, method: &str, path: &str) {
+        self.state
+            .lock()
+            .expect("lock state")
+            .fail_routes
+            .remove(&(method.to_owned(), path.to_owned()));
+    }
+
+    pub fn set_required_bearer(&self, token: Option<&str>) {
+        self.state.lock().expect("lock state").required_bearer = token.map(ToOwned::to_owned);
     }
 
     pub fn write_requests(&self) -> usize {
@@ -375,6 +396,29 @@ fn handle_connection(
             "missing auth",
         );
         return;
+    }
+
+    {
+        let st = state.lock().expect("lock state");
+        if let Some(ref required) = st.required_bearer {
+            let expected = format!("Bearer {required}");
+            if req.headers.get("authorization").map(String::as_str) != Some(expected.as_str()) {
+                write_err(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "token_expired",
+                    "bearer token expired",
+                );
+                return;
+            }
+        }
+        if let Some((status, code, msg)) =
+            st.fail_routes.get(&(req.method.clone(), req.path.clone()))
+        {
+            write_err(&mut stream, *status, "Error", code, msg);
+            return;
+        }
     }
 
     let segments: Vec<&str> = req.path.trim_matches('/').split('/').collect();

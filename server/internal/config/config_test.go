@@ -115,3 +115,63 @@ func TestLoadFrom_PartialRealtimeConfig(t *testing.T) {
 			cfg.RealtimeEnabled(), cfg.RealtimePartiallyConfigured())
 	}
 }
+
+func TestLoadFrom_ErrorsDSNAndNotifications(t *testing.T) {
+	cfg, err := LoadFrom(mapLookup(map[string]string{
+		"DATABASE_URL":                    "postgres://user:pass@db:5432/donewhen",
+		"CUSTD_ERRORS_DSN":                "https://site_pk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@custd.com/api/v1/errors/1",
+		"CUSTD_ENVIRONMENT":               "staging",
+		"CUSTD_RELEASE":                   "v1.2.3",
+		"CUSTD_API_URL":                   "https://custd.com",
+		"CUSTD_APP_SLUG":                  "done-when",
+		"CUSTD_NOTIFICATION_TOKEN":        "notif-token",
+		"CUSTD_NOTIFICATION_TEMPLATE_KEY": "done_when_alert",
+	}))
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if !cfg.ErrorCaptureEnabled() {
+		t.Fatal("expected ErrorCaptureEnabled() to be true")
+	}
+	if cfg.ErrorCaptureBaseURL != "https://custd.com" {
+		t.Fatalf("ErrorCaptureBaseURL = %q, want https://custd.com", cfg.ErrorCaptureBaseURL)
+	}
+	if cfg.ErrorCaptureWriteKey != "site_pk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Fatalf("ErrorCaptureWriteKey = %q", cfg.ErrorCaptureWriteKey)
+	}
+	if cfg.ErrorCaptureEnvironment != "staging" || cfg.ErrorCaptureRelease != "v1.2.3" {
+		t.Fatalf("env/release = %q / %q", cfg.ErrorCaptureEnvironment, cfg.ErrorCaptureRelease)
+	}
+	if !cfg.NotificationsEnabled() {
+		t.Fatal("expected NotificationsEnabled() to be true")
+	}
+}
+
+func TestLoadFrom_ErrorsWriteKeyFallbackAndUnsetDefaults(t *testing.T) {
+	cfg, err := LoadFrom(mapLookup(map[string]string{
+		"DATABASE_URL":          "postgres://user:pass@db:5432/donewhen",
+		"CUSTD_API_URL":         "https://custd.com/",
+		"CUSTD_ERROR_WRITE_KEY": "site_pk_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+	}))
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if !cfg.ErrorCaptureEnabled() || cfg.ErrorCaptureBaseURL != "https://custd.com" || cfg.ErrorCaptureEnvironment != "production" {
+		t.Fatalf("unexpected error capture config: %+v", cfg)
+	}
+	if cfg.NotificationsEnabled() {
+		t.Fatal("expected NotificationsEnabled() false without template and credentials")
+	}
+
+	// Invalid DSN must not break startup; it disables error capture fail-closed.
+	badCfg, err := LoadFrom(mapLookup(map[string]string{
+		"DATABASE_URL":     "postgres://user:pass@db:5432/donewhen",
+		"CUSTD_ERRORS_DSN": "://not-a-url",
+	}))
+	if err != nil {
+		t.Fatalf("invalid CUSTD_ERRORS_DSN should not break startup: %v", err)
+	}
+	if badCfg.ErrorCaptureEnabled() {
+		t.Fatal("expected ErrorCaptureEnabled() false for invalid DSN")
+	}
+}

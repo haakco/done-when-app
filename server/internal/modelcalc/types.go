@@ -54,7 +54,10 @@ const (
 // SourceKind names what a bound input reads.
 type SourceKind string
 
-const SourceCounterForecast SourceKind = "counter_forecast"
+const (
+	SourceCounterForecast SourceKind = "counter_forecast"
+	SourceModelOutput     SourceKind = "model_output"
+)
 
 // ForecastField names the counter forecast metric bound to an input.
 type ForecastField string
@@ -261,23 +264,4 @@ type DecisionResult struct {
 	ActProbability                    float64                 `json:"actProbability"`
 	ExpectedValueOfPerfectInformation float64                 `json:"expectedValueOfPerfectInformation"`
 	Inputs                            []InformationValueEntry `json:"inputs"`
-}
-
-// CalculateRequest evaluates a model at point values with optional input overrides.
-type CalculateRequest struct {
-	Quantities  []Quantity            `json:"quantities"`
-	Overrides   map[string]float64    `json:"overrides,omitempty"`
-	BoundValues map[string]BoundValue `json:"-"`
-}
-
-// CalculateValue is one quantity's point evaluation outcome.
-type CalculateValue struct {
-	Name  string   `json:"name"`
-	Value *float64 `json:"value,omitempty"`
-	Error *Error   `json:"error,omitempty"`
-}
-
-// CalculateResult holds point evaluations in model declaration order.
-type CalculateResult struct {
-	Values []CalculateValue `json:"values"`
 }

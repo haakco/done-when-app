@@ -72,8 +72,8 @@ func setupIntegrationServer(t *testing.T, svcOpts ...service.Option) (*httptest.
 	if err != nil {
 		t.Fatalf("generate rsa key: %v", err)
 	}
-	n := base64.RawURLEncoding.EncodeToString(key.PublicKey.N.Bytes())
-	e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.PublicKey.E)).Bytes())
+	n := base64.RawURLEncoding.EncodeToString(key.N.Bytes())
+	e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes())
 	jwksRaw, _ := json.Marshal(map[string]any{
 		"keys": []map[string]any{{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "k1", "n": n, "e": e}},
 	})
@@ -419,5 +419,193 @@ func TestRealtimeGrantEndpoints(t *testing.T) {
 		if resp.StatusCode != http.StatusServiceUnavailable || errBody.Error != "realtime_unavailable" {
 			t.Fatalf("noop %s grant = %d %+v, want 503 realtime_unavailable", tc.name, resp.StatusCode, errBody)
 		}
+	}
+}
+
+func TestShareLinkReuseAndRotateHTTP(t *testing.T) {
+	srv, mint := setupIntegrationServer(t)
+	suffix := uuid.NewString()[:8]
+	headers := map[string]string{"Authorization": "Bearer " + mint("share-user-"+suffix, "app")}
+	runID := "share-run-" + suffix
+
+	resp := doJSON(t, http.MethodPost, srv.URL+"/api/v1/meeting-runs", headers, api.CreateRunRequest{
+		ID: runID, TemplateID: "standup-" + suffix, ResolvedTemplateYAML: "title: Standup\n",
+		StartedAt: time.Now().UTC().Truncate(time.Second), DurationMinutes: 15,
+		InitialEventID: "init-" + suffix, InitialPath: "open/a",
+	})
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create run: %d", resp.StatusCode)
+	}
+
+	// Calling POST /share-link twice returns the SAME share token.
+	resp1 := doJSON(t, http.MethodPost, srv.URL+"/api/v1/meeting-runs/"+runID+"/share-link", headers, nil)
+	var s1 api.ShareLinkResponse
+	_ = json.NewDecoder(resp1.Body).Decode(&s1)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK || s1.ShareToken == "" {
+		t.Fatalf("first share link failed: %d %+v", resp1.StatusCode, s1)
+	}
+
+	resp2 := doJSON(t, http.MethodPost, srv.URL+"/api/v1/meeting-runs/"+runID+"/share-link", headers, nil)
+	var s2 api.ShareLinkResponse
+	_ = json.NewDecoder(resp2.Body).Decode(&s2)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || s2.ShareToken != s1.ShareToken {
+		t.Fatalf("second share link must return same token: first=%q second=%q status=%d", s1.ShareToken, s2.ShareToken, resp2.StatusCode)
+	}
+
+	// POST /share-link/rotate issues a new token and invalidates the old one.
+	resp3 := doJSON(t, http.MethodPost, srv.URL+"/api/v1/meeting-runs/"+runID+"/share-link/rotate", headers, nil)
+	var s3 api.ShareLinkResponse
+	_ = json.NewDecoder(resp3.Body).Decode(&s3)
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK || s3.ShareToken == "" || s3.ShareToken == s1.ShareToken {
+		t.Fatalf("rotate share link failed: status=%d old=%q new=%q", resp3.StatusCode, s1.ShareToken, s3.ShareToken)
+	}
+
+	oldRead := doJSON(t, http.MethodGet, srv.URL+"/api/v1/share/"+s1.ShareToken, nil, nil)
+	_ = oldRead.Body.Close()
+	if oldRead.StatusCode != http.StatusNotFound {
+		t.Fatalf("old share token must be invalidated after rotate, got %d", oldRead.StatusCode)
+	}
+	newRead := doJSON(t, http.MethodGet, srv.URL+"/api/v1/share/"+s3.ShareToken, nil, nil)
+	_ = newRead.Body.Close()
+	if newRead.StatusCode != http.StatusOK {
+		t.Fatalf("new rotated share token must work, got %d", newRead.StatusCode)
+	}
+
+	// POST /share-link?rotate=true also rotates cleanly.
+	resp4 := doJSON(t, http.MethodPost, srv.URL+"/api/v1/meeting-runs/"+runID+"/share-link?rotate=true", headers, nil)
+	var s4 api.ShareLinkResponse
+	_ = json.NewDecoder(resp4.Body).Decode(&s4)
+	_ = resp4.Body.Close()
+	if resp4.StatusCode != http.StatusOK || s4.ShareToken == "" || s4.ShareToken == s3.ShareToken {
+		t.Fatalf("query rotate share link failed: status=%d prev=%q next=%q", resp4.StatusCode, s3.ShareToken, s4.ShareToken)
+	}
+	prevRead := doJSON(t, http.MethodGet, srv.URL+"/api/v1/share/"+s3.ShareToken, nil, nil)
+	_ = prevRead.Body.Close()
+	if prevRead.StatusCode != http.StatusNotFound {
+		t.Fatalf("previous share token must be invalidated after ?rotate=true, got %d", prevRead.StatusCode)
+	}
+}
+
+func TestBadInputPagingAndActivePathHTTP(t *testing.T) {
+	srv, mint := setupIntegrationServer(t)
+	suffix := uuid.NewString()[:8]
+	headers := map[string]string{"Authorization": "Bearer " + mint("edge-user-"+suffix, "app")}
+
+	// F23: Bad inputs return 400 (never 500).
+	badTypeResp := doJSON(t, http.MethodPut, srv.URL+"/api/v1/meeting-types/bad-yaml-"+suffix, headers, api.SaveMeetingTypeRequest{
+		YAMLContent: "title: [unclosed",
+	})
+	_ = badTypeResp.Body.Close()
+	if badTypeResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad YAML status = %d, want 400", badTypeResp.StatusCode)
+	}
+
+	nulTypeResp := doJSON(t, http.MethodPut, srv.URL+"/api/v1/meeting-types/nul-"+suffix, headers, api.SaveMeetingTypeRequest{
+		Title:       "Bad\x00Title",
+		YAMLContent: "title: Ok\n",
+	})
+	_ = nulTypeResp.Body.Close()
+	if nulTypeResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("NUL byte title status = %d, want 400", nulTypeResp.StatusCode)
+	}
+
+	overflowRunResp := doJSON(t, http.MethodPost, srv.URL+"/api/v1/meeting-runs", headers, api.CreateRunRequest{
+		ID: "overflow-" + suffix, TemplateID: "t1", ResolvedTemplateYAML: "title: T1\n",
+		StartedAt: time.Now().UTC(), DurationMinutes: 999999999999,
+		InitialEventID: "init-ov-" + suffix, InitialPath: "s/a",
+	})
+	_ = overflowRunResp.Body.Close()
+	if overflowRunResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("overflow durationMinutes status = %d, want 400", overflowRunResp.StatusCode)
+	}
+
+	// F25: Create 3 meeting types & 3 runs, verify paging and invalid limit/offset -> 400.
+	now := time.Now().UTC().Truncate(time.Second)
+	for i := range 3 {
+		typeID := "pg-type-" + string(rune('a'+i)) + "-" + suffix
+		r := doJSON(t, http.MethodPut, srv.URL+"/api/v1/meeting-types/"+typeID, headers, api.SaveMeetingTypeRequest{
+			YAMLContent: "title: Type " + string(rune('A'+i)) + "\n",
+		})
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("save type %d: %d", i, r.StatusCode)
+		}
+		runID := "pg-run-" + string(rune('a'+i)) + "-" + suffix
+		cr := doJSON(t, http.MethodPost, srv.URL+"/api/v1/meeting-runs", headers, api.CreateRunRequest{
+			ID: runID, TemplateID: typeID, ResolvedTemplateYAML: "title: Type\n",
+			StartedAt: now.Add(time.Duration(i) * time.Minute), DurationMinutes: 15,
+			InitialEventID: "pg-init-" + string(rune('a'+i)) + "-" + suffix, InitialPath: "s/a",
+		})
+		_ = cr.Body.Close()
+		if cr.StatusCode != http.StatusCreated {
+			t.Fatalf("create run %d: %d", i, cr.StatusCode)
+		}
+	}
+
+	// Paged meeting-types: limit=2&offset=1 -> 2 items.
+	mtResp := doJSON(t, http.MethodGet, srv.URL+"/api/v1/meeting-types?limit=2&offset=1", headers, nil)
+	var mtList api.MeetingTypeListResponse
+	_ = json.NewDecoder(mtResp.Body).Decode(&mtList)
+	_ = mtResp.Body.Close()
+	if mtResp.StatusCode != http.StatusOK || len(mtList.Types) != 2 {
+		t.Fatalf("paged meeting-types failed: status=%d len=%d", mtResp.StatusCode, len(mtList.Types))
+	}
+
+	// Paged library: limit=2&offset=1 -> 2 unfinished runs & 2 types.
+	libResp := doJSON(t, http.MethodGet, srv.URL+"/api/v1/library?limit=2&offset=1", headers, nil)
+	var lib model.LibraryView
+	_ = json.NewDecoder(libResp.Body).Decode(&lib)
+	_ = libResp.Body.Close()
+	if libResp.StatusCode != http.StatusOK || len(lib.Unfinished) != 2 || len(lib.Types) != 2 || lib.Current == nil {
+		t.Fatalf("paged library failed: status=%d unfinished=%d types=%d current=%v", libResp.StatusCode, len(lib.Unfinished), len(lib.Types), lib.Current)
+	}
+
+	// Invalid paging params return 400.
+	for _, q := range []string{"limit=-1", "limit=0", "limit=201", "offset=-1", "limit=abc"} {
+		for _, ep := range []string{"/api/v1/library?", "/api/v1/meeting-types?"} {
+			bad := doJSON(t, http.MethodGet, srv.URL+ep+q, headers, nil)
+			_ = bad.Body.Close()
+			if bad.StatusCode != http.StatusBadRequest {
+				t.Fatalf("%s%s status = %d, want 400", ep, q, bad.StatusCode)
+			}
+		}
+	}
+
+	// F6: activePath matches between owner GET and share GET after appending events.
+	targetRun := "pg-run-a-" + suffix
+	evResp := doJSON(t, http.MethodPost, srv.URL+"/api/v1/meeting-runs/"+targetRun+"/events", headers, api.AppendEventsRequest{
+		Events: []api.AppendEventItem{
+			{ID: "ev-a1-" + suffix, Path: "s/a", EventType: model.EventCompleted, Timestamp: now.Add(time.Minute)},
+			{ID: "ev-a2-" + suffix, Path: "s/b", EventType: model.EventActivated, Timestamp: now.Add(time.Minute)},
+		},
+	})
+	_ = evResp.Body.Close()
+	if evResp.StatusCode != http.StatusOK {
+		t.Fatalf("append events: %d", evResp.StatusCode)
+	}
+	shResp := doJSON(t, http.MethodPost, srv.URL+"/api/v1/meeting-runs/"+targetRun+"/share-link", headers, nil)
+	var sh api.ShareLinkResponse
+	_ = json.NewDecoder(shResp.Body).Decode(&sh)
+	_ = shResp.Body.Close()
+	if shResp.StatusCode != http.StatusOK {
+		t.Fatalf("share link: %d", shResp.StatusCode)
+	}
+	ownerGet := doJSON(t, http.MethodGet, srv.URL+"/api/v1/meeting-runs/"+targetRun, headers, nil)
+	var ownerSnap model.RunSnapshot
+	_ = json.NewDecoder(ownerGet.Body).Decode(&ownerSnap)
+	_ = ownerGet.Body.Close()
+	shareGet := doJSON(t, http.MethodGet, srv.URL+"/api/v1/share/"+sh.ShareToken, nil, nil)
+	var shareSnap model.RunSnapshot
+	_ = json.NewDecoder(shareGet.Body).Decode(&shareSnap)
+	_ = shareGet.Body.Close()
+	if ownerSnap.Run.ActivePath == nil || *ownerSnap.Run.ActivePath != "s/b" {
+		t.Fatalf("owner GET activePath = %v, want s/b", ownerSnap.Run.ActivePath)
+	}
+	if shareSnap.Run.ActivePath == nil || *shareSnap.Run.ActivePath != "s/b" {
+		t.Fatalf("share GET activePath = %v, want s/b", shareSnap.Run.ActivePath)
 	}
 }

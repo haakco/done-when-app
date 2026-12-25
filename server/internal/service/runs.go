@@ -115,25 +115,37 @@ func validateCreateRunInput(owner model.Owner, input CreateRunInput) error {
 	if !isValidOwner(owner) {
 		return fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	for field, value := range map[string]string{
-		"id":                   input.ID,
-		"templateId":           input.TemplateID,
-		"resolvedTemplateYaml": input.ResolvedTemplateYAML,
-		"initialEventId":       input.InitialEventID,
-		"initialPath":          input.InitialPath,
-	} {
-		if err := requireNonEmpty(field, value); err != nil {
+	checks := []struct {
+		field    string
+		value    string
+		maxBytes int
+		required bool
+	}{
+		{"id", input.ID, maxIDLength, true},
+		{"templateId", input.TemplateID, maxIDLength, true},
+		{"templateHash", input.TemplateHash, maxIDLength, false},
+		{"resolvedTemplateYaml", input.ResolvedTemplateYAML, maxYAMLBytes, true},
+		{"initialEventId", input.InitialEventID, maxIDLength, true},
+		{"initialPath", input.InitialPath, maxPathLength, true},
+	}
+	for _, c := range checks {
+		if err := validateTextField(c.field, c.value, c.maxBytes, c.required); err != nil {
 			return err
 		}
 	}
 	if _, err := parseYAMLTitle(input.ResolvedTemplateYAML); err != nil {
 		return err
 	}
-	if input.DurationMinutes <= 0 {
-		return fmt.Errorf("%w: durationMinutes must be positive", model.ErrInvalidInput)
+	if err := validateDurationMinutes(input.DurationMinutes); err != nil {
+		return err
 	}
-	if input.StartedAt.IsZero() {
-		return fmt.Errorf("%w: startedAt is required", model.ErrInvalidInput)
+	if err := validateTimestamp("startedAt", input.StartedAt); err != nil {
+		return err
+	}
+	if input.InitialTimestamp != nil && !input.InitialTimestamp.IsZero() {
+		if err := validateTimestamp("initialTimestamp", *input.InitialTimestamp); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -143,7 +155,7 @@ func (s *Service) GetRun(ctx context.Context, owner model.Owner, runID string, s
 	if !isValidOwner(owner) {
 		return model.RunSnapshot{}, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	if err := requireNonEmpty("runId", runID); err != nil {
+	if err := validateTextField("runId", runID, maxIDLength, true); err != nil {
 		return model.RunSnapshot{}, err
 	}
 	if sinceSeq < 0 {
@@ -152,6 +164,9 @@ func (s *Service) GetRun(ctx context.Context, owner model.Owner, runID string, s
 	snap, err := s.repo.GetRunSnapshot(ctx, owner, strings.TrimSpace(runID), sinceSeq)
 	if err != nil {
 		return model.RunSnapshot{}, err
+	}
+	if sinceSeq == 0 && len(snap.Events) > 0 {
+		snap.Run.ActivePath = model.DeriveActivePath(snap.Events)
 	}
 	snap.ServerTime = s.ServerTime()
 	return snap, nil
@@ -170,6 +185,9 @@ func (s *Service) GetRunByShareToken(ctx context.Context, rawToken string, since
 	if err != nil {
 		return model.RunSnapshot{}, err
 	}
+	if sinceSeq == 0 && len(snap.Events) > 0 {
+		snap.Run.ActivePath = model.DeriveActivePath(snap.Events)
+	}
 	snap.ServerTime = s.ServerTime()
 	return snap, nil
 }
@@ -179,14 +197,14 @@ func (s *Service) UpdateBounds(ctx context.Context, owner model.Owner, input Upd
 	if !isValidOwner(owner) {
 		return model.MeetingRun{}, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	if err := requireNonEmpty("runId", input.RunID); err != nil {
+	if err := validateTextField("runId", input.RunID, maxIDLength, true); err != nil {
 		return model.MeetingRun{}, err
 	}
-	if input.DurationMinutes <= 0 {
-		return model.MeetingRun{}, fmt.Errorf("%w: durationMinutes must be positive", model.ErrInvalidInput)
+	if err := validateDurationMinutes(input.DurationMinutes); err != nil {
+		return model.MeetingRun{}, err
 	}
-	if input.StartedAt.IsZero() {
-		return model.MeetingRun{}, fmt.Errorf("%w: startedAt is required", model.ErrInvalidInput)
+	if err := validateTimestamp("startedAt", input.StartedAt); err != nil {
+		return model.MeetingRun{}, err
 	}
 	run, err := s.repo.UpdateRunBounds(ctx, owner, UpdateBoundsParams{
 		RunID:           strings.TrimSpace(input.RunID),
@@ -206,11 +224,14 @@ func (s *Service) AppendEvents(ctx context.Context, owner model.Owner, runID str
 	if !isValidOwner(owner) {
 		return nil, 0, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	if err := requireNonEmpty("runId", runID); err != nil {
+	if err := validateTextField("runId", runID, maxIDLength, true); err != nil {
 		return nil, 0, err
 	}
 	if len(inputs) == 0 {
 		return nil, 0, fmt.Errorf("%w: events list cannot be empty", model.ErrInvalidInput)
+	}
+	if len(inputs) > maxBatchItems {
+		return nil, 0, fmt.Errorf("%w: events batch exceeds %d items", model.ErrInvalidInput, maxBatchItems)
 	}
 	items := make([]EventBatchItem, 0, len(inputs))
 	for _, ev := range inputs {
@@ -230,17 +251,17 @@ func (s *Service) AppendEvents(ctx context.Context, owner model.Owner, runID str
 }
 
 func validateEventInput(ev AppendEventInput) (EventBatchItem, error) {
-	if err := requireNonEmpty("event.id", ev.ID); err != nil {
+	if err := validateTextField("event.id", ev.ID, maxIDLength, true); err != nil {
 		return EventBatchItem{}, err
 	}
-	if err := requireNonEmpty("event.path", ev.Path); err != nil {
+	if err := validateTextField("event.path", ev.Path, maxPathLength, true); err != nil {
 		return EventBatchItem{}, err
 	}
 	if !isValidEventType(ev.EventType) {
 		return EventBatchItem{}, fmt.Errorf("%w: invalid eventType %q", model.ErrInvalidInput, ev.EventType)
 	}
-	if ev.Timestamp.IsZero() {
-		return EventBatchItem{}, fmt.Errorf("%w: event.timestamp is required", model.ErrInvalidInput)
+	if err := validateTimestamp("event.timestamp", ev.Timestamp); err != nil {
+		return EventBatchItem{}, err
 	}
 	return EventBatchItem{
 		ID:        strings.TrimSpace(ev.ID),
@@ -264,10 +285,13 @@ func (s *Service) UpsertNote(ctx context.Context, owner model.Owner, input Upser
 	if !isValidOwner(owner) {
 		return model.RunNote{}, 0, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	if err := requireNonEmpty("runId", input.RunID); err != nil {
+	if err := validateTextField("runId", input.RunID, maxIDLength, true); err != nil {
 		return model.RunNote{}, 0, err
 	}
-	if err := requireNonEmpty("noteId", input.NoteID); err != nil {
+	if err := validateTextField("noteId", input.NoteID, maxIDLength, true); err != nil {
+		return model.RunNote{}, 0, err
+	}
+	if err := validateTextField("body", input.Body, maxNoteBodyBytes, false); err != nil {
 		return model.RunNote{}, 0, err
 	}
 	if !isValidNoteKind(input.Kind) {
@@ -278,6 +302,9 @@ func (s *Service) UpsertNote(ctx context.Context, owner model.Owner, input Upser
 	}
 	var path *string
 	if input.Path != nil {
+		if err := validateTextField("path", *input.Path, maxPathLength, false); err != nil {
+			return model.RunNote{}, 0, err
+		}
 		trimmed := strings.TrimSpace(*input.Path)
 		if trimmed != "" {
 			path = &trimmed
@@ -314,11 +341,14 @@ func (s *Service) UpsertRollCall(ctx context.Context, owner model.Owner, input U
 	if !isValidOwner(owner) {
 		return model.RunRollCall{}, 0, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	if err := requireNonEmpty("runId", input.RunID); err != nil {
+	if err := validateTextField("runId", input.RunID, maxIDLength, true); err != nil {
 		return model.RunRollCall{}, 0, err
 	}
 	if input.Revision < 1 {
 		return model.RunRollCall{}, 0, fmt.Errorf("%w: revision must be >= 1", model.ErrInvalidInput)
+	}
+	if err := validateRollCallData(input.Data); err != nil {
+		return model.RunRollCall{}, 0, err
 	}
 	trimmedRunID := strings.TrimSpace(input.RunID)
 	rc, changeSeq, err := s.repo.UpsertRollCall(ctx, owner, UpsertRollCallParams{
@@ -332,6 +362,24 @@ func (s *Service) UpsertRollCall(ctx context.Context, owner model.Owner, input U
 	}
 	s.publishRunChange(ctx, trimmedRunID, changeSeq)
 	return rc, changeSeq, nil
+}
+
+func validateRollCallData(d model.RollCallData) error {
+	for field, list := range map[string][]string{
+		"rollCall.original":   d.Original,
+		"rollCall.present":    d.Present,
+		"rollCall.additional": d.Additional,
+	} {
+		if len(list) > maxParticipants {
+			return fmt.Errorf("%w: %s exceeds %d entries", model.ErrInvalidInput, field, maxParticipants)
+		}
+		for _, name := range list {
+			if err := validateTextField(field, name, maxParticipantLen, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func normalizeRollCall(d model.RollCallData) model.RollCallData {
@@ -352,11 +400,14 @@ func (s *Service) UpdateRatings(ctx context.Context, owner model.Owner, runID st
 	if !isValidOwner(owner) {
 		return nil, 0, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	if err := requireNonEmpty("runId", runID); err != nil {
+	if err := validateTextField("runId", runID, maxIDLength, true); err != nil {
 		return nil, 0, err
 	}
 	if len(updates) == 0 {
 		return nil, 0, fmt.Errorf("%w: ratings list cannot be empty", model.ErrInvalidInput)
+	}
+	if len(updates) > maxBatchItems {
+		return nil, 0, fmt.Errorf("%w: ratings batch exceeds %d items", model.ErrInvalidInput, maxBatchItems)
 	}
 	cleaned := make([]model.RatingUpdate, 0, len(updates))
 	for _, u := range updates {
@@ -376,10 +427,10 @@ func (s *Service) UpdateRatings(ctx context.Context, owner model.Owner, runID st
 }
 
 func validateRatingUpdate(u model.RatingUpdate) (model.RatingUpdate, error) {
-	if err := requireNonEmpty("rating.path", u.Path); err != nil {
+	if err := validateTextField("rating.path", u.Path, maxPathLength, true); err != nil {
 		return model.RatingUpdate{}, err
 	}
-	if err := requireNonEmpty("rating.participant", u.Participant); err != nil {
+	if err := validateTextField("rating.participant", u.Participant, maxParticipantLen, true); err != nil {
 		return model.RatingUpdate{}, err
 	}
 	if u.Score != nil && (*u.Score < 1 || *u.Score > 10) {
@@ -397,17 +448,20 @@ func (s *Service) FinishRun(ctx context.Context, owner model.Owner, input Finish
 	if !isValidOwner(owner) {
 		return model.MeetingRun{}, false, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	if err := requireNonEmpty("runId", input.RunID); err != nil {
+	if err := validateTextField("runId", input.RunID, maxIDLength, true); err != nil {
 		return model.MeetingRun{}, false, err
 	}
 	now := s.ServerTime()
 	completedAt := now
 	if input.CompletedAt != nil && !input.CompletedAt.IsZero() {
+		if err := validateTimestamp("completedAt", *input.CompletedAt); err != nil {
+			return model.MeetingRun{}, false, err
+		}
 		completedAt = input.CompletedAt.UTC()
 	}
 	summary := normalizeFinishSummary(input.Summary)
-	if summary.ActualDurationSeconds < 0 {
-		return model.MeetingRun{}, false, fmt.Errorf("%w: actualDurationSeconds cannot be negative", model.ErrInvalidInput)
+	if err := validateFinishSummary(summary); err != nil {
+		return model.MeetingRun{}, false, err
 	}
 	run, didComplete, err := s.repo.FinishRun(ctx, owner, FinishRunParams{
 		RunID:       strings.TrimSpace(input.RunID),
@@ -424,6 +478,29 @@ func (s *Service) FinishRun(ctx context.Context, owner model.Owner, input Finish
 	return run, didComplete, nil
 }
 
+func validateFinishSummary(s model.FinishSummary) error {
+	if s.ActualDurationSeconds < 0 {
+		return fmt.Errorf("%w: actualDurationSeconds cannot be negative", model.ErrInvalidInput)
+	}
+	for k, v := range s.SectionElapsedSeconds {
+		if err := validateTextField("sectionElapsedSeconds key", k, maxPathLength, true); err != nil {
+			return err
+		}
+		if v < 0 {
+			return fmt.Errorf("%w: sectionElapsedSeconds cannot be negative", model.ErrInvalidInput)
+		}
+	}
+	for k, v := range s.LeafElapsedSeconds {
+		if err := validateTextField("leafElapsedSeconds key", k, maxPathLength, true); err != nil {
+			return err
+		}
+		if v < 0 {
+			return fmt.Errorf("%w: leafElapsedSeconds cannot be negative", model.ErrInvalidInput)
+		}
+	}
+	return nil
+}
+
 func normalizeFinishSummary(s model.FinishSummary) model.FinishSummary {
 	if s.SectionElapsedSeconds == nil {
 		s.SectionElapsedSeconds = map[string]int64{}
@@ -434,22 +511,28 @@ func normalizeFinishSummary(s model.FinishSummary) model.FinishSummary {
 	return s
 }
 
-// CreateShareLink mints a fresh read-only share token and stores its SHA-256 hash on the run.
+// CreateShareLink returns the existing active read-only share token or mints one if absent.
 func (s *Service) CreateShareLink(ctx context.Context, owner model.Owner, runID string) (string, error) {
+	return s.ensureShareLink(ctx, owner, runID, false)
+}
+
+// RotateShareLink mints a fresh read-only share token, replacing and invalidating any existing token.
+func (s *Service) RotateShareLink(ctx context.Context, owner model.Owner, runID string) (string, error) {
+	return s.ensureShareLink(ctx, owner, runID, true)
+}
+
+func (s *Service) ensureShareLink(ctx context.Context, owner model.Owner, runID string, rotate bool) (string, error) {
 	if !isValidOwner(owner) {
 		return "", fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	if err := requireNonEmpty("runId", runID); err != nil {
+	if err := validateTextField("runId", runID, maxIDLength, true); err != nil {
 		return "", err
 	}
 	token, err := auth.GenerateToken()
 	if err != nil {
 		return "", err
 	}
-	if err := s.repo.SetShareTokenHash(ctx, owner, strings.TrimSpace(runID), auth.HashToken(token), s.ServerTime()); err != nil {
-		return "", err
-	}
-	return token, nil
+	return s.repo.EnsureShareToken(ctx, owner, strings.TrimSpace(runID), token, auth.HashToken(token), rotate, s.ServerTime())
 }
 
 // CreateRunRealtimeGrant verifies owner access to runID and mints a listen-only realtime grant.
@@ -470,13 +553,19 @@ func (s *Service) CreateSharedRunRealtimeGrant(ctx context.Context, shareToken s
 	return s.publisher.CreateRunGrant(ctx, snap.Run.ID)
 }
 
-// DeleteRun removes a run and all dependent records in one transaction.
+// DeleteRun removes a run and all dependent records in one transaction and notifies realtime listeners.
 func (s *Service) DeleteRun(ctx context.Context, owner model.Owner, runID string) error {
 	if !isValidOwner(owner) {
 		return fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	if err := requireNonEmpty("runId", runID); err != nil {
+	if err := validateTextField("runId", runID, maxIDLength, true); err != nil {
 		return err
 	}
-	return s.repo.DeleteRun(ctx, owner, strings.TrimSpace(runID), s.ServerTime())
+	trimmedRunID := strings.TrimSpace(runID)
+	nextRev, err := s.repo.DeleteRun(ctx, owner, trimmedRunID, s.ServerTime())
+	if err != nil {
+		return err
+	}
+	s.publishRunChange(ctx, trimmedRunID, nextRev)
+	return nil
 }

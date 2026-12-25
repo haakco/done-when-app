@@ -1,8 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { FakeCustd, type FakeCustdOptions } from "../../e2e/fake-custd";
+import { recentItems } from "../lib/device";
 import { DoneWhenItemsClient } from "./items-client";
 import { toCounter } from "./mappers";
-import { createDoneWhenData, explainError, MODEL_EVENTS } from "./source";
+import {
+  createDoneWhenData,
+  explainError,
+  ForecastAfterSaveError,
+  MODEL_EVENTS,
+  PartialCreateError,
+} from "./source";
 
 const ORIGIN = "http://127.0.0.1:4173";
 const FORECAST = { method: "bayesian_linear_regression", forecastFrom: null } as const;
@@ -23,7 +30,7 @@ async function counterRead(items: DoneWhenItemsClient, token: string) {
   const story = await items.forecastStory(token);
   const run = await items.latestForecast(token).catch(() => null);
   if (read.status !== "modified" || story.status !== "modified") throw new Error("expected data");
-  return toCounter(read.data, story.data.observations ?? [], run?.status === "modified" ? run.data : null);
+  return toCounter(read.data, story.data.observations, run?.status === "modified" ? run.data : null);
 }
 
 const DRAFT = { name: "Pages", unit: "pages", startValue: 0, targetValue: 100, startedAt: "2026-11-01T00:00:00Z", deadline: null, history: [], expiresAfterSeconds: 604800 };
@@ -111,5 +118,88 @@ describe("Done When data over the Custd SDK", () => {
     const { data } = setUp();
     const created = await data.createDashboard({ entryRefs: [], expiresAfterSeconds: 604800 });
     await expect(data.addDashboardEntry(created.ownerToken, "not a link")).rejects.toThrow(/not a Done When link/);
+  });
+
+  it("keeps the newly created owner link saved in recent items and PartialCreateError when a follow-up step fails", async () => {
+    window.localStorage.clear();
+    const fake = new FakeCustd({ origin: ORIGIN });
+    const fetchFake: typeof fetch = (input, init) => {
+      const url = input instanceof Request ? input.url : input.toString();
+      if (url.endsWith("/forecast/runs")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ code: "unavailable", detail: "forecast engine down" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      const headers = Object.fromEntries(
+        Object.entries((init?.headers ?? {}) as Record<string, string>).map(([key, value]) => [key.toLowerCase(), value]),
+      );
+      const answer = fake.handle({
+        method: init?.method ?? "GET",
+        url,
+        headers,
+        body: (init?.body as string | null | undefined) ?? null,
+      });
+      return Promise.resolve(
+        new Response(answer.status === 204 || answer.status === 304 ? null : (answer.body ?? null), {
+          status: answer.status,
+          headers: answer.headers,
+        }),
+      );
+    };
+    const items = new DoneWhenItemsClient({ baseUrl: ORIGIN, fetch: fetchFake });
+    const data = createDoneWhenData(items);
+    const history = [10, 20, 30].map((value, day) => ({ measuredAt: `2026-11-0${day + 1}T00:00:00Z`, value }));
+
+    const err = await data.createCounter({ ...DRAFT, history }, FORECAST).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PartialCreateError);
+    const partial = err as PartialCreateError;
+    expect(partial.created.ownerToken).toBeTruthy();
+    expect(partial.step).toBe("forecast");
+    expect(recentItems().some((entry) => entry.itemUuid === partial.created.itemUuid && entry.role === "owner")).toBe(true);
+    expect(explainError(partial)).toMatch(/created.*forecast failed/i);
+  });
+
+  it("reports a saved measurement separately from a failed forecast", async () => {
+    const fake = new FakeCustd({ origin: ORIGIN });
+    let failForecast = false;
+    const fetchFake: typeof fetch = (input, init) => {
+      const url = input instanceof Request ? input.url : input.toString();
+      if (failForecast && url.endsWith("/forecast/runs")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ code: "unavailable", detail: "forecast engine down" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      const headers = Object.fromEntries(
+        Object.entries((init?.headers ?? {}) as Record<string, string>).map(([key, value]) => [key.toLowerCase(), value]),
+      );
+      const answer = fake.handle({
+        method: init?.method ?? "GET",
+        url,
+        headers,
+        body: (init?.body as string | null | undefined) ?? null,
+      });
+      return Promise.resolve(
+        new Response(answer.status === 204 || answer.status === 304 ? null : (answer.body ?? null), {
+          status: answer.status,
+          headers: answer.headers,
+        }),
+      );
+    };
+    const items = new DoneWhenItemsClient({ baseUrl: ORIGIN, fetch: fetchFake });
+    const data = createDoneWhenData(items);
+    const created = await data.createCounter(DRAFT, FORECAST);
+
+    failForecast = true;
+    const err = await data
+      .addMeasurements(created.ownerToken, [{ measuredAt: "2026-11-02T00:00:00Z", value: 10 }], FORECAST, 3)
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ForecastAfterSaveError);
+    expect(explainError(err)).toMatch(/^Saved measurement, forecast failed:/);
   });
 });

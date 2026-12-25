@@ -178,6 +178,9 @@ func insertKindDefaults(ctx context.Context, tx pgx.Tx, item ItemRecord, req Cre
 
 // GetItemByUUID returns a live dw_items row (expires_at > now).
 func (s *Store) GetItemByUUID(ctx context.Context, itemUUID string, now time.Time) (ItemRecord, error) {
+	if err := validateUUID(itemUUID, "item"); err != nil {
+		return ItemRecord{}, err
+	}
 	return s.scanItem(ctx, `
 		SELECT id, uuid::text, kind, owner_principal_id, name, revision, idle_expiry_seconds, created_at, updated_at, expires_at
 		FROM dw_items WHERE uuid = $1::uuid AND expires_at > $2
@@ -262,6 +265,9 @@ func (s *Store) ListLinks(ctx context.Context, itemID int64) ([]ItemLinkDTO, err
 
 // RotateLink replaces a link's token hash (and recoverable share_token for share role).
 func (s *Store) RotateLink(ctx context.Context, itemID int64, linkUUID string, now time.Time) (ItemLinkRotatedDTO, error) {
+	if err := validateUUID(linkUUID, "linkUuid"); err != nil {
+		return ItemLinkRotatedDTO{}, err
+	}
 	rawToken, err := GenerateToken()
 	if err != nil {
 		return ItemLinkRotatedDTO{}, err
@@ -292,6 +298,9 @@ func (s *Store) RotateLink(ctx context.Context, itemID int64, linkUUID string, n
 
 // DeleteLink removes a link belonging to itemID.
 func (s *Store) DeleteLink(ctx context.Context, itemID int64, linkUUID string, now time.Time) error {
+	if err := validateUUID(linkUUID, "linkUuid"); err != nil {
+		return err
+	}
 	tag, err := s.pool.Exec(ctx, `DELETE FROM dw_item_links WHERE item_id = $1 AND uuid = $2::uuid`, itemID, linkUUID)
 	if err != nil {
 		return fmt.Errorf("delete link: %w", err)
@@ -468,6 +477,9 @@ func (s *Store) AddCollectionEntry(ctx context.Context, collectionItemID, linkID
 
 // DeleteCollectionEntry removes an entry belonging to collectionItemID.
 func (s *Store) DeleteCollectionEntry(ctx context.Context, collectionItemID int64, entryUUID string, now time.Time) error {
+	if err := validateUUID(entryUUID, "entryUuid"); err != nil {
+		return err
+	}
 	tag, err := s.pool.Exec(ctx, `
 		DELETE FROM dw_link_collection_entries
 		WHERE collection_item_id = $1 AND uuid = $2::uuid
@@ -516,6 +528,9 @@ func (s *Store) ListCollectionEntries(ctx context.Context, collectionItemID int6
 
 // CollectionContainsItem checks whether itemUUID is a live entry of collectionItemID.
 func (s *Store) CollectionContainsItem(ctx context.Context, collectionItemID int64, itemUUID string, now time.Time) (ItemRecord, error) {
+	if err := validateUUID(itemUUID, "item"); err != nil {
+		return ItemRecord{}, err
+	}
 	var rec ItemRecord
 	err := s.pool.QueryRow(ctx, `
 		SELECT i.id, i.uuid::text, i.kind, i.owner_principal_id, i.name, i.revision, i.idle_expiry_seconds, i.created_at, i.updated_at, i.expires_at
@@ -544,6 +559,68 @@ func (s *Store) ExpireIdle(ctx context.Context, now time.Time) (int64, error) {
 		return 0, fmt.Errorf("expire idle items: %w", err)
 	}
 	return tag.RowsAffected(), nil
+}
+
+// PruneOldRuns deletes old forecast, plan-forecast, and model runs per item while always keeping
+// the newest run (rn = 1) and up to maxKeepPerItem runs newer than now-maxAge.
+func (s *Store) PruneOldRuns(ctx context.Context, now time.Time, maxKeepPerItem int, maxAge time.Duration) (PruneRunsResult, error) {
+	if maxKeepPerItem < 1 {
+		maxKeepPerItem = DefaultRetainRunsPerItem
+	}
+	if maxAge <= 0 {
+		maxAge = DefaultRunRetentionAge
+	}
+	cutoff := now.UTC().Add(-maxAge)
+
+	var res PruneRunsResult
+	tag, err := s.pool.Exec(ctx, `
+		DELETE FROM dw_measurement_forecast_runs
+		WHERE id IN (
+			SELECT id FROM (
+				SELECT id, created_at,
+				       ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY generated_at DESC, id DESC) AS rn
+				FROM dw_measurement_forecast_runs
+			) ranked
+			WHERE rn > 1 AND (rn > $2 OR created_at < $1)
+		)
+	`, cutoff, maxKeepPerItem)
+	if err != nil {
+		return res, fmt.Errorf("prune measurement forecast runs: %w", err)
+	}
+	res.ForecastRunsDeleted = tag.RowsAffected()
+
+	tag, err = s.pool.Exec(ctx, `
+		DELETE FROM dw_plan_forecast_runs
+		WHERE id IN (
+			SELECT id FROM (
+				SELECT id, created_at,
+				       ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY revision DESC, id DESC) AS rn
+				FROM dw_plan_forecast_runs
+			) ranked
+			WHERE rn > 1 AND (rn > $2 OR created_at < $1)
+		)
+	`, cutoff, maxKeepPerItem)
+	if err != nil {
+		return res, fmt.Errorf("prune plan forecast runs: %w", err)
+	}
+	res.PlanForecastRunsDeleted = tag.RowsAffected()
+
+	tag, err = s.pool.Exec(ctx, `
+		DELETE FROM dw_uncertainty_model_runs
+		WHERE id IN (
+			SELECT id FROM (
+				SELECT id, created_at,
+				       ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY created_at DESC, id DESC) AS rn
+				FROM dw_uncertainty_model_runs
+			) ranked
+			WHERE rn > 1 AND (rn > $2 OR created_at < $1)
+		)
+	`, cutoff, maxKeepPerItem)
+	if err != nil {
+		return res, fmt.Errorf("prune model runs: %w", err)
+	}
+	res.ModelRunsDeleted = tag.RowsAffected()
+	return res, nil
 }
 
 func (s *Store) touchItem(ctx context.Context, itemID int64, now time.Time) error {

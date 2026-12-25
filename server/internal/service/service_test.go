@@ -3,49 +3,71 @@ package service
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/haakco/done-when-app/server/internal/auth"
 	"github.com/haakco/done-when-app/server/internal/model"
 )
 
 type fakeRepo struct {
-	types     map[string]model.MeetingType
-	runs      map[string]model.MeetingRun
-	runOwners map[string]model.Owner
-	events    map[string][]model.TimingEvent
-	notes     map[string]model.RunNote
-	rollCall  map[string]model.RunRollCall
-	ratings   map[string][]model.RunRating
-	latest    map[string]*string
-	shares    map[string]string
+	types       map[string]model.MeetingType
+	runs        map[string]model.MeetingRun
+	runOwners   map[string]model.Owner
+	events      map[string][]model.TimingEvent
+	notes       map[string]model.RunNote
+	rollCall    map[string]model.RunRollCall
+	ratings     map[string][]model.RunRating
+	latest      map[string]*string
+	shares      map[string]string // tokenHash -> runID
+	shareTokens map[string]string // runID -> rawToken
+	shareHashes map[string]string // runID -> tokenHash
 }
 
 func newFakeRepo() *fakeRepo {
 	return &fakeRepo{
-		types:     map[string]model.MeetingType{},
-		runs:      map[string]model.MeetingRun{},
-		runOwners: map[string]model.Owner{},
-		events:    map[string][]model.TimingEvent{},
-		notes:     map[string]model.RunNote{},
-		rollCall:  map[string]model.RunRollCall{},
-		ratings:   map[string][]model.RunRating{},
-		latest:    map[string]*string{},
-		shares:    map[string]string{},
+		types:       map[string]model.MeetingType{},
+		runs:        map[string]model.MeetingRun{},
+		runOwners:   map[string]model.Owner{},
+		events:      map[string][]model.TimingEvent{},
+		notes:       map[string]model.RunNote{},
+		rollCall:    map[string]model.RunRollCall{},
+		ratings:     map[string][]model.RunRating{},
+		latest:      map[string]*string{},
+		shares:      map[string]string{},
+		shareTokens: map[string]string{},
+		shareHashes: map[string]string{},
 	}
 }
 
 func ownerKey(o model.Owner) string { return o.Kind + "|" + o.ID }
 
-func (f *fakeRepo) ListMeetingTypes(_ context.Context, o model.Owner) ([]model.MeetingTypeSummary, error) {
+func (f *fakeRepo) ListMeetingTypes(_ context.Context, o model.Owner, page model.PageParams) ([]model.MeetingTypeSummary, error) {
 	var out []model.MeetingTypeSummary
 	for k, mt := range f.types {
 		if len(k) > len(ownerKey(o)) && k[:len(ownerKey(o))+1] == ownerKey(o)+"|" && mt.DeletedAt == nil {
 			out = append(out, model.MeetingTypeSummary{ID: mt.ID, Title: mt.Title, ContentHash: mt.ContentHash, Version: mt.Version})
 		}
 	}
-	return out, nil
+	slices.SortFunc(out, func(a, b model.MeetingTypeSummary) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return slicePage(out, page), nil
+}
+
+func slicePage[T any](items []T, page model.PageParams) []T {
+	limit := page.Limit
+	if limit <= 0 {
+		limit = model.DefaultPageLimit
+	}
+	if page.Offset >= len(items) {
+		return []T{}
+	}
+	end := min(page.Offset+limit, len(items))
+	return items[page.Offset:end]
 }
 
 func (f *fakeRepo) GetMeetingType(_ context.Context, o model.Owner, id string) (model.MeetingType, error) {
@@ -170,6 +192,7 @@ func (f *fakeRepo) AppendEvents(_ context.Context, _ model.Owner, runID string, 
 		wrote = true
 	}
 	if wrote {
+		run.ActivePath = model.DeriveActivePath(f.events[runID])
 		run.ChangeSeq++
 		f.runs[runID] = run
 	}
@@ -184,11 +207,12 @@ func (f *fakeRepo) UpsertNote(_ context.Context, _ model.Owner, p UpsertNotePara
 	if run.CompletedAt != nil {
 		return model.RunNote{}, 0, model.ErrRunFinished
 	}
-	if prev, found := f.notes[p.ID]; found && p.Revision <= prev.Revision {
+	key := p.RunID + "|" + p.ID
+	if prev, found := f.notes[key]; found && p.Revision <= prev.Revision {
 		return prev, run.ChangeSeq, nil
 	}
 	note := model.RunNote{ID: p.ID, RunID: p.RunID, Path: p.Path, Kind: p.Kind, Body: p.Body, Revision: p.Revision, CreatedAt: p.Now, UpdatedAt: p.Now}
-	f.notes[p.ID] = note
+	f.notes[key] = note
 	run.ChangeSeq++
 	f.runs[p.RunID] = run
 	return note, run.ChangeSeq, nil
@@ -248,37 +272,99 @@ func (f *fakeRepo) FinishRun(_ context.Context, _ model.Owner, p FinishRunParams
 	return run, true, nil
 }
 
-func (f *fakeRepo) SetShareTokenHash(_ context.Context, _ model.Owner, runID, hash string, _ time.Time) error {
+func (f *fakeRepo) EnsureShareToken(_ context.Context, o model.Owner, runID, token, hash string, rotate bool, _ time.Time) (string, error) {
+	if _, ok := f.runs[runID]; !ok || f.runOwners[runID] != o {
+		return "", model.ErrNotFound
+	}
+	if !rotate {
+		if existing, ok := f.shareTokens[runID]; ok && existing != "" {
+			return existing, nil
+		}
+	}
+	if oldHash, ok := f.shareHashes[runID]; ok {
+		delete(f.shares, oldHash)
+	}
 	f.shares[hash] = runID
-	return nil
+	f.shareTokens[runID] = token
+	f.shareHashes[runID] = hash
+	return token, nil
 }
 
-func (f *fakeRepo) DeleteRun(_ context.Context, o model.Owner, runID string, _ time.Time) error {
-	if _, ok := f.runs[runID]; !ok {
-		return model.ErrNotFound
+func (f *fakeRepo) DeleteRun(_ context.Context, o model.Owner, runID string, _ time.Time) (int64, error) {
+	run, ok := f.runs[runID]
+	if !ok || f.runOwners[runID] != o {
+		return 0, model.ErrNotFound
 	}
+	nextRev := run.ChangeSeq + 1
 	delete(f.runs, runID)
 	delete(f.events, runID)
 	if l := f.latest[ownerKey(o)]; l != nil && *l == runID {
 		f.latest[ownerKey(o)] = nil
 	}
 	delete(f.runOwners, runID)
-	return nil
+	return nextRev, nil
 }
 
-func (f *fakeRepo) LoadLibraryData(_ context.Context, o model.Owner) (LibraryData, error) {
+func (f *fakeRepo) LoadLibraryData(_ context.Context, o model.Owner, page model.PageParams) (LibraryData, error) {
 	data := LibraryData{LatestRunID: f.latest[ownerKey(o)]}
-	for _, mt := range f.types {
-		data.Types = append(data.Types, mt)
+	if data.LatestRunID != nil {
+		if cur, ok := f.runs[*data.LatestRunID]; ok && f.runOwners[cur.ID] == o {
+			copied := cur
+			data.CurrentRun = &copied
+		}
 	}
-	for _, run := range f.runs {
-		data.Runs = append(data.Runs, run)
+	prefix := ownerKey(o) + "|"
+	var types []model.MeetingType
+	for k, mt := range f.types {
+		if strings.HasPrefix(k, prefix) {
+			types = append(types, mt)
+		}
 	}
+	slices.SortFunc(types, func(a, b model.MeetingType) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	data.Types = slicePage(types, page)
+
+	var unfinished, completed []model.MeetingRun
+	for id, run := range f.runs {
+		if f.runOwners[id] != o {
+			continue
+		}
+		if run.CompletedAt == nil {
+			unfinished = append(unfinished, run)
+		} else {
+			completed = append(completed, run)
+		}
+	}
+	slices.SortFunc(unfinished, func(a, b model.MeetingRun) int {
+		return b.StartedAt.Compare(a.StartedAt)
+	})
+	slices.SortFunc(completed, func(a, b model.MeetingRun) int {
+		return b.CompletedAt.Compare(*a.CompletedAt)
+	})
+	data.Runs = append(slicePage(unfinished, page), slicePage(completed, page)...)
 	return data, nil
 }
 
-func (f *fakeRepo) ClaimOwnerLink(_ context.Context, _, _ model.Owner, _ time.Time) (model.ClaimResult, error) {
-	return model.ClaimResult{}, nil
+func (f *fakeRepo) ClaimOwnerLink(_ context.Context, linkOwner, accountOwner model.Owner, now time.Time) (ClaimOutcome, error) {
+	var outcome ClaimOutcome
+	for id, run := range f.runs {
+		if f.runOwners[id] != linkOwner {
+			continue
+		}
+		f.runOwners[id] = accountOwner
+		run.ChangeSeq++
+		run.UpdatedAt = now
+		f.runs[id] = run
+		outcome.Result.MovedRuns++
+		if run.CompletedAt == nil {
+			outcome.ActiveRuns = append(outcome.ActiveRuns, ClaimedRunChange{
+				RunID:     id,
+				ChangeSeq: run.ChangeSeq,
+			})
+		}
+	}
+	return outcome, nil
 }
 
 func TestServiceInvariants(t *testing.T) {
@@ -390,7 +476,7 @@ func TestServiceInvariants(t *testing.T) {
 	}
 
 	// Invariant 10 & 11: Library returns serverTime, grouping, and averages.
-	lib, err := svc.GetLibrary(ctx, owner)
+	lib, err := svc.GetLibrary(ctx, owner, model.PageParams{})
 	if err != nil {
 		t.Fatalf("get library: %v", err)
 	}
@@ -405,7 +491,7 @@ func TestServiceInvariants(t *testing.T) {
 	if err := svc.DeleteRun(ctx, owner, run.ID); err != nil {
 		t.Fatalf("delete run: %v", err)
 	}
-	libAfter, err := svc.GetLibrary(ctx, owner)
+	libAfter, err := svc.GetLibrary(ctx, owner, model.PageParams{})
 	if err != nil || libAfter.LatestRunID != nil || libAfter.Current != nil {
 		t.Fatalf("expected nil latest run after delete: %+v err=%v", libAfter, err)
 	}
@@ -421,15 +507,31 @@ type recordingPublisher struct {
 	changes    []publishedChange
 	grantCalls []string
 	pubErr     error
+	blockCh    <-chan struct{}
 	grantResp  model.RealtimeGrant
 	grantErr   error
 }
 
-func (p *recordingPublisher) PublishRunChange(_ context.Context, runID string, revision int64) error {
+func (p *recordingPublisher) PublishRunChange(ctx context.Context, runID string, revision int64) error {
+	if p.blockCh != nil {
+		select {
+		case <-p.blockCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.changes = append(p.changes, publishedChange{runID: runID, revision: revision})
 	return p.pubErr
+}
+
+func (p *recordingPublisher) snapshotChanges() []publishedChange {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]publishedChange, len(p.changes))
+	copy(out, p.changes)
+	return out
 }
 
 func (p *recordingPublisher) CreateRunGrant(_ context.Context, runID string) (model.RealtimeGrant, error) {
@@ -496,17 +598,19 @@ func TestRealtimePublishAllWritesAndStrictRevisions(t *testing.T) {
 	owner := model.Owner{Kind: model.OwnerKindAccount, ID: "https://issuer|owner-a"}
 
 	exerciseAllRunWrites(t, svc, owner, clock, "run-rt-1")
+	svc.WaitPendingPublishes()
 
-	if len(pub.changes) != 7 {
-		t.Fatalf("published %d changes, want 7 (repeat finish must not publish): %+v", len(pub.changes), pub.changes)
+	changes := pub.snapshotChanges()
+	if len(changes) != 7 {
+		t.Fatalf("published %d changes, want 7 (repeat finish must not publish): %+v", len(changes), changes)
 	}
 	var prev int64
-	for i, ch := range pub.changes {
+	for i, ch := range changes {
 		if ch.runID != "run-rt-1" {
 			t.Fatalf("change[%d].runID = %q, want run-rt-1", i, ch.runID)
 		}
 		if ch.revision <= prev {
-			t.Fatalf("change[%d].revision = %d, want strictly > %d (%+v)", i, ch.revision, prev, pub.changes)
+			t.Fatalf("change[%d].revision = %d, want strictly > %d (%+v)", i, ch.revision, prev, changes)
 		}
 		prev = ch.revision
 	}
@@ -520,6 +624,7 @@ func TestRealtimePublishFailureDoesNotFailWrites(t *testing.T) {
 	owner := model.Owner{Kind: model.OwnerKindAccount, ID: "https://issuer|owner-a"}
 
 	exerciseAllRunWrites(t, svc, owner, clock, "run-rt-fail")
+	svc.WaitPendingPublishes()
 
 	snap, err := svc.GetRun(t.Context(), owner, "run-rt-fail", 0)
 	if err != nil {
@@ -528,8 +633,179 @@ func TestRealtimePublishFailureDoesNotFailWrites(t *testing.T) {
 	if snap.Run.CompletedAt == nil || snap.Run.ChangeSeq != 7 {
 		t.Fatalf("expected all writes persisted despite publish errors: %+v", snap.Run)
 	}
-	if len(pub.changes) != 7 {
-		t.Fatalf("expected 7 publish attempts, got %d", len(pub.changes))
+	if got := len(pub.snapshotChanges()); got != 7 {
+		t.Fatalf("expected 7 publish attempts, got %d", got)
+	}
+}
+
+func TestRealtimePublishOnDeleteAndClaimNonBlocking(t *testing.T) {
+	clock := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+	repo := newFakeRepo()
+	gate := make(chan struct{})
+	pub := &recordingPublisher{blockCh: gate, pubErr: errors.New("realtime offline")}
+	svc := New(repo, func() time.Time { return clock }, WithPublisher(pub))
+	ctx := t.Context()
+
+	rawLinkToken, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatalf("generate link token: %v", err)
+	}
+	linkOwner, err := auth.ParseOwnerToken(rawLinkToken)
+	if err != nil {
+		t.Fatalf("parse link token: %v", err)
+	}
+	acctOwner := model.Owner{Kind: model.OwnerKindAccount, ID: "https://issuer|claim-user"}
+
+	// Create an active run and a completed run under linkOwner.
+	if _, _, err := svc.CreateRun(ctx, linkOwner, CreateRunInput{
+		ID: "run-active", TemplateID: "standup", ResolvedTemplateYAML: "title: Standup\n",
+		StartedAt: clock, DurationMinutes: 15, InitialEventID: "e-act", InitialPath: "open/a",
+	}); err != nil {
+		t.Fatalf("create active run: %v", err)
+	}
+	if _, _, err := svc.CreateRun(ctx, linkOwner, CreateRunInput{
+		ID: "run-done", TemplateID: "standup", ResolvedTemplateYAML: "title: Standup\n",
+		StartedAt: clock, DurationMinutes: 15, InitialEventID: "e-done", InitialPath: "open/a",
+	}); err != nil {
+		t.Fatalf("create done run: %v", err)
+	}
+	if _, _, err := svc.FinishRun(ctx, linkOwner, FinishRunInput{RunID: "run-done"}); err != nil {
+		t.Fatalf("finish done run: %v", err)
+	}
+
+	// ClaimOwnerLink MUST return immediately even while publisher is blocked, and succeed despite publish error.
+	claimStart := time.Now()
+	claimRes, err := svc.ClaimOwnerLink(ctx, rawLinkToken, acctOwner)
+	if err != nil {
+		t.Fatalf("ClaimOwnerLink failed: %v", err)
+	}
+	if time.Since(claimStart) > 200*time.Millisecond {
+		t.Fatalf("ClaimOwnerLink blocked on publisher (%v)", time.Since(claimStart))
+	}
+	if claimRes.MovedRuns != 2 {
+		t.Fatalf("expected 2 moved runs, got %+v", claimRes)
+	}
+
+	// DeleteRun MUST also return immediately while publisher is blocked and succeed despite publish error.
+	delStart := time.Now()
+	if err := svc.DeleteRun(ctx, acctOwner, "run-active"); err != nil {
+		t.Fatalf("DeleteRun failed: %v", err)
+	}
+	if time.Since(delStart) > 200*time.Millisecond {
+		t.Fatalf("DeleteRun blocked on publisher (%v)", time.Since(delStart))
+	}
+
+	// Unblock publisher and verify both claim (for active run only) and delete published strictly higher revisions.
+	close(gate)
+	svc.WaitPendingPublishes()
+
+	changes := pub.snapshotChanges()
+	var activeRevs []int64
+	var doneClaimed bool
+	for _, ch := range changes {
+		if ch.runID == "run-active" {
+			activeRevs = append(activeRevs, ch.revision)
+		}
+		if ch.runID == "run-done" && ch.revision > 2 {
+			doneClaimed = true
+		}
+	}
+	// Expect revisions for run-active: CreateRun (1), ClaimOwnerLink (2), DeleteRun (3).
+	wantActive := []int64{1, 2, 3}
+	if !slices.Equal(activeRevs, wantActive) {
+		t.Fatalf("run-active published revisions = %v, want %v (all=%+v)", activeRevs, wantActive, changes)
+	}
+	if doneClaimed {
+		t.Fatalf("completed run should not publish on claim: %+v", changes)
+	}
+}
+
+func TestShareLinkReuseAndRotateService(t *testing.T) {
+	clock := time.Date(2026, 12, 25, 15, 0, 0, 0, time.UTC)
+	repo := newFakeRepo()
+	svc := New(repo, func() time.Time { return clock })
+	owner := model.Owner{Kind: model.OwnerKindAccount, ID: "https://issuer|share-svc"}
+	ctx := t.Context()
+
+	if _, _, err := svc.CreateRun(ctx, owner, CreateRunInput{
+		ID: "run-sh", TemplateID: "t1", ResolvedTemplateYAML: "title: T1\n",
+		StartedAt: clock, DurationMinutes: 15, InitialEventID: "e1", InitialPath: "open/a",
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	tok1, err := svc.CreateShareLink(ctx, owner, "run-sh")
+	if err != nil || tok1 == "" {
+		t.Fatalf("first CreateShareLink: %q err=%v", tok1, err)
+	}
+	tok2, err := svc.CreateShareLink(ctx, owner, "run-sh")
+	if err != nil || tok2 != tok1 {
+		t.Fatalf("second CreateShareLink = %q, want %q err=%v", tok2, tok1, err)
+	}
+	rot, err := svc.RotateShareLink(ctx, owner, "run-sh")
+	if err != nil || rot == "" || rot == tok1 {
+		t.Fatalf("RotateShareLink = %q (old=%q) err=%v", rot, tok1, err)
+	}
+	if _, err := svc.GetRunByShareToken(ctx, tok1, 0); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("old token after rotate err = %v, want ErrNotFound", err)
+	}
+	if snap, err := svc.GetRunByShareToken(ctx, rot, 0); err != nil || snap.Run.ID != "run-sh" {
+		t.Fatalf("new rotated token lookup: %+v err=%v", snap, err)
+	}
+}
+
+func TestLibraryPagingAndValidationService(t *testing.T) {
+	clock := time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC)
+	repo := newFakeRepo()
+	svc := New(repo, func() time.Time { return clock })
+	owner := model.Owner{Kind: model.OwnerKindAccount, ID: "https://issuer|page-svc"}
+	ctx := t.Context()
+
+	for i := range 4 {
+		id := "type-" + string(rune('a'+i))
+		if _, err := svc.SaveMeetingType(ctx, owner, SaveMeetingTypeInput{
+			ID: id, YAMLContent: "title: " + id + "\n",
+		}); err != nil {
+			t.Fatalf("SaveMeetingType %s: %v", id, err)
+		}
+	}
+
+	// Default omits limit/offset -> returns all 4 types.
+	all, err := svc.ListMeetingTypes(ctx, owner, model.PageParams{})
+	if err != nil || len(all) != 4 {
+		t.Fatalf("default ListMeetingTypes len=%d err=%v", len(all), err)
+	}
+	// Bounded page limit=2 offset=1 -> type-b, type-c.
+	paged, err := svc.ListMeetingTypes(ctx, owner, model.PageParams{Limit: 2, Offset: 1})
+	if err != nil || len(paged) != 2 || paged[0].ID != "type-b" || paged[1].ID != "type-c" {
+		t.Fatalf("paged ListMeetingTypes = %+v err=%v", paged, err)
+	}
+	// Invalid limits/offsets -> ErrInvalidInput.
+	for _, bad := range []model.PageParams{
+		{Limit: -1},
+		{Limit: model.MaxPageLimit + 1},
+		{Limit: 10, Offset: -1},
+	} {
+		if _, err := svc.ListMeetingTypes(ctx, owner, bad); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("ListMeetingTypes(%+v) err = %v, want ErrInvalidInput", bad, err)
+		}
+		if _, err := svc.GetLibrary(ctx, owner, bad); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("GetLibrary(%+v) err = %v, want ErrInvalidInput", bad, err)
+		}
+	}
+
+	// Bad input validation checks (F23).
+	if _, err := svc.SaveMeetingType(ctx, owner, SaveMeetingTypeInput{ID: "bad", YAMLContent: "title: [broken"}); !errors.Is(err, model.ErrInvalidInput) {
+		t.Fatalf("bad YAML err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.SaveMeetingType(ctx, owner, SaveMeetingTypeInput{ID: "nul\x00id", YAMLContent: "title: Ok\n"}); !errors.Is(err, model.ErrInvalidInput) {
+		t.Fatalf("NUL id err = %v, want ErrInvalidInput", err)
+	}
+	if _, _, err := svc.CreateRun(ctx, owner, CreateRunInput{
+		ID: "ov", TemplateID: "type-a", ResolvedTemplateYAML: "title: Ok\n",
+		StartedAt: clock, DurationMinutes: 99999999, InitialEventID: "e1", InitialPath: "s/a",
+	}); !errors.Is(err, model.ErrInvalidInput) {
+		t.Fatalf("overflow duration err = %v, want ErrInvalidInput", err)
 	}
 }
 

@@ -123,7 +123,7 @@ function ModelResults({ model, run, outputs }: { model: Model; run: AppModelRun 
     );
   }
   const currentVersion = run.versionNumber === model.latestVersion;
-  const results = (run.quantities ?? []).filter((result) => !currentVersion || outputs.length === 0 || outputs.includes(result.name));
+  const results = run.quantities.filter((result) => !currentVersion || outputs.length === 0 || outputs.includes(result.name));
   const mainResult = results.find((result) => result.name === run.sensitivityOutput) ?? results[0];
   const units = new Map((currentVersion ? model.version?.quantities ?? [] : []).map((quantity) => [quantity.name, quantity.unit ?? ""]));
   return (
@@ -145,7 +145,7 @@ function ModelResults({ model, run, outputs }: { model: Model; run: AppModelRun 
           );
         })}
       </div>
-      {run.boundInputs?.length ? (
+      {run.boundInputs.length > 0 ? (
         <details className="more section">
           <summary>Linked inputs used in this run</summary>
           <div className="more__body">

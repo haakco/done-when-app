@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { type ChangeEvent, type SubmitEvent, useEffect, useMemo, useState } from "react";
+import { type ChangeEvent, useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { ActionsListModal } from "../components/desktop/ActionsListModal";
 import {
@@ -13,9 +13,11 @@ import {
   type DesktopBridge,
   type DesktopSessionInfo,
 } from "../components/desktop/desktop-bridge";
+import { QuickCreateMeetingForm } from "../components/hud/QuickCreateMeetingForm";
+import { WithMeetingClient } from "../components/hud/use-meeting-session-client";
 import { createClientId } from "../components/hud/hud-helpers";
 import {
-  createBrowserMeetingClient,
+  MeetingHudApiClient,
   getOrMintOwnerToken,
   loadStoredOwnerToken,
   meetingQueryKeys,
@@ -33,10 +35,6 @@ import {
 } from "../lib/meeting-hud-core";
 import "../styles/meeting-paper.css";
 
-interface EditableBlock extends QuickMeetingBlock {
-  readonly key: string;
-}
-
 const DEFAULT_STARTER_YAML = `title: New Meeting
 durationMinutes: 30
 sections:
@@ -50,13 +48,6 @@ sections:
     title: Wrap-up
     weight: 1
 `;
-
-function createBlockKey(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return `block-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
 
 function formatDateTime(iso: string): string {
   const ms = Date.parse(iso);
@@ -72,135 +63,6 @@ function formatDateTime(iso: string): string {
 function formatSeconds(seconds: number | undefined): string {
   if (seconds === undefined || !Number.isFinite(seconds)) return "—";
   return fmtMs(Math.max(0, seconds) * 1000);
-}
-
-function initialBlocks(): EditableBlock[] {
-  return [
-    { key: "block-open", title: "Opening", minutes: 5 },
-    { key: "block-main", title: "Main topic", minutes: 15 },
-    { key: "block-wrap", title: "Wrap-up", minutes: 5 },
-  ];
-}
-
-interface QuickCreateFormProps {
-  readonly isPending: boolean;
-  readonly error: string | null;
-  readonly onSubmit: (title: string, blocks: readonly QuickMeetingBlock[]) => Promise<void>;
-}
-
-function QuickCreateForm({ isPending, error, onSubmit }: QuickCreateFormProps) {
-  const [title, setTitle] = useState("");
-  const [blocks, setBlocks] = useState<EditableBlock[]>(() => initialBlocks());
-  const [validationError, setValidationError] = useState<string | null>(null);
-
-  const totalMinutes = blocks.reduce(
-    (sum, block) => sum + (Number.isFinite(block.minutes) ? Math.max(0, Math.round(block.minutes)) : 0),
-    0,
-  );
-
-  function updateBlock(key: string, patch: Partial<QuickMeetingBlock>): void {
-    setBlocks((prev) =>
-      prev.map((block) => (block.key === key ? { ...block, ...patch } : block)),
-    );
-  }
-
-  function removeBlock(key: string): void {
-    setBlocks((prev) => (prev.length <= 1 ? prev : prev.filter((block) => block.key !== key)));
-  }
-
-  function addBlock(): void {
-    setBlocks((prev) => [...prev, { key: createBlockKey(), title: "", minutes: 5 }]);
-  }
-
-  function handleSubmit(event: SubmitEvent<HTMLFormElement>): void {
-    event.preventDefault();
-    const trimmedTitle = title.trim();
-    if (!trimmedTitle) {
-      setValidationError("Enter a meeting title before creating it.");
-      return;
-    }
-    const cleanBlocks = blocks.map((block, index) => ({
-      title: block.title.trim() || `Block ${index + 1}`,
-      minutes: Number.isFinite(block.minutes) && block.minutes > 0 ? Math.round(block.minutes) : 1,
-    }));
-    setValidationError(null);
-    void onSubmit(trimmedTitle, cleanBlocks);
-  }
-
-  const displayError = validationError ?? error;
-
-  return (
-    <form className="form" onSubmit={handleSubmit} noValidate>
-      <div className="field">
-        <label htmlFor="quick-meeting-title">Meeting title</label>
-        <input
-          id="quick-meeting-title"
-          type="text"
-          value={title}
-          onChange={(e) => { setTitle(e.target.value); }}
-          placeholder="Weekly sync"
-          aria-invalid={validationError ? "true" : undefined}
-          aria-describedby={displayError ? "quick-create-error" : undefined}
-        />
-      </div>
-
-      <div className="meeting-quick-blocks">
-        {blocks.map((block, index) => (
-          <div className="meeting-quick-block" key={block.key}>
-            <div className="field">
-              <label htmlFor={`quick-block-title-${block.key}`}>Block {index + 1} title</label>
-              <input
-                id={`quick-block-title-${block.key}`}
-                type="text"
-                value={block.title}
-                onChange={(e) => { updateBlock(block.key, { title: e.target.value }); }}
-                placeholder={`Block ${index + 1}`}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor={`quick-block-min-${block.key}`}>Minutes</label>
-              <input
-                id={`quick-block-min-${block.key}`}
-                type="number"
-                min={1}
-                step={1}
-                className="numeric"
-                value={block.minutes}
-                onChange={(e) => {
-                  const parsed = Number.parseInt(e.target.value, 10);
-                  updateBlock(block.key, { minutes: Number.isNaN(parsed) ? 0 : parsed });
-                }}
-              />
-            </div>
-            <button
-              type="button"
-              className="button button--quiet"
-              onClick={() => { removeBlock(block.key); }}
-              disabled={blocks.length <= 1}
-              aria-label={`Remove block ${index + 1}`}
-            >
-              Remove
-            </button>
-          </div>
-        ))}
-      </div>
-
-      <div className="button-row">
-        <button type="button" className="button" onClick={addBlock}>
-          Add block
-        </button>
-        <button type="submit" className="button button--primary" disabled={isPending}>
-          {isPending ? "Creating…" : `Create meeting (${totalMinutes > 0 ? totalMinutes : 15} min)`}
-        </button>
-      </div>
-
-      {displayError ? (
-        <p id="quick-create-error" className="field__error" role="alert">
-          {displayError}
-        </p>
-      ) : null}
-    </form>
-  );
 }
 
 interface TypeCardProps {
@@ -268,14 +130,18 @@ function RunRow({
 
 export interface MeetingLibraryPageProps {
   readonly desktopBridge?: DesktopBridge | null;
+  readonly client?: MeetingHudApiClient;
 }
 
-export function MeetingLibraryPage({
+function MeetingLibraryPageContent({
+  client,
   desktopBridge: providedDesktopBridge,
-}: MeetingLibraryPageProps = {}) {
+}: {
+  readonly client: MeetingHudApiClient;
+  readonly desktopBridge?: DesktopBridge | null | undefined;
+}) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const client = useMemo(() => createBrowserMeetingClient(), []);
   const desktopBridge = useMemo<DesktopBridge | null>(() => {
     if (providedDesktopBridge !== undefined) return providedDesktopBridge;
     return isTauriDesktop() ? createDesktopBridge() : null;
@@ -322,7 +188,7 @@ export function MeetingLibraryPage({
 
   useEffect(() => {
     let active = true;
-    if (loadStoredOwnerToken()) return undefined;
+    if (client.hasBearerAuth() || loadStoredOwnerToken()) return undefined;
     void getOrMintOwnerToken(client)
       .then(() => {
         if (!active) return;
@@ -340,7 +206,7 @@ export function MeetingLibraryPage({
   }, [client, queryClient]);
 
   async function saveAndOpenType(title: string, yamlContent: string): Promise<void> {
-    if (!client.getOwnerToken()) {
+    if (!client.hasBearerAuth() && !client.getOwnerToken()) {
       await getOrMintOwnerToken(client);
     }
     const id = crypto.randomUUID();
@@ -709,8 +575,10 @@ export function MeetingLibraryPage({
         <p className="meeting-paper__subtitle">
           Add a title and timed blocks to build a reusable agenda right away.
         </p>
-        <QuickCreateForm
-          isPending={saveType.isPending}
+        <QuickCreateMeetingForm
+          titleLabel="Meeting title"
+          titlePlaceholder="Weekly sync"
+          isSubmitting={saveType.isPending}
           error={quickError}
           onSubmit={handleQuickCreate}
         />
@@ -783,6 +651,22 @@ export function MeetingLibraryPage({
         />
       ) : null}
     </div>
+  );
+}
+
+export function MeetingLibraryPage({
+  desktopBridge,
+  client: providedClient,
+}: MeetingLibraryPageProps = {}) {
+  return (
+    <WithMeetingClient client={providedClient}>
+      {(client) => (
+        <MeetingLibraryPageContent
+          client={client}
+          desktopBridge={desktopBridge}
+        />
+      )}
+    </WithMeetingClient>
   );
 }
 

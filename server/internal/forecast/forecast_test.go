@@ -367,75 +367,6 @@ func TestRunValidationErrors(t *testing.T) {
 	}
 }
 
-func TestBuildStoryOrderingAndActual(t *testing.T) {
-	t0 := baseTime()
-	obs := linearObs(t0, 8, 10, 0)
-	// Supply unsorted input to verify BuildStory orders chronologically.
-	shuffled := []Observation{obs[5], obs[0], obs[3], obs[7], obs[2], obs[1], obs[6], obs[4]}
-	completedAt := t0.AddDate(0, 0, 10)
-
-	story := BuildStory(StoryInput{
-		Method:       MethodBayesianLinear,
-		CompletedAt:  &completedAt,
-		Observations: shuffled,
-		Target:       Target{UUID: "t1", Value: 100, Direction: DirectionIncrease},
-		Seed:         55,
-		Simulations:  300,
-	})
-	wantPoints := 8 - (MinObservations - 1)
-	if len(story.Points) != wantPoints {
-		t.Fatalf("points len = %d, want %d", len(story.Points), wantPoints)
-	}
-	for i := 1; i < len(story.Points); i++ {
-		if !story.Points[i].ObservedAt.After(story.Points[i-1].ObservedAt) {
-			t.Fatalf("story points not strictly ordered at %d", i)
-		}
-		if story.Points[i].Actual == nil || !story.Points[i].Actual.Equal(completedAt) {
-			t.Fatalf("story point %d missing actual completion", i)
-		}
-	}
-	if story.Summary.PointCount != wantPoints {
-		t.Fatalf("summary pointCount = %d, want %d", story.Summary.PointCount, wantPoints)
-	}
-	if !story.Summary.Converged {
-		t.Fatalf("expected completed story to be marked converged")
-	}
-	if story.Summary.ErrorDays == nil || math.Abs(*story.Summary.ErrorDays) > 0.5 {
-		t.Fatalf("errorDays = %v, want near 0", story.Summary.ErrorDays)
-	}
-}
-
-func TestBuildStorySparseAndMaxPoints(t *testing.T) {
-	t0 := baseTime()
-	sparse := BuildStory(StoryInput{
-		Observations: linearObs(t0, 2, 10, 0),
-		Target:       Target{UUID: "t1", Value: 50},
-	})
-	if len(sparse.Points) != 0 {
-		t.Fatalf("expected 0 points for sparse story, got %d", len(sparse.Points))
-	}
-	if !hasWarning(sparse.Warnings, WarningSparseData) {
-		t.Fatalf("expected sparse warning, got %+v", sparse.Warnings)
-	}
-
-	capped := BuildStory(StoryInput{
-		Observations: linearObs(t0, 20, 5, 0),
-		Target:       Target{UUID: "t1", Value: 200},
-		MaxPoints:    5,
-		Simulations:  100,
-		Seed:         11,
-	})
-	if len(capped.Points) != 5 {
-		t.Fatalf("capped points len = %d, want 5", len(capped.Points))
-	}
-	if capped.Points[0].ObservationCount != MinObservations {
-		t.Fatalf("first point count = %d, want %d", capped.Points[0].ObservationCount, MinObservations)
-	}
-	if capped.Points[4].ObservationCount != 20 {
-		t.Fatalf("last point count = %d, want 20", capped.Points[4].ObservationCount)
-	}
-}
-
 func TestRunPlanForecastParallelVsSequentialAndOptional(t *testing.T) {
 	t0 := baseTime()
 	deadline := t0.AddDate(0, 0, 12)
@@ -625,6 +556,34 @@ func TestRunPlanForecastGraphErrors(t *testing.T) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestRunBoundsObservationCount(t *testing.T) {
+	t0 := baseTime()
+	total := MaxObservations + 250
+	obs := make([]Observation, total)
+	for i := range total {
+		obs[i] = Observation{
+			ObservedAt: t0.Add(time.Duration(i) * time.Hour),
+			Value:      float64(i),
+		}
+	}
+	res, err := Run(ProjectInput{
+		Method:       MethodBootstrapRate,
+		Observations: obs,
+		Target:       Target{UUID: "t1", Value: float64(total + 100), Direction: DirectionIncrease},
+		Seed:         42,
+		Simulations:  100,
+	})
+	if err != nil {
+		t.Fatalf("Run with %d observations failed: %v", total, err)
+	}
+	if res.InputCount != MaxObservations {
+		t.Fatalf("inputCount = %d, want %d", res.InputCount, MaxObservations)
+	}
+	if !hasWarning(res.Warnings, WarningObservationsTruncated) {
+		t.Fatalf("expected %s warning, got %+v", WarningObservationsTruncated, res.Warnings)
 	}
 }
 

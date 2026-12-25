@@ -2,9 +2,14 @@
 // If-None-Match / ETag, paused in hidden tabs) mapped to the shapes the pages render. Several
 // reads of one item combine into one freshness state.
 
-import type { AppItemError, AppItemRead, AppModelRun } from "@haakco/custd-sdk/browser";
+import {
+  APP_ITEM_ERROR_CODES,
+  type AppItemError,
+  type AppItemRead,
+  type AppModelRun,
+} from "@haakco/custd-sdk/browser";
 import { useMemo, useSyncExternalStore } from "react";
-import { useDoneWhenItemsClient } from "./index";
+import { useDoneWhen } from "./index";
 import {
   LIVE_STATUSES,
   type DoneWhenItemsClient,
@@ -32,12 +37,130 @@ type Options = {
   intervalMs?: number | undefined;
   maxBackoffMs?: number | undefined;
   client?: DoneWhenItemsClient | undefined;
+  refreshAuth?: (() => Promise<boolean>) | undefined;
 };
 
 const IDLE_STATE: { status: typeof LIVE_IDLE } = { status: LIVE_IDLE };
 const LOADING_STATE: LiveResultState<never> = { status: LIVE_STATUSES.loading };
 const noSubscription = () => () => {};
 const noRefresh = () => {};
+
+function isAuth401Error(error: AppItemError): boolean {
+  return error.status === 401 || error.code === APP_ITEM_ERROR_CODES.userRefused;
+}
+
+/**
+ * Wraps a LiveWatch so that on a 401/user_refused response it attempts a single token refresh
+ * and immediately retries before surfacing a stopped error state.
+ */
+function withAuthRefreshOn401<T>(
+  inner: LiveWatch<T>,
+  refreshAuth: () => Promise<boolean>,
+): LiveWatch<T> {
+  let attemptedForCurrentFailure = false;
+  let refreshing = false;
+  let cachedInnerState: LiveResultState<T> | null = null;
+  let cachedExposedState: LiveResultState<T> = inner.getState();
+  const listeners = new Set<() => void>();
+
+  function computeExposed(raw: LiveResultState<T>): LiveResultState<T> {
+    if (
+      refreshing &&
+      raw.status === LIVE_STATUSES.error &&
+      isAuth401Error(raw.error)
+    ) {
+      if ("data" in raw && raw.data !== undefined) {
+        return {
+          status: LIVE_STATUSES.stale,
+          data: raw.data,
+          error: raw.error,
+          lastUpdatedAt: raw.lastUpdatedAt ?? new Date(),
+        };
+      }
+      return LOADING_STATE;
+    }
+    return raw;
+  }
+
+  function updateCached(): void {
+    const raw = inner.getState();
+    const next = computeExposed(raw);
+    cachedInnerState = raw;
+    cachedExposedState = next;
+  }
+
+  function notify(): void {
+    updateCached();
+    for (const listener of [...listeners]) {
+      listener();
+    }
+  }
+
+  function handleInnerChange(): void {
+    const raw = inner.getState();
+    if (raw.status === LIVE_STATUSES.fresh || raw.status === LIVE_STATUSES.empty) {
+      attemptedForCurrentFailure = false;
+      refreshing = false;
+      notify();
+      return;
+    }
+    if (
+      raw.status === LIVE_STATUSES.error &&
+      isAuth401Error(raw.error) &&
+      !attemptedForCurrentFailure &&
+      !refreshing
+    ) {
+      attemptedForCurrentFailure = true;
+      refreshing = true;
+      notify();
+      void refreshAuth()
+        .then((refreshed) => {
+          refreshing = false;
+          if (refreshed) {
+            inner.refresh();
+          } else {
+            notify();
+          }
+        })
+        .catch(() => {
+          refreshing = false;
+          notify();
+        });
+      return;
+    }
+    notify();
+  }
+
+  let unsubscribeInner: (() => void) | null = null;
+
+  return {
+    getState: () => {
+      const raw = inner.getState();
+      if (raw !== cachedInnerState) {
+        updateCached();
+      }
+      return cachedExposedState;
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      if (listeners.size === 1) {
+        unsubscribeInner = inner.subscribe(handleInnerChange);
+        handleInnerChange();
+      }
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0 && unsubscribeInner) {
+          unsubscribeInner();
+          unsubscribeInner = null;
+        }
+      };
+    },
+    refresh: () => {
+      attemptedForCurrentFailure = false;
+      inner.refresh();
+    },
+  };
+}
 
 function dataOf<T>(live: HookResult<T>): T | undefined {
   return "data" in live ? live.data : undefined;
@@ -58,19 +181,35 @@ function useLiveResource<T>(
   options: Options,
   watchOf: (client: DoneWhenItemsClient, target: ItemAccess, opts: LiveWatchOptions) => LiveWatch<T>,
 ): HookResult<T> {
-  const contextClient = useDoneWhenItemsClient();
+  const doneWhen = useDoneWhen();
+  const contextClient = doneWhen.status === "ready" ? doneWhen.itemsClient : null;
+  const signIn = doneWhen.status === "ready" ? doneWhen.signIn : null;
   const client = options.client ?? contextClient;
-  const { item, intervalMs, maxBackoffMs } = options;
+  const { item, intervalMs, maxBackoffMs, refreshAuth: providedRefreshAuth } = options;
   const linkToken = typeof access === "string" ? access : undefined;
   const ownedItem = typeof access === "object" && access ? access.item : undefined;
   const fallback: LiveResultState<T> | { status: typeof LIVE_IDLE } =
     !linkToken && !ownedItem ? IDLE_STATE : LOADING_STATE;
 
+  const refreshAuth = useMemo<(() => Promise<boolean>) | null>(() => {
+    if (providedRefreshAuth) return providedRefreshAuth;
+    if (!signIn) return null;
+    return async () => {
+      try {
+        const refreshed = await signIn.refreshSession();
+        return Boolean(refreshed.accessToken);
+      } catch {
+        return false;
+      }
+    };
+  }, [providedRefreshAuth, signIn]);
+
   const watch = useMemo(() => {
     const target: ItemAccess | undefined = linkToken || (ownedItem ? { item: ownedItem } : undefined);
     if (!client || !target) return null;
-    return watchOf(client, target, { item, intervalMs, maxBackoffMs });
-  }, [client, linkToken, ownedItem, item, intervalMs, maxBackoffMs, watchOf]);
+    const baseWatch = watchOf(client, target, { item, intervalMs, maxBackoffMs });
+    return refreshAuth ? withAuthRefreshOn401(baseWatch, refreshAuth) : baseWatch;
+  }, [client, linkToken, ownedItem, item, intervalMs, maxBackoffMs, watchOf, refreshAuth]);
 
   const getState = watch ? watch.getState : () => fallback;
   const state = useSyncExternalStore(watch ? watch.subscribe : noSubscription, getState, getState);
@@ -122,7 +261,7 @@ export function useCounter(access: ItemAccess, read: AppItemRead, options: Optio
       }
       return { status: "loading" };
     }
-    const counter = toCounter(read, storyData.observations ?? [], forecastData ?? null, storyData.truncated);
+    const counter = toCounter(read, storyData.observations, forecastData ?? null, storyData.truncated);
     const refresh = () => {
       story.refresh();
       forecast.refresh();

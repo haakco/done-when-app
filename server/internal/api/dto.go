@@ -33,6 +33,8 @@ type ClaimOwnerLinkResponse struct {
 // MeetingTypeListResponse wraps meeting type summaries with serverTime.
 type MeetingTypeListResponse struct {
 	Types      []model.MeetingTypeSummary `json:"types"`
+	Limit      int                        `json:"limit,omitempty"`
+	Offset     int                        `json:"offset,omitempty"`
 	ServerTime time.Time                  `json:"serverTime"`
 }
 

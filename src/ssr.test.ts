@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -12,6 +12,7 @@ import {
   type SsrRenderOptions,
   type SsrRenderResult,
 } from "./entry-server";
+import { buildSitemapXml, PUBLIC_ROUTES } from "./public-routes";
 
 interface CreateSsrServerOptions {
   readonly distDir: string;
@@ -176,16 +177,15 @@ describe("hybrid SSR server & entry-server", () => {
     apiOrigin = await startServer(apiServer);
 
     distDir = mkdtempSync(join(tmpdir(), "done-when-ssr-"));
-    mkdirSync(join(distDir, "examples/meeting"), { recursive: true });
     mkdirSync(join(distDir, "assets"), { recursive: true });
     writeFileSync(join(distDir, "app.html"), SHELL_HTML);
-    writeFileSync(join(distDir, "index.html"), "<!doctype html><h1>Prerendered Home</h1>");
-    writeFileSync(
-      join(distDir, "examples/meeting/index.html"),
-      "<!doctype html><h1>Prerendered Meeting Example</h1>",
-    );
+    for (const route of PUBLIC_ROUTES) {
+      const target = join(distDir, route.outputFile);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, `<!doctype html><h1>Prerendered ${route.path}</h1>`);
+    }
     writeFileSync(join(distDir, "404.html"), "<!doctype html><h1>Custom 404</h1>");
-    writeFileSync(join(distDir, "sitemap.xml"), "<urlset></urlset>");
+    writeFileSync(join(distDir, "sitemap.xml"), buildSitemapXml(PUBLIC_ROUTES));
     writeFileSync(join(distDir, "assets/app.js"), "console.log('ok');");
   });
 
@@ -194,7 +194,28 @@ describe("hybrid SSR server & entry-server", () => {
     rmSync(distDir, { recursive: true, force: true });
   });
 
-  it("serves prerendered public routes, sitemap, and static assets without SSR, and blocks traversal", async () => {
+  it("serves /healthz with 200 JSON and security headers", async () => {
+    const server = ssrServerModule.createSsrServer({ distDir, apiOrigin });
+    const baseUrl = await startServer(server);
+    try {
+      const res = await fetch(`${baseUrl}/healthz`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("application/json");
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(res.headers.get("x-frame-options")).toBe("DENY");
+      expect(await res.json()).toEqual({ status: "ok" });
+
+      const head = await fetch(`${baseUrl}/healthz`, { method: "HEAD" });
+      expect(head.status).toBe(200);
+      expect(await head.text()).toBe("");
+    } finally {
+      await closeServer(server);
+    }
+  });
+
+  it("serves all 7 prerendered public routes, sitemap, and static assets without SSR, and blocks traversal", async () => {
+    expect(PUBLIC_ROUTES).toHaveLength(7);
     const mockRender = vi.fn<
       (urlPath: string, opts: SsrRenderOptions) => Promise<SsrRenderResult>
     >();
@@ -205,30 +226,150 @@ describe("hybrid SSR server & entry-server", () => {
     });
     const baseUrl = await startServer(server);
     try {
-      const home = await fetch(`${baseUrl}/`);
-      expect(home.status).toBe(200);
-      expect(await home.text()).toContain("Prerendered Home");
-
-      const example = await fetch(`${baseUrl}/examples/meeting`);
-      expect(example.status).toBe(200);
-      expect(await example.text()).toContain("Prerendered Meeting Example");
+      for (const route of PUBLIC_ROUTES) {
+        const res = await fetch(`${baseUrl}${route.path}`);
+        expect(res.status, `route ${route.path}`).toBe(200);
+        expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+        expect(res.headers.get("x-frame-options")).toBe("DENY");
+        expect(res.headers.get("x-robots-tag")).toBeNull();
+        expect(res.headers.get("referrer-policy")).toBeNull();
+        expect(await res.text()).toContain(`Prerendered ${route.path}`);
+      }
 
       const asset = await fetch(`${baseUrl}/assets/app.js`);
       expect(asset.status).toBe(200);
       expect(asset.headers.get("content-type")).toContain("application/javascript");
+      expect(asset.headers.get("x-content-type-options")).toBe("nosniff");
 
       const sitemap = await fetch(`${baseUrl}/sitemap.xml`);
       expect(sitemap.status).toBe(200);
       expect(sitemap.headers.get("content-type")).toContain("application/xml");
+      const sitemapBody = await sitemap.text();
+      for (const route of PUBLIC_ROUTES) {
+        expect(sitemapBody).toContain(`<loc>https://done-when.custd.dev${route.path}</loc>`);
+      }
 
       const traversal = await fetch(`${baseUrl}/%2e%2e/package.json`);
       expect(traversal.status).toBe(404);
+      expect(traversal.headers.get("x-content-type-options")).toBe("nosniff");
 
       const unknown = await fetch(`${baseUrl}/does-not-exist`);
       expect(unknown.status).toBe(404);
+      expect(unknown.headers.get("x-frame-options")).toBe("DENY");
       expect(await unknown.text()).toContain("Custom 404");
 
       expect(mockRender).not.toHaveBeenCalled();
+    } finally {
+      await closeServer(server);
+    }
+  });
+
+  it("sets X-Robots-Tag, Referrer-Policy, and framing headers per route contract", async () => {
+    const mockRender = vi.fn(
+      (urlPath: string): Promise<SsrRenderResult> =>
+        Promise.resolve({
+          html: `<main data-path="${urlPath}"><h1>SSR</h1></main>`,
+          dehydratedStateJson: "{}",
+          title: "Done When",
+          description: "Done When",
+          status: 200,
+        }),
+    );
+    const server = ssrServerModule.createSsrServer({
+      distDir,
+      apiOrigin,
+      renderApp: mockRender,
+    });
+    const baseUrl = await startServer(server);
+    try {
+      const noindexRoutes = [
+        "/mine",
+        "/meet",
+        "/meet/run/run-1",
+        "/meet/share/tok-1",
+        "/edit/c",
+        "/new/counter",
+        "/api",
+        "/embed/model/tok-1",
+      ];
+      for (const route of noindexRoutes) {
+        const res = await fetch(`${baseUrl}${route}`);
+        expect(res.status, route).toBe(200);
+        expect(res.headers.get("x-robots-tag"), `${route} X-Robots-Tag`).toBe("noindex");
+        expect(res.headers.get("x-content-type-options"), `${route} nosniff`).toBe("nosniff");
+      }
+
+      const noReferrerRoutes = [
+        "/c/tok-1",
+        "/p/tok-1",
+        "/m/tok-1",
+        "/d/tok-1",
+        "/plan/tok-1",
+        "/meet/share/tok-1",
+        "/edit/c",
+        "/embed/model/tok-1",
+      ];
+      for (const route of noReferrerRoutes) {
+        const res = await fetch(`${baseUrl}${route}`);
+        expect(res.status, route).toBe(200);
+        expect(res.headers.get("referrer-policy"), `${route} Referrer-Policy`).toBe("no-referrer");
+        expect(res.headers.get("x-content-type-options"), `${route} nosniff`).toBe("nosniff");
+      }
+
+      // Share routes (non-meeting) are indexable and framed-denied.
+      for (const shareRoute of ["/c/tok-1", "/p/tok-1", "/m/tok-1", "/d/tok-1", "/plan/tok-1"]) {
+        const res = await fetch(`${baseUrl}${shareRoute}`);
+        expect(res.headers.get("x-robots-tag"), `${shareRoute} should not be noindex`).toBeNull();
+        expect(res.headers.get("x-frame-options"), `${shareRoute} DENY`).toBe("DENY");
+      }
+
+      // /embed/model/* allows framing (no X-Frame-Options: DENY) while keeping nosniff.
+      const embedRes = await fetch(`${baseUrl}/embed/model/tok-1`);
+      expect(embedRes.status).toBe(200);
+      expect(embedRes.headers.get("x-frame-options")).toBeNull();
+      expect(embedRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(embedRes.headers.get("x-robots-tag")).toBe("noindex");
+      expect(embedRes.headers.get("referrer-policy")).toBe("no-referrer");
+
+      // Non-share dynamic routes do not leak no-referrer unexpectedly and keep X-Frame-Options: DENY.
+      for (const appRoute of ["/mine", "/meet", "/new/counter", "/api"]) {
+        const res = await fetch(`${baseUrl}${appRoute}`);
+        expect(res.headers.get("referrer-policy"), `${appRoute} Referrer-Policy`).toBeNull();
+        expect(res.headers.get("x-frame-options"), `${appRoute} DENY`).toBe("DENY");
+      }
+    } finally {
+      await closeServer(server);
+    }
+  });
+
+  it("renders non-empty SSR HTML inside #root for /mine, /meet, and share links", async () => {
+    const server = ssrServerModule.createSsrServer({
+      distDir,
+      apiOrigin,
+      renderApp,
+    });
+    const baseUrl = await startServer(server);
+    try {
+      const routes = [
+        "/mine",
+        "/meet",
+        "/c/share-tok-1",
+        "/p/share-tok-2",
+        "/m/share-tok-3",
+        "/d/share-tok-4",
+        "/plan/share-tok-5",
+        "/meet/share/share-tok-6",
+      ];
+      for (const route of routes) {
+        const res = await fetch(`${baseUrl}${route}`, {
+          headers: { "X-DoneWhen-Owner-Token": "tok-ok" },
+        });
+        expect(res.status, route).toBe(200);
+        const html = await res.text();
+        expect(html, `${route} should not have empty #root`).not.toContain('<div id="root"></div>');
+        const rootMatch = /<div id="root">([\s\S]+?)<\/div>/.exec(html);
+        expect(rootMatch?.[1]?.trim().length ?? 0, `${route} #root innerHTML`).toBeGreaterThan(0);
+      }
     } finally {
       await closeServer(server);
     }

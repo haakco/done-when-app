@@ -30,6 +30,7 @@ import type {
 /** Shared with the done-when CLI, so items made by either work in both. */
 export const COUNTER_SERIES_CODE = "value";
 export const PROJECT_SERIES_CODE = "estimate";
+export const PLAN_ITEM_KIND = "plan" as const;
 const UNIT_SLUG = "unitless";
 const TARGET_CODE = "done";
 const COMPLETED = "completed";
@@ -45,7 +46,7 @@ export const KIND_PATH: Record<ItemKind, string> = { counter: "c", project: "p",
 export function itemKindOf(read: AppItemRead): ItemKind {
   if (read.item.kind === APP_ITEM_KINDS.linkCollection) return "dashboard";
   if (read.item.kind === APP_ITEM_KINDS.uncertaintyModel) return "model";
-  if (read.item.kind === APP_ITEM_KINDS.plan) return "plan";
+  if ((read.item.kind as string) === PLAN_ITEM_KIND) return "plan";
   return read.measurementProject?.series?.[0]?.seriesCode === PROJECT_SERIES_CODE ? "project" : "counter";
 }
 
@@ -115,8 +116,8 @@ export function toForecast(run: AppForecastRun): CounterForecast {
     completionHigh: counter?.completionInterval?.upper ?? null,
     deadlineProbability: counter?.deadlineProbability ?? null,
     forecastFrom: run.forecastFrom ?? null,
-    posteriorLines: (counter?.detail.posteriorLines ?? []).map((line) => ({ points: line.points ?? [] })),
-    histogram: histogram ? { bins: histogram.bins ?? [], neverCount: histogram.neverCount } : null,
+    posteriorLines: (counter?.detail.posteriorLines ?? []).map((line) => ({ points: line.points })),
+    histogram: histogram ? { bins: histogram.bins, neverCount: histogram.neverCount } : null,
     pooledRunCount: counter?.pooledRunCount ?? 0,
     warnings: (run.warnings ?? []).map((warning) => warning.message),
   };

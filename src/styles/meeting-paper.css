@@ -406,6 +406,7 @@
 }
 
 .meeting-paper .button--danger {
+  background: var(--color-surface);
   color: var(--color-stop);
   border-color: var(--color-stop);
 }

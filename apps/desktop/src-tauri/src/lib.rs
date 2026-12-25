@@ -5,22 +5,29 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use done_when_client::{ClientSession, DEFAULT_HOST, RawHttpResponse};
+use done_when_client::{
+    ClientSession, DEFAULT_HOST, LocalRunSnapshot, LocalStore, MeetingApiClient, MeetingRun,
+    MeetingTypeSummary, RawHttpResponse, SyncClient,
+};
 use done_when_desktop_logic::{
     ActionDecision, ActionExecutionResult, ActionRule, ActionRuleStore, ActionSpec, DesktopConfig,
-    OverlaySettings, evaluate_action as evaluate_spec, execute_action, load_action_rule_store,
-    load_overlay_settings, normalize_desktop_host, reset_to_meeting_hud, resolve_desktop_host,
-    sanitize_summary_filename, save_action_rule_store, save_desktop_config,
-    save_overlay_settings as persist_overlay_settings,
+    OverlaySettings, authorize_action_execution, evaluate_action as evaluate_spec, execute_action,
+    load_action_rule_store, load_overlay_settings, normalize_desktop_host, reset_to_meeting_hud,
+    resolve_desktop_host, sanitize_summary_filename, save_action_rule_store, save_desktop_config,
+    save_overlay_settings as persist_overlay_settings, set_allow_everything_checked,
+    validate_summary_save_path,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+use tauri::menu::{Menu, MenuItem, Submenu};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 const OVERLAY_FILE_NAME: &str = "overlay-settings.json";
 const ACTION_RULES_FILE_NAME: &str = "action-rules.json";
 const DESKTOP_CONFIG_FILE_NAME: &str = "desktop-config.json";
 const DONE_WHEN_HOST_ENV: &str = "DONE_WHEN_HOST";
 const SUMMARY_DIR_NAME: &str = "DoneWhen";
+const MENU_ID_DISABLE_CLICK_THROUGH: &str = "disable-click-through";
+const CLICK_THROUGH_DISABLED_EVENT: &str = "desktop:click-through-disabled";
 const MIN_SNAP_WIDTH: u32 = 440;
 
 /// Session state reported to the desktop WebView for host display and sign-in controls.
@@ -63,6 +70,27 @@ pub struct DesktopImportReport {
     pub events_imported: usize,
     pub notes_imported: usize,
     pub ratings_imported: usize,
+}
+
+/// Local SQLite library snapshot returned by `desktop_local_library`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopLocalLibrary {
+    pub types: Vec<MeetingTypeSummary>,
+    pub runs: Vec<MeetingRun>,
+    pub latest_run_id: Option<String>,
+    pub pending_outbox_count: usize,
+}
+
+/// Result of flushing the local SQLite outbox and pulling remote state via `desktop_sync_now`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSyncReport {
+    pub flushed: usize,
+    pub remaining: usize,
+    pub online: bool,
+    pub last_error: Option<String>,
+    pub latest_run_id: Option<String>,
 }
 
 /// Platform capability flags reported to the WebView so unsupported features
@@ -172,6 +200,28 @@ fn config_file_path(app: &AppHandle, file_name: &str) -> Result<PathBuf, String>
         .app_config_dir()
         .map_err(|err| format!("failed to resolve app config directory: {err}"))?;
     Ok(dir.join(file_name))
+}
+
+fn local_store_path(app: &AppHandle, host: &str) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("failed to resolve app data directory: {err}"))?;
+    Ok(LocalStore::scoped_db_path(&dir, host, "desktop"))
+}
+
+fn allowed_summary_roots(app: &AppHandle) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(dir) = app.path().document_dir() {
+        roots.push(dir);
+    }
+    if let Ok(dir) = app.path().download_dir() {
+        roots.push(dir);
+    }
+    if let Ok(dir) = app.path().app_data_dir() {
+        roots.push(dir);
+    }
+    roots
 }
 
 fn active_desktop_host(app: &AppHandle) -> Result<String, String> {
@@ -371,6 +421,82 @@ async fn desktop_import_workspace(
 }
 
 #[tauri::command]
+async fn desktop_local_library(app: AppHandle) -> Result<DesktopLocalLibrary, String> {
+    let host = active_desktop_host(&app)?;
+    let db_path = local_store_path(&app, &host)?;
+    run_blocking(move || {
+        let store = LocalStore::open(&db_path).map_err(|err| err.to_string())?;
+        let types = store.list_meeting_types().map_err(|err| err.to_string())?;
+        let runs = store.list_runs().map_err(|err| err.to_string())?;
+        let latest_run_id = store.latest_run_id().map_err(|err| err.to_string())?;
+        let pending_outbox_count = store
+            .pending_outbox_count()
+            .map_err(|err| err.to_string())?;
+        Ok(DesktopLocalLibrary {
+            types,
+            runs,
+            latest_run_id,
+            pending_outbox_count,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn desktop_local_run(
+    app: AppHandle,
+    run_id: String,
+) -> Result<Option<LocalRunSnapshot>, String> {
+    let trimmed = run_id.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err("Run ID must not be empty.".to_owned());
+    }
+    let host = active_desktop_host(&app)?;
+    let db_path = local_store_path(&app, &host)?;
+    run_blocking(move || {
+        let store = LocalStore::open(&db_path).map_err(|err| err.to_string())?;
+        store.load_run(&trimmed).map_err(|err| err.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn desktop_sync_now(
+    app: AppHandle,
+    run_id: Option<String>,
+) -> Result<DesktopSyncReport, String> {
+    let host = active_desktop_host(&app)?;
+    let db_path = local_store_path(&app, &host)?;
+    run_blocking(move || {
+        let store = LocalStore::open(&db_path).map_err(|err| err.to_string())?;
+        let session = ClientSession::new(host);
+        let api = MeetingApiClient::from_session(&session).map_err(|err| err.to_string())?;
+        let mut sync = SyncClient::new(store, api);
+        let flush = sync.flush_outbox().map_err(|err| err.to_string())?;
+        let mut latest_run_id = sync.current_run_id().map_err(|err| err.to_string())?;
+        if flush.online {
+            if let Ok(view) = sync.pull_library()
+                && let Some(id) = view.latest_run_id
+            {
+                latest_run_id = Some(id);
+            }
+            if let Some(target_run_id) = run_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                let _ = sync.pull_run(target_run_id);
+            }
+        }
+        Ok(DesktopSyncReport {
+            flushed: flush.flushed,
+            remaining: flush.remaining,
+            online: flush.online,
+            last_error: flush.last_error,
+            latest_run_id,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
 fn get_platform_capabilities() -> PlatformCapabilities {
     current_platform_capabilities()
 }
@@ -499,10 +625,15 @@ fn delete_action_rule(app: AppHandle, rule_id: String) -> Result<ActionRuleStore
 }
 
 #[tauri::command]
-fn set_allow_everything(app: AppHandle, enabled: bool) -> Result<ActionRuleStore, String> {
+fn set_allow_everything(
+    app: AppHandle,
+    enabled: bool,
+    confirmed: Option<bool>,
+) -> Result<ActionRuleStore, String> {
     let path = config_file_path(&app, ACTION_RULES_FILE_NAME)?;
     let mut store = load_action_rule_store(&path).map_err(|err| err.to_string())?;
-    store.allow_everything = enabled;
+    set_allow_everything_checked(&mut store, enabled, confirmed.unwrap_or(false))
+        .map_err(|err| err.to_string())?;
     save_action_rule_store(&path, &store).map_err(|err| err.to_string())?;
     Ok(store)
 }
@@ -519,34 +650,26 @@ fn run_action(
     app: AppHandle,
     spec: ActionSpec,
     allow_once: bool,
+    confirmed: Option<bool>,
 ) -> Result<ActionExecutionResult, String> {
     let path = config_file_path(&app, ACTION_RULES_FILE_NAME)?;
     let store = load_action_rule_store(&path).map_err(|err| err.to_string())?;
-    match evaluate_spec(&spec, &store) {
-        ActionDecision::Blocked => Err("Action is blocked by a device-local deny rule.".to_owned()),
-        ActionDecision::WillAsk if !allow_once => {
-            Err("Action requires confirmation before running.".to_owned())
-        }
-        ActionDecision::AllowedByRule | ActionDecision::WillAsk => {
-            execute_action(&spec).map_err(|err| err.to_string())
-        }
-    }
+    authorize_action_execution(&spec, &store, allow_once, confirmed.unwrap_or(false))
+        .map_err(|err| err.to_string())?;
+    execute_action(&spec).map_err(|err| err.to_string())
 }
 
 #[tauri::command]
-fn save_summary_markdown(path: String, markdown: String) -> Result<(), String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err("Summary output path must not be empty.".to_owned());
-    }
-    let target = Path::new(trimmed);
+fn save_summary_markdown(app: AppHandle, path: String, markdown: String) -> Result<(), String> {
+    let roots = allowed_summary_roots(&app);
+    let target = validate_summary_save_path(&path, &roots).map_err(|err| err.to_string())?;
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create directory {}: {err}", parent.display()))?;
     }
-    fs::write(target, markdown)
+    fs::write(&target, markdown)
         .map_err(|err| format!("failed to write summary {}: {err}", target.display()))
 }
 
@@ -593,9 +716,65 @@ fn reveal_in_file_manager(path: String) -> Result<(), String> {
     }
 }
 
+fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let disable_click_through = MenuItem::with_id(
+        app,
+        MENU_ID_DISABLE_CLICK_THROUGH,
+        "Disable Click-Through",
+        true,
+        Some("CmdOrCtrl+Shift+K"),
+    )?;
+    let window_menu = Submenu::with_items(app, "Window", true, &[&disable_click_through])?;
+
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::menu::PredefinedMenuItem;
+
+        let app_menu = Submenu::with_items(
+            app,
+            "Done When",
+            true,
+            &[
+                &PredefinedMenuItem::about(app, None, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::hide(app, None)?,
+                &PredefinedMenuItem::hide_others(app, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::quit(app, None)?,
+            ],
+        )?;
+        Menu::with_items(app, &[&app_menu, &window_menu])
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Menu::with_items(app, &[&window_menu])
+    }
+}
+
+fn disable_click_through_escape_hatch(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_ignore_cursor_events(false);
+    }
+    if let Ok(path) = config_file_path(app, OVERLAY_FILE_NAME)
+        && let Ok(mut settings) = load_overlay_settings(&path)
+        && settings.click_through
+    {
+        settings.click_through = false;
+        let _ = persist_overlay_settings(&path, &settings);
+    }
+    let _ = app.emit(CLICK_THROUGH_DISABLED_EVENT, ());
+}
+
 /// Starts the Done When Tauri v2 desktop application.
 pub fn run() {
     let result = tauri::Builder::default()
+        .menu(build_app_menu)
+        .on_menu_event(|app, event| {
+            if event.id().as_ref() == MENU_ID_DISABLE_CLICK_THROUGH {
+                disable_click_through_escape_hatch(app);
+            }
+        })
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main")
                 && let Ok(path) = config_file_path(app.handle(), OVERLAY_FILE_NAME)
@@ -627,7 +806,10 @@ pub fn run() {
             desktop_sign_out,
             desktop_api_request,
             desktop_default_summary_path,
-            desktop_import_workspace
+            desktop_import_workspace,
+            desktop_local_library,
+            desktop_local_run,
+            desktop_sync_now
         ])
         .run(tauri::generate_context!());
 

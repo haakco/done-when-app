@@ -36,11 +36,15 @@ func (a *sectionAccumulator) add(summary *model.FinishSummary) {
 }
 
 // GetLibrary groups runs into Current / Unfinished / Completed and computes section averages.
-func (s *Service) GetLibrary(ctx context.Context, owner model.Owner) (model.LibraryView, error) {
+func (s *Service) GetLibrary(ctx context.Context, owner model.Owner, page model.PageParams) (model.LibraryView, error) {
 	if !isValidOwner(owner) {
 		return model.LibraryView{}, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
 	}
-	data, err := s.repo.LoadLibraryData(ctx, owner)
+	norm, err := normalizePageParams(page)
+	if err != nil {
+		return model.LibraryView{}, err
+	}
+	data, err := s.repo.LoadLibraryData(ctx, owner, norm)
 	if err != nil {
 		return model.LibraryView{}, err
 	}
@@ -49,10 +53,16 @@ func (s *Service) GetLibrary(ctx context.Context, owner model.Owner) (model.Libr
 		Unfinished:  []model.RunSummary{},
 		Completed:   []model.RunSummary{},
 		Types:       []model.LibraryTypeSummary{},
+		Limit:       norm.Limit,
+		Offset:      norm.Offset,
 		ServerTime:  s.ServerTime(),
 	}
+	if data.CurrentRun != nil {
+		summary := summarizeRun(*data.CurrentRun)
+		view.Current = &summary
+	}
 	typeMap, accMap := initLibraryTypes(data.Types)
-	groupRuns(&view, data.Runs, data.LatestRunID, typeMap, accMap)
+	groupRuns(&view, data.Runs, data.LatestRunID, typeMap, accMap, norm)
 	view.Types = finalizeLibraryTypes(typeMap, accMap)
 	return view, nil
 }
@@ -80,23 +90,30 @@ func groupRuns(
 	latestRunID *string,
 	typeMap map[string]*model.LibraryTypeSummary,
 	accMap map[string]*sectionAccumulator,
+	page model.PageParams,
 ) {
 	for _, run := range runs {
 		summary := summarizeRun(run)
-		if latestRunID != nil && run.ID == *latestRunID {
+		if view.Current == nil && latestRunID != nil && run.ID == *latestRunID {
 			copied := summary
 			view.Current = &copied
 		}
-		entry := ensureLibraryType(typeMap, accMap, run.TemplateID)
-		entry.RunCount++
+		entry := lookupOrInitLibraryType(typeMap, accMap, run.TemplateID, page)
+		if entry != nil {
+			entry.RunCount++
+		}
 		if run.CompletedAt == nil {
 			view.Unfinished = append(view.Unfinished, summary)
-			entry.UnfinishedCount++
+			if entry != nil {
+				entry.UnfinishedCount++
+			}
 			continue
 		}
 		view.Completed = append(view.Completed, summary)
-		entry.CompletedCount++
-		accMap[run.TemplateID].add(run.FinishSummary)
+		if entry != nil {
+			entry.CompletedCount++
+			accMap[run.TemplateID].add(run.FinishSummary)
+		}
 	}
 	slices.SortFunc(view.Unfinished, func(a, b model.RunSummary) int {
 		return b.StartedAt.Compare(a.StartedAt)
@@ -106,13 +123,17 @@ func groupRuns(
 	})
 }
 
-func ensureLibraryType(
+func lookupOrInitLibraryType(
 	typeMap map[string]*model.LibraryTypeSummary,
 	accMap map[string]*sectionAccumulator,
 	templateID string,
+	page model.PageParams,
 ) *model.LibraryTypeSummary {
 	if existing, ok := typeMap[templateID]; ok {
 		return existing
+	}
+	if page.Offset > 0 || len(typeMap) >= page.Limit {
+		return nil
 	}
 	entry := &model.LibraryTypeSummary{
 		ID:                           templateID,

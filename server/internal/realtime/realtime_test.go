@@ -36,7 +36,7 @@ func TestCustdPublisherWireContract(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/api/v1/app-realtime/done-when/changes":
+		case "/api/v1/realtime/environments/env-done-when/changes":
 			publishAuth = r.Header.Get("Authorization")
 			publishPath = r.URL.Path
 			if err := json.NewDecoder(r.Body).Decode(&publishBatch); err != nil {
@@ -44,7 +44,7 @@ func TestCustdPublisherWireContract(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusAccepted)
 			_ = json.NewEncoder(w).Encode(custd.AppRealtimePublishResult{Accepted: 1})
-		case "/api/v1/app-realtime/done-when/grants":
+		case "/api/v1/realtime/environments/env-done-when/grants":
 			grantPath = r.URL.Path
 			if err := json.NewDecoder(r.Body).Decode(&grantReq); err != nil {
 				t.Errorf("decode grant body: %v", err)
@@ -59,7 +59,7 @@ func TestCustdPublisherWireContract(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	pub, err := NewCustdPublisher(srv.URL+"/", "done-when", "secret-server-token")
+	pub, err := NewCustdPublisher(srv.URL+"/", "env-done-when", "secret-server-token")
 	if err != nil {
 		t.Fatalf("NewCustdPublisher: %v", err)
 	}
@@ -68,7 +68,7 @@ func TestCustdPublisherWireContract(t *testing.T) {
 	if err := pub.PublishRunChange(t.Context(), "run-42", 7); err != nil {
 		t.Fatalf("PublishRunChange: %v", err)
 	}
-	if publishPath != "/api/v1/app-realtime/done-when/changes" || publishAuth != "Bearer secret-server-token" {
+	if publishPath != "/api/v1/realtime/environments/env-done-when/changes" || publishAuth != "Bearer secret-server-token" {
 		t.Fatalf("unexpected publish request: path=%q auth=%q", publishPath, publishAuth)
 	}
 	if len(publishBatch.Changes) != 1 || publishBatch.Changes[0].Channel != "run.run-42" || publishBatch.Changes[0].Revision != 7 {
@@ -79,7 +79,7 @@ func TestCustdPublisherWireContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRunGrant: %v", err)
 	}
-	if grantPath != "/api/v1/app-realtime/done-when/grants" {
+	if grantPath != "/api/v1/realtime/environments/env-done-when/grants" {
 		t.Fatalf("unexpected grant path: %q", grantPath)
 	}
 	if len(grantReq.Channels) != 1 || grantReq.Channels[0] != "run.run-42" || grantReq.TTLSeconds != DefaultGrantTTLSeconds {
@@ -135,11 +135,11 @@ func TestCustdPublisherClientCredentialsWireContract(t *testing.T) {
 				"token_type":   "bearer",
 				"expires_in":   3600,
 			})
-		case "/api/v1/app-realtime/done-when/changes":
+		case "/api/v1/realtime/environments/env-done-when/changes":
 			publishAuth = r.Header.Get("Authorization")
 			w.WriteHeader(http.StatusAccepted)
 			_ = json.NewEncoder(w).Encode(custd.AppRealtimePublishResult{Accepted: 1})
-		case "/api/v1/app-realtime/done-when/grants":
+		case "/api/v1/realtime/environments/env-done-when/grants":
 			grantAuth = r.Header.Get("Authorization")
 			_ = json.NewEncoder(w).Encode(custd.AppRealtimeGrant{
 				Token:     "v1.oauth.grant",
@@ -152,12 +152,13 @@ func TestCustdPublisherClientCredentialsWireContract(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	pub, err := NewCustdPublisherFromConfig(CustdPublisherConfig{
-		BaseURL:      srv.URL,
-		AppSlug:      "done-when",
-		TokenURL:     srv.URL + "/oauth2/token",
-		Audience:     "custd",
-		ClientID:     "app-server-client",
-		ClientSecret: "app-server-secret",
+		BaseURL:       srv.URL,
+		EnvironmentID: "env-done-when",
+		AppSlug:       "done-when",
+		TokenURL:      srv.URL + "/oauth2/token",
+		Audience:      "custd",
+		ClientID:      "app-server-client",
+		ClientSecret:  "app-server-secret",
 	})
 	if err != nil {
 		t.Fatalf("NewCustdPublisherFromConfig: %v", err)
