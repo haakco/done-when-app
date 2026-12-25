@@ -32,11 +32,15 @@ test.describe("Real Go server + Postgres browser E2E", () => {
     if (!target) throw new Error("Real server target not initialized");
     const runTag = randomUUID().slice(0, 8);
     const counterName = `Real Counter ${runTag}`;
+    const dayMs = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    const isoDayAgo = (days: number) => new Date(now - days * dayMs).toISOString();
+    const startedLocal = isoDayAgo(4).slice(0, 16);
     const csvMeasurements = [
       "timestamp,value",
-      "2026-11-01T00:00:00Z,10",
-      "2026-11-02T00:00:00Z,20",
-      "2026-11-03T00:00:00Z,30",
+      `${isoDayAgo(3)},10`,
+      `${isoDayAgo(2)},20`,
+      `${isoDayAgo(1)},30`,
     ].join("\n");
 
     const context = await browser.newContext();
@@ -48,6 +52,7 @@ test.describe("Real Go server + Postgres browser E2E", () => {
       await page.goto(`${target.appUrl}/new/counter`);
       await page.getByLabel("What are you counting?").fill(counterName);
       await page.getByRole("spinbutton", { name: "Target", exact: true }).fill("100");
+      await page.getByLabel("Started").fill(startedLocal);
       await page.getByRole("button", { name: "Create counter" }).click();
 
       await expect(page.getByRole("heading", { level: 1, name: counterName })).toBeVisible();
