@@ -5,10 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use done_when_client::{ClientSession, DEFAULT_HOST, RawHttpResponse};
 use done_when_desktop_logic::{
-    ActionDecision, ActionExecutionResult, ActionRule, ActionRuleStore, ActionSpec,
+    ActionDecision, ActionExecutionResult, ActionRule, ActionRuleStore, ActionSpec, DesktopConfig,
     OverlaySettings, evaluate_action as evaluate_spec, execute_action, load_action_rule_store,
-    load_overlay_settings, reset_to_meeting_hud, save_action_rule_store,
+    load_overlay_settings, normalize_desktop_host, reset_to_meeting_hud, resolve_desktop_host,
+    sanitize_summary_filename, save_action_rule_store, save_desktop_config,
     save_overlay_settings as persist_overlay_settings,
 };
 use serde::{Deserialize, Serialize};
@@ -16,7 +18,52 @@ use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 const OVERLAY_FILE_NAME: &str = "overlay-settings.json";
 const ACTION_RULES_FILE_NAME: &str = "action-rules.json";
+const DESKTOP_CONFIG_FILE_NAME: &str = "desktop-config.json";
+const DONE_WHEN_HOST_ENV: &str = "DONE_WHEN_HOST";
+const SUMMARY_DIR_NAME: &str = "DoneWhen";
 const MIN_SNAP_WIDTH: u32 = 440;
+
+/// Session state reported to the desktop WebView for host display and sign-in controls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSessionInfo {
+    pub host: String,
+    pub signed_in: bool,
+    pub auth_available: bool,
+}
+
+/// Request header forwarded through `desktop_api_request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopApiHeader {
+    pub name: String,
+    pub value: String,
+}
+
+/// Relative API request proxied through `ClientSession::raw_request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopApiRequest {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub headers: Vec<DesktopApiHeader>,
+}
+
+/// Serializable workspace import counts returned by `desktop_import_workspace`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopImportReport {
+    pub types_imported: usize,
+    pub types_skipped: usize,
+    pub runs_imported: usize,
+    pub runs_skipped: usize,
+    pub events_imported: usize,
+    pub notes_imported: usize,
+    pub ratings_imported: usize,
+}
 
 /// Platform capability flags reported to the WebView so unsupported features
 /// can be shown disabled with a clear reason (K-D6).
@@ -125,6 +172,202 @@ fn config_file_path(app: &AppHandle, file_name: &str) -> Result<PathBuf, String>
         .app_config_dir()
         .map_err(|err| format!("failed to resolve app config directory: {err}"))?;
     Ok(dir.join(file_name))
+}
+
+fn active_desktop_host(app: &AppHandle) -> Result<String, String> {
+    let path = config_file_path(app, DESKTOP_CONFIG_FILE_NAME)?;
+    let env_host = std::env::var(DONE_WHEN_HOST_ENV).ok();
+    resolve_desktop_host(env_host.as_deref(), &path, DEFAULT_HOST).map_err(|err| err.to_string())
+}
+
+fn probe_session(host: &str) -> DesktopSessionInfo {
+    let session = ClientSession::new(host);
+    let Ok(discovery) = session.discovery() else {
+        return DesktopSessionInfo {
+            host: session.host,
+            signed_in: false,
+            auth_available: false,
+        };
+    };
+    let auth_available = discovery.native_sign_in.is_some();
+    let signed_in = auth_available && session.signed_in().unwrap_or(false);
+    DesktopSessionInfo {
+        host: session.host,
+        signed_in,
+        auth_available,
+    }
+}
+
+fn open_system_browser(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Refusing to open non-HTTP sign-in URL.".to_owned());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|err| format!("failed to open browser: {err}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .spawn()
+            .map_err(|err| format!("failed to open browser: {err}"))?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|err| format!("failed to open browser: {err}"))?;
+        Ok(())
+    }
+}
+
+async fn run_blocking<T, F>(task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|err| format!("desktop task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn set_desktop_host(app: AppHandle, host: String) -> Result<DesktopSessionInfo, String> {
+    let normalized = normalize_desktop_host(&host).map_err(|err| err.to_string())?;
+    let path = config_file_path(&app, DESKTOP_CONFIG_FILE_NAME)?;
+    run_blocking(move || {
+        let saved = save_desktop_config(&path, &DesktopConfig { host: normalized })
+            .map_err(|err| err.to_string())?;
+        Ok(probe_session(&saved.host))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn desktop_get_session(app: AppHandle) -> Result<DesktopSessionInfo, String> {
+    let host = active_desktop_host(&app)?;
+    run_blocking(move || Ok(probe_session(&host))).await
+}
+
+#[tauri::command]
+async fn desktop_sign_in(app: AppHandle) -> Result<DesktopSessionInfo, String> {
+    let host = active_desktop_host(&app)?;
+    run_blocking(move || {
+        let session = ClientSession::new(host.clone());
+        let native = session.native_sign_in().map_err(|err| err.to_string())?;
+        let mut open_err: Option<String> = None;
+        native
+            .sign_in(|url| {
+                if let Err(err) = open_system_browser(url) {
+                    open_err = Some(err);
+                }
+            })
+            .map_err(|err| match open_err {
+                Some(browser_err) => format!("{err} ({browser_err})"),
+                None => err.to_string(),
+            })?;
+        Ok(probe_session(&host))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn desktop_sign_out(app: AppHandle) -> Result<DesktopSessionInfo, String> {
+    let host = active_desktop_host(&app)?;
+    run_blocking(move || {
+        let session = ClientSession::new(host.clone());
+        let native = session.native_sign_in().map_err(|err| err.to_string())?;
+        native.sign_out().map_err(|err| err.to_string())?;
+        Ok(probe_session(&host))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn desktop_api_request(
+    app: AppHandle,
+    request: DesktopApiRequest,
+) -> Result<RawHttpResponse, String> {
+    let host = active_desktop_host(&app)?;
+    run_blocking(move || {
+        let session = ClientSession::new(host);
+        let headers: Vec<(String, String)> = request
+            .headers
+            .into_iter()
+            .map(|header| (header.name, header.value))
+            .collect();
+        session
+            .raw_request(
+                &request.method,
+                &request.path,
+                request.body.as_deref(),
+                &headers,
+            )
+            .map_err(|err| err.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+fn desktop_default_summary_path(
+    app: AppHandle,
+    suggested_filename: String,
+) -> Result<String, String> {
+    let base_dir = app
+        .path()
+        .document_dir()
+        .or_else(|_| app.path().download_dir())
+        .or_else(|_| app.path().app_data_dir())
+        .map_err(|err| format!("failed to resolve summary output directory: {err}"))?;
+    let file_name = sanitize_summary_filename(&suggested_filename);
+    Ok(base_dir
+        .join(SUMMARY_DIR_NAME)
+        .join(file_name)
+        .to_string_lossy()
+        .into_owned())
+}
+
+#[tauri::command]
+async fn desktop_import_workspace(
+    app: AppHandle,
+    folder_path: String,
+) -> Result<DesktopImportReport, String> {
+    let trimmed = folder_path.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err("Workspace folder path must not be empty.".to_owned());
+    }
+    let host = active_desktop_host(&app)?;
+    run_blocking(move || {
+        let folder = Path::new(&trimmed);
+        if !folder.is_dir() {
+            return Err(format!("Workspace folder not found: {}", folder.display()));
+        }
+        let session = ClientSession::new(host);
+        let report = session
+            .import_workspace_with_tz_name(folder, None)
+            .map_err(|err| err.to_string())?;
+        Ok(DesktopImportReport {
+            types_imported: report.types_imported,
+            types_skipped: report.types_skipped,
+            runs_imported: report.runs_imported,
+            runs_skipped: report.runs_skipped,
+            events_imported: report.events_imported,
+            notes_imported: report.notes_imported,
+            ratings_imported: report.ratings_imported,
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -353,6 +596,15 @@ fn reveal_in_file_manager(path: String) -> Result<(), String> {
 /// Starts the Done When Tauri v2 desktop application.
 pub fn run() {
     let result = tauri::Builder::default()
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main")
+                && let Ok(path) = config_file_path(app.handle(), OVERLAY_FILE_NAME)
+                && let Ok(settings) = load_overlay_settings(&path)
+            {
+                apply_overlay_window_flags(&window, &settings);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_platform_capabilities,
             set_always_on_top,
@@ -368,7 +620,14 @@ pub fn run() {
             evaluate_action,
             run_action,
             save_summary_markdown,
-            reveal_in_file_manager
+            reveal_in_file_manager,
+            set_desktop_host,
+            desktop_get_session,
+            desktop_sign_in,
+            desktop_sign_out,
+            desktop_api_request,
+            desktop_default_summary_path,
+            desktop_import_workspace
         ])
         .run(tauri::generate_context!());
 

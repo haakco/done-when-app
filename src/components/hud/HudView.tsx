@@ -1,4 +1,24 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { ActionConfirmDialog } from "../desktop/ActionConfirmDialog";
+import { OverlaySettingsPanel } from "../desktop/OverlaySettingsPanel";
+import {
+  createDesktopBridge,
+  exactPatternForSpec,
+  formatActionSpec,
+  isTauriDesktop,
+  machineActionToSpec,
+  parseActionPatternInput,
+  type ActionSpec,
+  type DesktopBridge,
+  type OverlaySettings,
+  type PlatformCapabilities,
+} from "../desktop/desktop-bridge";
 import {
   applyRollCallWithActiveFallback,
   checkableItems,
@@ -20,6 +40,7 @@ import { HudPanels } from "./HudPanels";
 import { ProgressRail } from "./ProgressRail";
 import {
   DONE_ROW_PATH,
+  createClientId,
   equalizeSectionWeights,
   findSectionAndItem,
   getNavigablePaths,
@@ -27,6 +48,15 @@ import {
   isTextEntryTarget,
   type SyncStatusState,
 } from "./hud-helpers";
+
+const LOW_OPACITY_THRESHOLD = 75;
+const TRANSPARENT_HTML_CLASS = "desktop-hud-transparent";
+
+interface PendingActionConfirm {
+  readonly label: string;
+  readonly spec: ActionSpec;
+  readonly displayCommand: string;
+}
 
 export interface HudViewProps {
   readonly runId: string;
@@ -58,6 +88,7 @@ export interface HudViewProps {
     | undefined;
   readonly onFinish?: (() => void) | undefined;
   readonly onConfirmCancel?: (() => void) | undefined;
+  readonly desktopBridge?: DesktopBridge | null | undefined;
 }
 
 export function HudView({
@@ -86,15 +117,60 @@ export function HudView({
   onRatingChange,
   onFinish,
   onConfirmCancel,
+  desktopBridge: providedDesktopBridge,
 }: HudViewProps) {
   const isCompleted = Boolean(completedAt);
   const controlsReadOnly = readOnly || isShareView || isCompleted;
 
+  const desktopBridge = useMemo<DesktopBridge | null>(() => {
+    if (providedDesktopBridge !== undefined) return providedDesktopBridge;
+    return isTauriDesktop() ? createDesktopBridge() : null;
+  }, [providedDesktopBridge]);
+
   const [weightsEqualized, setWeightsEqualized] = useState(false);
   const [rollCallOpen, setRollCallOpen] = useState(false);
+  const [overlayOpen, setOverlayOpen] = useState(false);
+  const [overlaySettings, setOverlaySettings] =
+    useState<OverlaySettings | null>(null);
+  const [platformCaps, setPlatformCaps] =
+    useState<PlatformCapabilities | null>(null);
+  const [desktopError, setDesktopError] = useState<string | null>(null);
+  const [actionConfirm, setActionConfirm] =
+    useState<PendingActionConfirm | null>(null);
+  const [actionStatus, setActionStatus] = useState<string | null>(null);
 
   const notesRef = useRef<HTMLTextAreaElement | null>(null);
   const spinOffRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!desktopBridge) return undefined;
+    document.documentElement.classList.add(TRANSPARENT_HTML_CLASS);
+    document.body.classList.add(TRANSPARENT_HTML_CLASS);
+    let active = true;
+    void Promise.all([
+      desktopBridge.getPlatformCapabilities(),
+      desktopBridge.getOverlaySettings(),
+    ])
+      .then(([caps, settings]) => {
+        if (!active) return;
+        setPlatformCaps(caps);
+        setOverlaySettings(settings);
+        setDesktopError(null);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setDesktopError(
+          err instanceof Error
+            ? err.message
+            : "Could not load desktop overlay settings.",
+        );
+      });
+    return () => {
+      active = false;
+      document.documentElement.classList.remove(TRANSPARENT_HTML_CLASS);
+      document.body.classList.remove(TRANSPARENT_HTML_CLASS);
+    };
+  }, [desktopBridge]);
 
   const effectiveBaseTemplate = useMemo<MeetingTemplate>(() => {
     const withDuration: MeetingTemplate = {
@@ -232,6 +308,9 @@ export function HudView({
         } else if (rollCallOpen) {
           event.preventDefault();
           setRollCallOpen(false);
+        } else if (overlayOpen) {
+          event.preventDefault();
+          setOverlayOpen(false);
         }
         return;
       }
@@ -246,6 +325,11 @@ export function HudView({
       if (isTextEntryTarget(target)) return;
 
       const key = event.key;
+      if (key === "o" && desktopBridge) {
+        event.preventDefault();
+        setOverlayOpen((prev) => !prev);
+        return;
+      }
       if (key === "j" || key === "ArrowDown") {
         if (navigablePaths.length === 0) return;
         event.preventDefault();
@@ -337,13 +421,195 @@ export function HudView({
     activeInfo,
     completedPaths,
     controlsReadOnly,
+    desktopBridge,
     navigablePaths,
     onFinish,
     onToggleComplete,
+    overlayOpen,
     resolvedActivePath,
     rollCallOpen,
     selectPath,
   ]);
+
+  function handleOverlayChange(next: OverlaySettings): void {
+    if (!desktopBridge) return;
+    const prev = overlaySettings;
+    setOverlaySettings(next);
+    setDesktopError(null);
+    void desktopBridge.saveOverlaySettings(next).catch((err: unknown) => {
+      setDesktopError(
+        err instanceof Error ? err.message : "Could not save overlay settings.",
+      );
+    });
+    if (prev && prev.alwaysOnTop !== next.alwaysOnTop) {
+      void desktopBridge.setAlwaysOnTop(next.alwaysOnTop).catch((err: unknown) => {
+        setDesktopError(
+          err instanceof Error ? err.message : "Could not update always-on-top.",
+        );
+      });
+    }
+    if (prev && prev.clickThrough !== next.clickThrough) {
+      void desktopBridge.setClickThrough(next.clickThrough).catch((err: unknown) => {
+        setDesktopError(
+          err instanceof Error ? err.message : "Could not update click-through.",
+        );
+      });
+    }
+  }
+
+  function handleOverlayReset(): void {
+    if (!desktopBridge) return;
+    setDesktopError(null);
+    void desktopBridge
+      .resetOverlaySettings()
+      .then((reset) => {
+        setOverlaySettings(reset);
+      })
+      .catch((err: unknown) => {
+        setDesktopError(
+          err instanceof Error
+            ? err.message
+            : "Could not reset overlay settings.",
+        );
+      });
+  }
+
+  function handleSnapRightQuarter(): void {
+    if (!desktopBridge) return;
+    setDesktopError(null);
+    void desktopBridge.snapRightQuarter().catch((err: unknown) => {
+      setDesktopError(
+        err instanceof Error ? err.message : "Could not snap window.",
+      );
+    });
+  }
+
+  function executeDesktopAction(
+    label: string,
+    spec: ActionSpec,
+    allowOnce: boolean,
+  ): void {
+    if (!desktopBridge) return;
+    setActionStatus(`Running ${label}…`);
+    void desktopBridge
+      .runAction(spec, allowOnce)
+      .then((result) => {
+        setActionStatus(
+          result.success
+            ? `${label} finished.`
+            : `${label} exited with code ${result.exitCode ?? "unknown"}.`,
+        );
+      })
+      .catch((err: unknown) => {
+        setActionStatus(
+          err instanceof Error ? err.message : `Could not run ${label}.`,
+        );
+      });
+  }
+
+  function handleTriggerAction(label: string, spec: ActionSpec): void {
+    if (!desktopBridge || controlsReadOnly) return;
+    const displayCommand = formatActionSpec(spec);
+    setActionStatus(null);
+    void desktopBridge
+      .evaluateAction(spec)
+      .then((decision) => {
+        if (decision === "blocked") {
+          setActionStatus(`${label} is blocked by a device rule.`);
+          return;
+        }
+        if (decision === "willAsk") {
+          setActionConfirm({ label, spec, displayCommand });
+          return;
+        }
+        executeDesktopAction(label, spec, false);
+      })
+      .catch((err: unknown) => {
+        setActionStatus(
+          err instanceof Error ? err.message : `Could not check ${label}.`,
+        );
+      });
+  }
+
+  function handleConfirmAlwaysAllowThis(): void {
+    if (!desktopBridge || !actionConfirm) return;
+    const { label, spec } = actionConfirm;
+    setActionConfirm(null);
+    void desktopBridge
+      .saveActionRule({
+        id: createClientId(),
+        effect: "allow",
+        pattern: exactPatternForSpec(spec),
+      })
+      .then(() => {
+        executeDesktopAction(label, spec, false);
+      })
+      .catch((err: unknown) => {
+        setActionStatus(
+          err instanceof Error ? err.message : "Could not save allow rule.",
+        );
+      });
+  }
+
+  function handleConfirmAlwaysAllowMatching(patternText: string): void {
+    if (!desktopBridge || !actionConfirm) return;
+    const pattern = parseActionPatternInput(patternText);
+    if (!pattern) {
+      setActionStatus("Enter a valid wildcard pattern.");
+      return;
+    }
+    const { label, spec } = actionConfirm;
+    setActionConfirm(null);
+    void desktopBridge
+      .saveActionRule({
+        id: createClientId(),
+        effect: "allow",
+        pattern,
+      })
+      .then(() => {
+        executeDesktopAction(label, spec, false);
+      })
+      .catch((err: unknown) => {
+        setActionStatus(
+          err instanceof Error ? err.message : "Could not save allow rule.",
+        );
+      });
+  }
+
+  const desktopActions = useMemo(() => {
+    if (!desktopBridge || controlsReadOnly) return [];
+    const list: { slug: string; label: string; spec: ActionSpec }[] = [];
+    for (const section of effectiveBaseTemplate.sections) {
+      if (!section.machineAction) continue;
+      list.push({
+        slug: section.slug,
+        label: section.title,
+        spec: machineActionToSpec(section.machineAction),
+      });
+    }
+    return list;
+  }, [controlsReadOnly, desktopBridge, effectiveBaseTemplate.sections]);
+
+  const isLowOpacity =
+    desktopBridge !== null &&
+    overlaySettings !== null &&
+    overlaySettings.opacity < LOW_OPACITY_THRESHOLD;
+
+  const rootClassName = [
+    "hud-root",
+    desktopBridge ? "hud-root--desktop" : "",
+    isLowOpacity ? "hud-root--translucent" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const rootStyle: CSSProperties | undefined =
+    desktopBridge && overlaySettings
+      ? ({
+          "--hud-bg-color": overlaySettings.backgroundColor,
+          "--hud-bg-opacity": String(overlaySettings.opacity),
+        } as CSSProperties)
+      : undefined;
 
   const hasParticipants =
     (template.participants?.length ?? 0) > 0 ||
@@ -351,7 +617,7 @@ export function HudView({
     rollCall.additional.length > 0;
 
   return (
-    <div className="hud-root">
+    <div className={rootClassName} style={rootStyle}>
       <div className="hud-shell">
         <HudHeader
           title={template.title}
@@ -372,7 +638,67 @@ export function HudView({
             setRollCallOpen((prev) => !prev);
           }}
           onRollCallChange={handleRollCallChange}
+          showOverlayToggle={desktopBridge !== null}
+          overlayOpen={overlayOpen}
+          onToggleOverlay={
+            desktopBridge
+              ? () => {
+                  setOverlayOpen((prev) => !prev);
+                }
+              : undefined
+          }
         />
+
+        {desktopBridge && overlayOpen ? (
+          <div className="hud-overlay-drawer">
+            {desktopError ? (
+              <p className="desktop-reason" role="alert">
+                {desktopError}
+              </p>
+            ) : null}
+            {overlaySettings && platformCaps ? (
+              <OverlaySettingsPanel
+                settings={overlaySettings}
+                capabilities={platformCaps}
+                onChange={handleOverlayChange}
+                onReset={handleOverlayReset}
+                onSnapRightQuarter={handleSnapRightQuarter}
+              />
+            ) : !desktopError ? (
+              <p className="desktop-muted" role="status">
+                Loading overlay settings…
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
+        {desktopActions.length > 0 ? (
+          <div className="hud-action-bar" role="region" aria-label="Meeting actions">
+            {desktopActions.map((entry) => (
+              <button
+                key={entry.slug}
+                type="button"
+                className="desktop-btn"
+                onClick={() => {
+                  handleTriggerAction(entry.label, entry.spec);
+                }}
+              >
+                Run {entry.label}
+              </button>
+            ))}
+            {actionStatus ? (
+              <span className="desktop-muted" role="status">
+                {actionStatus}
+              </span>
+            ) : null}
+          </div>
+        ) : actionStatus ? (
+          <div className="hud-action-bar">
+            <span className="desktop-muted" role="status">
+              {actionStatus}
+            </span>
+          </div>
+        ) : null}
 
         <div className="hud-body">
           <div className="hud-main-col">
@@ -435,6 +761,25 @@ export function HudView({
           onConfirmCancel={onConfirmCancel}
         />
       </div>
+
+      {actionConfirm ? (
+        <ActionConfirmDialog
+          open={true}
+          label={actionConfirm.label}
+          spec={actionConfirm.spec}
+          displayCommand={actionConfirm.displayCommand}
+          onRunOnce={() => {
+            const { label, spec } = actionConfirm;
+            setActionConfirm(null);
+            executeDesktopAction(label, spec, true);
+          }}
+          onAlwaysAllowThis={handleConfirmAlwaysAllowThis}
+          onAlwaysAllowMatching={handleConfirmAlwaysAllowMatching}
+          onDeny={() => {
+            setActionConfirm(null);
+          }}
+        />
+      ) : null}
     </div>
   );
 }

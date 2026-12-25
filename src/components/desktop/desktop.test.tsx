@@ -1,10 +1,20 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router";
+import {
+  MeetingHudApiClient,
+  type RunSnapshotDto,
+} from "../../data/meeting-hud-api";
+import { MeetingSummaryPage } from "../../pages/MeetingSummaryPage";
 import {
   createDesktopBridge,
+  createTauriFetch,
   isTauriDesktop,
   type ActionRuleStore,
   type ActionsInventory,
+  type DesktopApiResponse,
+  type DesktopBridge,
   type DesktopTransport,
   type OverlaySettings,
   type PlatformCapabilities,
@@ -393,5 +403,273 @@ describe("ActionConfirmDialog", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Don't allow" }));
     expect(onDeny).toHaveBeenCalledTimes(1);
+  });
+});
+
+function createMockDesktopBridge(
+  overrides: Partial<DesktopBridge> = {},
+): DesktopBridge {
+  return {
+    getDesktopSession: vi.fn(() =>
+      Promise.resolve({
+        host: "https://donewhen.example",
+        signedIn: true,
+        authAvailable: true,
+      }),
+    ),
+    desktopSignIn: vi.fn(() =>
+      Promise.resolve({
+        host: "https://donewhen.example",
+        signedIn: true,
+        authAvailable: true,
+      }),
+    ),
+    desktopSignOut: vi.fn(() =>
+      Promise.resolve({
+        host: "https://donewhen.example",
+        signedIn: false,
+        authAvailable: true,
+      }),
+    ),
+    desktopApiRequest: vi.fn(() =>
+      Promise.resolve({ status: 200, contentType: "application/json", body: "{}" }),
+    ),
+    getDefaultSummaryPath: vi.fn((suggestedFilename: string) =>
+      Promise.resolve(`/Users/test/Meetings/${suggestedFilename}`),
+    ),
+    importMeetingHudFolder: vi.fn(() => Promise.resolve({})),
+    getPlatformCapabilities: vi.fn(() => Promise.resolve(SUPPORTED_CAPS)),
+    setAlwaysOnTop: vi.fn(() => Promise.resolve()),
+    snapRightQuarter: vi.fn(() => Promise.resolve()),
+    setClickThrough: vi.fn(() => Promise.resolve()),
+    getOverlaySettings: vi.fn(() => Promise.resolve(SAMPLE_SETTINGS)),
+    saveOverlaySettings: vi.fn((settings: OverlaySettings) =>
+      Promise.resolve(settings),
+    ),
+    resetOverlaySettings: vi.fn(() => Promise.resolve(SAMPLE_SETTINGS)),
+    getActionStore: vi.fn(() => Promise.resolve(SAMPLE_STORE)),
+    saveActionRule: vi.fn(() => Promise.resolve(SAMPLE_STORE)),
+    deleteActionRule: vi.fn(() => Promise.resolve(SAMPLE_STORE)),
+    setAllowEverything: vi.fn(() => Promise.resolve(SAMPLE_STORE)),
+    evaluateAction: vi.fn(() => Promise.resolve("willAsk" as const)),
+    runAction: vi.fn(() =>
+      Promise.resolve({ exitCode: 0, stdout: "ok", stderr: "", success: true }),
+    ),
+    saveSummaryMarkdown: vi.fn(() => Promise.resolve()),
+    revealInFileManager: vi.fn(() => Promise.resolve()),
+    ...overrides,
+  };
+}
+
+describe("createTauriFetch", () => {
+  it("intercepts relative /api/* and /.well-known/custd.json requests and handles 204/404/409", async () => {
+    const responses = new Map<string, DesktopApiResponse>([
+      [
+        "GET /api/v1/library",
+        {
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: true }),
+        },
+      ],
+      [
+        "GET /.well-known/custd.json",
+        {
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ app: "done-when" }),
+        },
+      ],
+      [
+        "DELETE /api/v1/meeting-runs/run-1",
+        { status: 204, contentType: null, body: "" },
+      ],
+      [
+        "GET /api/v1/meeting-runs/missing",
+        {
+          status: 404,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "not_found", message: "Missing" }),
+        },
+      ],
+      [
+        "POST /api/v1/meeting-runs/done/events",
+        {
+          status: 409,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "run_finished", message: "Finished" }),
+        },
+      ],
+    ]);
+    const invokeCalls: { cmd: string; args: Record<string, unknown> | undefined }[] = [];
+    const transport: DesktopTransport = {
+      invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        invokeCalls.push({ cmd, args });
+        const req = args?.["request"] as { method: string; path: string };
+        const res = responses.get(`${req.method} ${req.path}`);
+        if (!res) {
+          return Promise.reject(new Error(`Unexpected request ${req.method} ${req.path}`));
+        }
+        return Promise.resolve(res) as Promise<T>;
+      },
+    };
+    const tauriFetch = createTauriFetch(transport);
+
+    const okRes = await tauriFetch("/api/v1/library", {
+      headers: { Authorization: "Bearer tok-1" },
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({ ok: true });
+
+    const wellKnownRes = await tauriFetch("/.well-known/custd.json");
+    expect(wellKnownRes.status).toBe(200);
+    expect(await wellKnownRes.json()).toEqual({ app: "done-when" });
+
+    const noContentRes = await tauriFetch("/api/v1/meeting-runs/run-1", {
+      method: "DELETE",
+    });
+    expect(noContentRes.status).toBe(204);
+    expect(await noContentRes.text()).toBe("");
+
+    const notFoundRes = await tauriFetch("/api/v1/meeting-runs/missing");
+    expect(notFoundRes.status).toBe(404);
+    expect(await notFoundRes.json()).toEqual({
+      error: "not_found",
+      message: "Missing",
+    });
+
+    const conflictRes = await tauriFetch("/api/v1/meeting-runs/done/events", {
+      method: "POST",
+      body: JSON.stringify({ events: [] }),
+      headers: { "Content-Type": "application/json" },
+    });
+    expect(conflictRes.status).toBe(409);
+
+    expect(invokeCalls[0]).toEqual({
+      cmd: "desktop_api_request",
+      args: {
+        request: {
+          method: "GET",
+          path: "/api/v1/library",
+          body: null,
+          headers: [{ name: "authorization", value: "Bearer tok-1" }],
+        },
+      },
+    });
+  });
+
+  it("passes non-API external URLs through to globalThis.fetch", async () => {
+    const transport: DesktopTransport = {
+      invoke: vi.fn(() => Promise.reject(new Error("Should not invoke Tauri"))),
+    };
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response("external", { status: 200 }));
+    try {
+      const tauriFetch = createTauriFetch(transport);
+      const res = await tauriFetch("https://cdn.example.com/asset.js");
+      expect(await res.text()).toBe("external");
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+});
+
+describe("MeetingSummaryPage desktop file export", () => {
+  it("saves summary markdown to default path and reveals the saved file", async () => {
+    const snapshot: RunSnapshotDto = {
+      run: {
+        id: "run-sum-1",
+        templateId: "weekly-sync",
+        templateHash: "hash-1",
+        resolvedTemplateYaml: `title: Weekly Sync\ndurationMinutes: 30\nsections:\n  - slug: check-in\n    title: Check-in\n    weight: 1\n`,
+        startedAt: "2026-12-21T10:00:00.000Z",
+        durationMinutes: 30,
+        completedAt: "2026-12-21T10:25:00.000Z",
+        changeSeq: 2,
+        createdAt: "2026-12-21T10:00:00.000Z",
+        updatedAt: "2026-12-21T10:25:00.000Z",
+      },
+      events: [],
+      notes: [],
+      ratings: [],
+      serverTime: "2026-12-21T10:25:00.000Z",
+    };
+    const client = new MeetingHudApiClient({
+      fetchImpl: vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(snapshot), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        ),
+      ),
+    });
+    const getDefaultSummaryPath = vi.fn((suggestedFilename: string) =>
+      Promise.resolve(`/Users/test/Meetings/${suggestedFilename}`),
+    );
+    const saveSummaryMarkdown = vi.fn<
+      (path: string, markdown: string) => Promise<void>
+    >(() => Promise.resolve());
+    const revealInFileManager = vi.fn<(path: string) => Promise<void>>(() =>
+      Promise.resolve(),
+    );
+    const desktopBridge = createMockDesktopBridge({
+      getDefaultSummaryPath,
+      saveSummaryMarkdown,
+      revealInFileManager,
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/meet/summary/run-sum-1"]}>
+          <Routes>
+            <Route
+              path="/meet/summary/:runId"
+              element={
+                <MeetingSummaryPage
+                  client={client}
+                  desktopBridge={desktopBridge}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Save to file…" })).toBeTruthy();
+    });
+    expect(
+      screen.queryByRole("button", { name: "Reveal in file manager" }),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save to file…" }));
+
+    await waitFor(() => {
+      expect(getDefaultSummaryPath).toHaveBeenCalledTimes(1);
+      expect(saveSummaryMarkdown).toHaveBeenCalledTimes(1);
+      expect(
+        screen.getByRole("button", { name: "Reveal in file manager" }),
+      ).toBeTruthy();
+    });
+
+    const saveCalls = saveSummaryMarkdown.mock.calls;
+    const savedPath = saveCalls[0]?.[0];
+    expect(savedPath).toMatch(/^\/Users\/test\/Meetings\/.*\.md$/);
+    expect(saveCalls[0]?.[1]).toContain("title: Weekly Sync");
+    expect(saveCalls[0]?.[1]).toContain("# Check-in");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal in file manager" }),
+    );
+    await waitFor(() => {
+      expect(revealInFileManager).toHaveBeenCalledWith(savedPath);
+    });
   });
 });

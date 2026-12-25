@@ -4,6 +4,7 @@
 pub mod api;
 pub mod dto;
 pub mod error;
+pub mod http_proxy;
 pub mod import;
 pub mod items_api;
 pub mod local_store;
@@ -23,6 +24,7 @@ pub use dto::{
     UpsertNoteRequest, UpsertRollCallRequest,
 };
 pub use error::{ClientError, ClientResult};
+pub use http_proxy::{RawHttpHeader, RawHttpResponse};
 pub use import::{ImportReport, import_workspace};
 pub use items_api::{DoneWhenItemLink, DoneWhenItemsClient, USER_TOKEN_HEADER};
 pub use local_store::{LocalRunSnapshot, LocalStore, OutboxOp, OutboxOpKind};

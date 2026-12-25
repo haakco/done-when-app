@@ -33,8 +33,30 @@ cp "$BINARY" "$APP/Contents/MacOS/MeetingHUD"
 cp "$PACKAGE_DIR/Resources/Info.plist" "$APP/Contents/Info.plist"
 cp "$ICON_BUILD/Assets.car" "$ICON_BUILD/MeetingHUD.icns" "$APP/Contents/Resources/"
 
-# Ad-hoc signature: enough for the app to launch locally and keep its
-# UserDefaults identity across rebuilds.
-codesign --force --sign - "$APP" >/dev/null
+if [[ -n "${MACOS_SIGN_IDENTITY:-}" ]]; then
+  codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$APP"
+  codesign --verify --deep --strict "$APP"
+else
+  # Ad-hoc signature: enough for the app to launch locally and keep its
+  # UserDefaults identity across rebuilds.
+  codesign --force --sign - "$APP" >/dev/null
+fi
+
+if [[ -n "${BUNDLE_ZIP_OUT:-}" ]]; then
+  mkdir -p "$(dirname -- "$BUNDLE_ZIP_OUT")"
+  rm -f "$BUNDLE_ZIP_OUT"
+  ditto -c -k --keepParent "$APP" "$BUNDLE_ZIP_OUT"
+fi
+
+if [[ -n "${MACOS_SIGN_IDENTITY:-}" && -n "${BUNDLE_ZIP_OUT:-}" && -n "${APPLE_API_KEY_PATH:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER:-}" ]]; then
+  xcrun notarytool submit "$BUNDLE_ZIP_OUT" \
+    --key "$APPLE_API_KEY_PATH" \
+    --key-id "$APPLE_API_KEY_ID" \
+    --issuer "$APPLE_API_ISSUER" \
+    --wait
+  xcrun stapler staple "$APP"
+  rm -f "$BUNDLE_ZIP_OUT"
+  ditto -c -k --keepParent "$APP" "$BUNDLE_ZIP_OUT"
+fi
 
 echo "Built $APP"

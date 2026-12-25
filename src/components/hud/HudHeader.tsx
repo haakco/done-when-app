@@ -30,6 +30,9 @@ export interface HudHeaderProps {
   readonly rollCallOpen: boolean;
   readonly onToggleRollCall: () => void;
   readonly onRollCallChange: (next: RollCallData) => void;
+  readonly showOverlayToggle?: boolean | undefined;
+  readonly overlayOpen?: boolean | undefined;
+  readonly onToggleOverlay?: (() => void) | undefined;
 }
 
 export function HudHeader({
@@ -49,6 +52,9 @@ export function HudHeader({
   rollCallOpen,
   onToggleRollCall,
   onRollCallChange,
+  showOverlayToggle = false,
+  overlayOpen = false,
+  onToggleOverlay,
 }: HudHeaderProps) {
   const rollCallBtnRef = useRef<HTMLButtonElement | null>(null);
   const startedAtMs = Date.parse(startedAt);
@@ -109,6 +115,16 @@ export function HudHeader({
                   />
                 ) : null}
               </div>
+            ) : null}
+            {showOverlayToggle && onToggleOverlay ? (
+              <button
+                type="button"
+                className={`hud-chip${overlayOpen ? " hud-chip--select" : ""}`}
+                aria-expanded={overlayOpen}
+                onClick={onToggleOverlay}
+              >
+                Overlay
+              </button>
             ) : null}
             {!readOnly ? (
               <Link to="/meet" className="hud-chip hud-chip--quiet">

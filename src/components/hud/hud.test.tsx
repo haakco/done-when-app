@@ -7,6 +7,11 @@ import {
   MeetingHudApiClient,
   type RunSnapshotDto,
 } from "../../data/meeting-hud-api";
+import type {
+  DesktopBridge,
+  OverlaySettings,
+  PlatformCapabilities,
+} from "../desktop/desktop-bridge";
 import { MeetingHudPage } from "../../pages/MeetingHudPage";
 import { MeetingShareHudPage } from "../../pages/MeetingShareHudPage";
 import {
@@ -598,5 +603,250 @@ describe("MeetingHudPage and MeetingShareHudPage realtime channel", () => {
       expect(status?.getAttribute("data-sync-status")).toBe("live");
       expect(status?.textContent).toBe("Live");
     });
+  });
+});
+
+const DESKTOP_SUPPORTED_CAPS: PlatformCapabilities = {
+  os: "macos",
+  isWayland: false,
+  alwaysOnTopSupported: true,
+  alwaysOnTopReason: null,
+  positioningSupported: true,
+  positioningReason: null,
+  transparencySupported: true,
+  transparencyReason: null,
+  clickThroughSupported: true,
+  clickThroughReason: null,
+  shortcutsSupported: true,
+  shortcutsReason: null,
+};
+
+const DESKTOP_WAYLAND_CAPS: PlatformCapabilities = {
+  os: "linux",
+  isWayland: true,
+  alwaysOnTopSupported: false,
+  alwaysOnTopReason: "Wayland restricts always-on-top.",
+  positioningSupported: false,
+  positioningReason: "Wayland controls window placement.",
+  transparencySupported: false,
+  transparencyReason: "Compositor transparency unavailable.",
+  clickThroughSupported: false,
+  clickThroughReason: "Wayland click-through unavailable.",
+  shortcutsSupported: false,
+  shortcutsReason: "macOS only.",
+};
+
+const INITIAL_OVERLAY_SETTINGS: OverlaySettings = {
+  backgroundColor: "#0d1117",
+  opacity: 100,
+  alwaysOnTop: false,
+  clickThrough: false,
+};
+
+function makeDesktopBridge(
+  capabilities: PlatformCapabilities = DESKTOP_SUPPORTED_CAPS,
+): DesktopBridge {
+  return {
+    getDesktopSession: vi.fn(() =>
+      Promise.resolve({
+        host: "https://donewhen.example",
+        signedIn: true,
+        authAvailable: true,
+      }),
+    ),
+    desktopSignIn: vi.fn(() =>
+      Promise.resolve({
+        host: "https://donewhen.example",
+        signedIn: true,
+        authAvailable: true,
+      }),
+    ),
+    desktopSignOut: vi.fn(() =>
+      Promise.resolve({
+        host: "https://donewhen.example",
+        signedIn: false,
+        authAvailable: true,
+      }),
+    ),
+    desktopApiRequest: vi.fn(() =>
+      Promise.resolve({ status: 200, contentType: "application/json", body: "{}" }),
+    ),
+    getDefaultSummaryPath: vi.fn((name: string) =>
+      Promise.resolve(`/tmp/${name}`),
+    ),
+    importMeetingHudFolder: vi.fn(() => Promise.resolve({})),
+    getPlatformCapabilities: vi.fn(() => Promise.resolve(capabilities)),
+    setAlwaysOnTop: vi.fn(() => Promise.resolve()),
+    snapRightQuarter: vi.fn(() => Promise.resolve()),
+    setClickThrough: vi.fn(() => Promise.resolve()),
+    getOverlaySettings: vi.fn(() => Promise.resolve(INITIAL_OVERLAY_SETTINGS)),
+    saveOverlaySettings: vi.fn((next: OverlaySettings) =>
+      Promise.resolve(next),
+    ),
+    resetOverlaySettings: vi.fn(() =>
+      Promise.resolve(INITIAL_OVERLAY_SETTINGS),
+    ),
+    getActionStore: vi.fn(() =>
+      Promise.resolve({ allowEverything: false, rules: [] }),
+    ),
+    saveActionRule: vi.fn(() =>
+      Promise.resolve({ allowEverything: false, rules: [] }),
+    ),
+    deleteActionRule: vi.fn(() =>
+      Promise.resolve({ allowEverything: false, rules: [] }),
+    ),
+    setAllowEverything: vi.fn(() =>
+      Promise.resolve({ allowEverything: false, rules: [] }),
+    ),
+    evaluateAction: vi.fn(() => Promise.resolve("willAsk" as const)),
+    runAction: vi.fn(() =>
+      Promise.resolve({ exitCode: 0, stdout: "", stderr: "", success: true }),
+    ),
+    saveSummaryMarkdown: vi.fn(() => Promise.resolve()),
+    revealInFileManager: vi.fn(() => Promise.resolve()),
+  };
+}
+
+function renderDesktopHudPage(desktopBridge: DesktopBridge) {
+  const fakeChannel = createFakeRealtimeChannel({ initialMode: "live" });
+  const mockFetch = vi.fn((input: RequestInfo | URL) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.endsWith("/realtime-grant")) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            channel: "run.run-rt-1",
+            token: "grant-1",
+            expiresAt: "2026-12-21T12:00:00.000Z",
+            serverTime: STARTED_AT,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    }
+    return Promise.resolve(
+      new Response(JSON.stringify(makeRunSnapshot(false)), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+  });
+  const client = new MeetingHudApiClient({ fetchImpl: mockFetch });
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/meet/run/run-rt-1"]}>
+        <Routes>
+          <Route
+            path="/meet/run/:runId"
+            element={
+              <MeetingHudPage
+                client={client}
+                watchChannel={fakeChannel.watchChannel}
+                desktopBridge={desktopBridge}
+              />
+            }
+          />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+describe("MeetingHudPage desktop overlay integration", () => {
+  it("toggles Overlay settings with button and 'o' key, suppresses 'o' in notes, and updates CSS vars", async () => {
+    const saveOverlaySettings = vi.fn((next: OverlaySettings) =>
+      Promise.resolve(next),
+    );
+    const bridge = {
+      ...makeDesktopBridge(DESKTOP_SUPPORTED_CAPS),
+      saveOverlaySettings,
+    };
+    const { container, unmount } = renderDesktopHudPage(bridge);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Overlay" })).toBeTruthy();
+    });
+    expect(
+      document.documentElement.classList.contains("desktop-hud-transparent"),
+    ).toBe(true);
+
+    // Open with button
+    fireEvent.click(screen.getByRole("button", { name: "Overlay" }));
+    await waitFor(() => {
+      expect(screen.getByText("Overlay settings")).toBeTruthy();
+    });
+
+    // Update opacity and colour -> live CSS vars + translucent class + saveOverlaySettings
+    fireEvent.change(screen.getByLabelText("Background opacity"), {
+      target: { value: "50" },
+    });
+    fireEvent.change(screen.getByLabelText("Background colour hex value"), {
+      target: { value: "#112233" },
+    });
+
+    const hudRoot = container.querySelector(".hud-root") as HTMLElement;
+    expect(hudRoot.classList.contains("hud-root--translucent")).toBe(true);
+    expect(hudRoot.style.getPropertyValue("--hud-bg-opacity")).toBe("50");
+    expect(hudRoot.style.getPropertyValue("--hud-bg-color")).toBe("#112233");
+    expect(saveOverlaySettings).toHaveBeenCalledWith({
+      ...INITIAL_OVERLAY_SETTINGS,
+      opacity: 50,
+    });
+
+    // Close with 'o' key
+    fireEvent.keyDown(window, { key: "o" });
+    expect(screen.queryByText("Overlay settings")).toBeNull();
+
+    // Suppress 'o' while typing inside Notes textarea
+    const notesBox = screen.getByRole("textbox", { name: /Notes/i });
+    fireEvent.keyDown(notesBox, { key: "o" });
+    expect(screen.queryByText("Overlay settings")).toBeNull();
+
+    // Clean up removes transparent class
+    unmount();
+    expect(
+      document.documentElement.classList.contains("desktop-hud-transparent"),
+    ).toBe(false);
+  });
+
+  it("disables unsupported overlay controls with Wayland reasons", async () => {
+    const bridge = makeDesktopBridge(DESKTOP_WAYLAND_CAPS);
+    renderDesktopHudPage(bridge);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Overlay" })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Overlay" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Overlay settings")).toBeTruthy();
+    });
+
+    expect(
+      screen.getByLabelText<HTMLInputElement>("Always on top").disabled,
+    ).toBe(true);
+    expect(
+      screen.getByLabelText<HTMLInputElement>("Click-through empty area")
+        .disabled,
+    ).toBe(true);
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", {
+        name: "Snap to right quarter",
+      }).disabled,
+    ).toBe(true);
+
+    expect(screen.getByText("Wayland restricts always-on-top.")).toBeTruthy();
+    expect(screen.getByText("Wayland controls window placement.")).toBeTruthy();
+    expect(screen.getByText("Wayland click-through unavailable.")).toBeTruthy();
   });
 });

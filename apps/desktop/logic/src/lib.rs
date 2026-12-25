@@ -1,8 +1,10 @@
 //! Pure domain logic for the Done When Tauri desktop app:
 //! - Device-local overlay settings (`overlay`)
 //! - Device-local action allow/deny rules, inventory, and shell-free execution (`actions`)
+//! - Desktop host validation/persistence and summary filename sanitization (`desktop_host`)
 
 pub mod actions;
+pub mod desktop_host;
 pub mod overlay;
 
 pub use actions::{
@@ -11,6 +13,10 @@ pub use actions::{
     ActionTypeGroup, ActionsInventory, actions_inventory, evaluate_action, execute_action,
     execute_command, execute_shortcut, load_action_rule_store, parse_rule_pattern,
     save_action_rule_store,
+};
+pub use desktop_host::{
+    DesktopConfig, DesktopHostError, load_desktop_config, normalize_desktop_host,
+    resolve_desktop_host, sanitize_summary_filename, save_desktop_config,
 };
 pub use overlay::{
     DEFAULT_BACKGROUND_COLOR, DEFAULT_OPACITY, OverlayError, OverlaySettings,

@@ -1,0 +1,296 @@
+//! Pure host-configuration and filename-sanitization helpers for the desktop shell.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+const DEFAULT_SUMMARY_BASENAME: &str = "meeting-summary";
+const MAX_SUMMARY_BASENAME_LEN: usize = 120;
+
+/// Errors raised while validating, loading, or persisting desktop host configuration.
+#[derive(Debug, Error)]
+pub enum DesktopHostError {
+    #[error("{0}")]
+    InvalidHost(String),
+    #[error("failed to access desktop config file {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse or encode desktop config file {path}: {source}")]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+}
+
+/// Persisted desktop host selection stored under `app_config_dir()/desktop-config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopConfig {
+    pub host: String,
+}
+
+/// Validates and normalizes a Done When desktop host URL (no trailing slash).
+///
+/// Permits `https://...` as well as loopback `http://127.0.0.1` and `http://localhost`.
+pub fn normalize_desktop_host(raw: &str) -> Result<String, DesktopHostError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(DesktopHostError::InvalidHost(
+            "Host URL must not be empty.".to_owned(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+        || trimmed.contains(['?', '#', '\\'])
+    {
+        return Err(DesktopHostError::InvalidHost(format!(
+            "Host URL contains invalid characters: {trimmed:?}"
+        )));
+    }
+
+    let valid = if let Some(rest) = trimmed.strip_prefix("https://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        !authority.is_empty()
+    } else if let Some(rest) = trimmed
+        .strip_prefix("http://127.0.0.1")
+        .or_else(|| trimmed.strip_prefix("http://localhost"))
+    {
+        rest.is_empty() || rest.starts_with(':') || rest.starts_with('/')
+    } else {
+        false
+    };
+
+    if !valid {
+        return Err(DesktopHostError::InvalidHost(
+            "Host URL must start with https://, http://127.0.0.1, or http://localhost.".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Loads desktop host config from disk, returning `default_host` when the file is missing.
+pub fn load_desktop_config(
+    path: &Path,
+    default_host: &str,
+) -> Result<DesktopConfig, DesktopHostError> {
+    let content = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DesktopConfig {
+                host: normalize_desktop_host(default_host)?,
+            });
+        }
+        Err(source) => {
+            return Err(DesktopHostError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let parsed: DesktopConfig =
+        serde_json::from_str(&content).map_err(|source| DesktopHostError::Json {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(DesktopConfig {
+        host: normalize_desktop_host(&parsed.host)?,
+    })
+}
+
+/// Validates and writes desktop host config to disk, creating parent directories if needed.
+pub fn save_desktop_config(
+    path: &Path,
+    config: &DesktopConfig,
+) -> Result<DesktopConfig, DesktopHostError> {
+    let normalized = DesktopConfig {
+        host: normalize_desktop_host(&config.host)?,
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| DesktopHostError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let json =
+        serde_json::to_string_pretty(&normalized).map_err(|source| DesktopHostError::Json {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    fs::write(path, json).map_err(|source| DesktopHostError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(normalized)
+}
+
+/// Resolves the active host using `env_override` (`DONE_WHEN_HOST`), then config file, then default.
+pub fn resolve_desktop_host(
+    env_override: Option<&str>,
+    config_path: &Path,
+    default_host: &str,
+) -> Result<String, DesktopHostError> {
+    if let Some(raw_env) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return normalize_desktop_host(raw_env);
+    }
+    Ok(load_desktop_config(config_path, default_host)?.host)
+}
+
+/// Sanitizes a suggested summary filename into a safe single basename ending in `.md`.
+#[must_use]
+pub fn sanitize_summary_filename(raw: &str) -> String {
+    let leaf = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+
+    let mut cleaned = String::with_capacity(leaf.len());
+    for ch in leaf.chars() {
+        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+
+    let without_traversal = cleaned.replace("..", "");
+    let trimmed = without_traversal.trim();
+    let stem = if trimmed.len() >= 3
+        && trimmed.as_bytes()[trimmed.len() - 3..].eq_ignore_ascii_case(b".md")
+    {
+        trimmed[..trimmed.len() - 3].trim().trim_matches('.')
+    } else {
+        trimmed.trim_matches('.')
+    };
+
+    let bounded: String = stem.chars().take(MAX_SUMMARY_BASENAME_LEN).collect();
+    let final_stem = bounded.trim().trim_matches('.');
+    if final_stem.is_empty() {
+        format!("{DEFAULT_SUMMARY_BASENAME}.md")
+    } else {
+        format!("{final_stem}.md")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn temp_config_path(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("done-when-desktop-host-{label}-{nanos}"))
+            .join("desktop-config.json")
+    }
+
+    #[test]
+    fn normalize_host_accepts_https_and_loopback_http() {
+        assert_eq!(
+            normalize_desktop_host("https://done-when.custd.dev/").unwrap(),
+            "https://done-when.custd.dev"
+        );
+        assert_eq!(
+            normalize_desktop_host("  http://127.0.0.1:4173/// ").unwrap(),
+            "http://127.0.0.1:4173"
+        );
+        assert_eq!(
+            normalize_desktop_host("http://localhost:8080").unwrap(),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            normalize_desktop_host("http://localhost").unwrap(),
+            "http://localhost"
+        );
+    }
+
+    #[test]
+    fn normalize_host_rejects_insecure_and_spoofed_urls() {
+        for bad in [
+            "",
+            "   ",
+            "http://done-when.custd.dev",
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "https://",
+            "https:///path",
+            "ftp://done-when.custd.dev",
+            "https://done-when.custd.dev?x=1",
+            "https://done-when.custd.dev#frag",
+            "https://done-when.custd.dev\\evil",
+            "https://done when.custd.dev",
+        ] {
+            assert!(
+                normalize_desktop_host(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_round_trips_and_respects_env_override() {
+        let path = temp_config_path("roundtrip");
+        let default_host = "https://done-when.custd.dev";
+
+        assert_eq!(
+            resolve_desktop_host(None, &path, default_host).unwrap(),
+            default_host
+        );
+
+        let saved = save_desktop_config(
+            &path,
+            &DesktopConfig {
+                host: "http://127.0.0.1:4173/".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.host, "http://127.0.0.1:4173");
+        assert_eq!(
+            resolve_desktop_host(None, &path, default_host).unwrap(),
+            "http://127.0.0.1:4173"
+        );
+        assert_eq!(
+            resolve_desktop_host(Some("https://staging.example.test/"), &path, default_host)
+                .unwrap(),
+            "https://staging.example.test"
+        );
+
+        if let Some(parent) = path.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn sanitize_summary_filename_strips_traversal_and_enforces_md() {
+        assert_eq!(sanitize_summary_filename("weekly-sync"), "weekly-sync.md");
+        assert_eq!(
+            sanitize_summary_filename("weekly-sync.md"),
+            "weekly-sync.md"
+        );
+        assert_eq!(
+            sanitize_summary_filename("weekly-sync.MD"),
+            "weekly-sync.md"
+        );
+        assert_eq!(sanitize_summary_filename("../../etc/passwd"), "passwd.md");
+        assert_eq!(
+            sanitize_summary_filename("dir\\sub\\Report: Q4*.md"),
+            "Report Q4.md"
+        );
+        assert_eq!(sanitize_summary_filename(".."), "meeting-summary.md");
+        assert_eq!(sanitize_summary_filename("   "), "meeting-summary.md");
+        assert_eq!(sanitize_summary_filename(".md"), "meeting-summary.md");
+    }
+}

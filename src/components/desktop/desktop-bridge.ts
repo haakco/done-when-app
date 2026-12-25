@@ -1,3 +1,5 @@
+import type { MachineAction } from "../../lib/meeting-hud-core";
+
 export interface PlatformCapabilities {
   readonly os: string;
   readonly isWayland: boolean;
@@ -118,7 +120,47 @@ export function isTauriDesktop(): boolean {
   return getTauriInternals() !== null;
 }
 
+export interface DesktopSessionInfo {
+  readonly host: string;
+  readonly signedIn: boolean;
+  readonly authAvailable: boolean;
+}
+
+export interface DesktopApiHeader {
+  readonly name: string;
+  readonly value: string;
+}
+
+export interface DesktopApiRequest {
+  readonly method: string;
+  readonly path: string;
+  readonly body?: string | null;
+  readonly headers: readonly DesktopApiHeader[];
+}
+
+export interface DesktopApiResponse {
+  readonly status: number;
+  readonly contentType: string | null;
+  readonly body: string;
+}
+
+export interface DesktopImportReport {
+  readonly typesImported?: number;
+  readonly typesSkipped?: number;
+  readonly runsImported?: number;
+  readonly runsSkipped?: number;
+  readonly eventsImported?: number;
+  readonly notesImported?: number;
+  readonly ratingsImported?: number;
+}
+
 export interface DesktopBridge {
+  getDesktopSession(): Promise<DesktopSessionInfo>;
+  desktopSignIn(): Promise<DesktopSessionInfo>;
+  desktopSignOut(): Promise<DesktopSessionInfo>;
+  desktopApiRequest(request: DesktopApiRequest): Promise<DesktopApiResponse>;
+  getDefaultSummaryPath(suggestedFilename: string): Promise<string>;
+  importMeetingHudFolder(folderPath: string): Promise<DesktopImportReport>;
   getPlatformCapabilities(): Promise<PlatformCapabilities>;
   setAlwaysOnTop(enabled: boolean): Promise<void>;
   snapRightQuarter(): Promise<void>;
@@ -165,6 +207,22 @@ export function createDesktopBridge(
   transport: DesktopTransport = createWindowTransport(),
 ): DesktopBridge {
   return {
+    getDesktopSession: () =>
+      transport.invoke<DesktopSessionInfo>("desktop_get_session"),
+    desktopSignIn: () =>
+      transport.invoke<DesktopSessionInfo>("desktop_sign_in"),
+    desktopSignOut: () =>
+      transport.invoke<DesktopSessionInfo>("desktop_sign_out"),
+    desktopApiRequest: (request) =>
+      transport.invoke<DesktopApiResponse>("desktop_api_request", { request }),
+    getDefaultSummaryPath: (suggestedFilename) =>
+      transport.invoke<string>("desktop_default_summary_path", {
+        suggestedFilename,
+      }),
+    importMeetingHudFolder: (folderPath) =>
+      transport.invoke<DesktopImportReport>("desktop_import_workspace", {
+        folderPath,
+      }),
     getPlatformCapabilities: () =>
       transport.invoke<PlatformCapabilities>("get_platform_capabilities"),
     setAlwaysOnTop: (enabled) =>
@@ -199,6 +257,121 @@ export function createDesktopBridge(
   };
 }
 
+function isProxiedPath(pathname: string): boolean {
+  return (
+    pathname.startsWith("/api/") ||
+    pathname.startsWith("/.well-known/custd.json")
+  );
+}
+
+function resolveProxiedPath(input: RequestInfo | URL): string | null {
+  const raw =
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.href
+        : input.url;
+
+  if (raw.startsWith("/")) {
+    if (raw.startsWith("//")) return null;
+    try {
+      const parsed = new URL(raw, "http://localhost");
+      return isProxiedPath(parsed.pathname)
+        ? `${parsed.pathname}${parsed.search}`
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const origin =
+    typeof window !== "undefined" ? window.location.origin : null;
+  if (!origin) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.origin !== origin) return null;
+    return isProxiedPath(parsed.pathname)
+      ? `${parsed.pathname}${parsed.search}`
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function collectHeaders(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): DesktopApiHeader[] {
+  const merged = new Headers(
+    input instanceof Request ? input.headers : undefined,
+  );
+  if (init?.headers) {
+    new Headers(init.headers).forEach((value, name) => {
+      merged.set(name, value);
+    });
+  }
+  const headers: DesktopApiHeader[] = [];
+  merged.forEach((value, name) => {
+    headers.push({ name, value });
+  });
+  return headers;
+}
+
+export function createTauriFetch(
+  transport: DesktopTransport = createWindowTransport(),
+): typeof fetch {
+  return async (
+    input: RequestInfo | URL,
+    init?: RequestInit,
+  ): Promise<Response> => {
+    const proxiedPath = resolveProxiedPath(input);
+    if (proxiedPath === null) {
+      return globalThis.fetch(input, init);
+    }
+
+    const method = (
+      init?.method ?? (input instanceof Request ? input.method : "GET")
+    ).toUpperCase();
+    const headers = collectHeaders(input, init);
+
+    let body: string | null = null;
+    if (typeof init?.body === "string") {
+      body = init.body;
+    } else if (
+      init?.body === undefined &&
+      input instanceof Request &&
+      method !== "GET" &&
+      method !== "HEAD"
+    ) {
+      const text = await input.clone().text();
+      body = text.length > 0 ? text : null;
+    }
+
+    const request: DesktopApiRequest = {
+      method,
+      path: proxiedPath,
+      body,
+      headers,
+    };
+    const res = await transport.invoke<DesktopApiResponse>(
+      "desktop_api_request",
+      { request },
+    );
+    const responseBody =
+      res.status === 204 || res.status === 304 || method === "HEAD"
+        ? null
+        : res.body;
+    const responseHeaders: Record<string, string> = {};
+    if (res.contentType) {
+      responseHeaders["Content-Type"] = res.contentType;
+    }
+    return new Response(responseBody, {
+      status: res.status,
+      headers: responseHeaders,
+    });
+  };
+}
+
 export function formatOverlayBackground(
   backgroundColor: string,
   opacity: number,
@@ -222,4 +395,184 @@ export function suggestWildcardPattern(spec: ActionSpec): string {
     return firstWord ? `shortcut: ${firstWord} *` : `shortcut: ${spec.name}`;
   }
   return `${spec.program} *`;
+}
+
+export function machineActionToSpec(action: MachineAction): ActionSpec {
+  if ("shortcut" in action) {
+    return { kind: "shortcut", name: action.shortcut };
+  }
+  return {
+    kind: "command",
+    program: action.command.program,
+    args: action.command.args,
+  };
+}
+
+export function formatActionSpec(spec: ActionSpec): string {
+  if (spec.kind === "shortcut") {
+    return `shortcut: ${spec.name}`;
+  }
+  return spec.args.length > 0
+    ? `${spec.program} ${spec.args.join(" ")}`
+    : spec.program;
+}
+
+export function exactPatternForSpec(spec: ActionSpec): ActionPattern {
+  if (spec.kind === "shortcut") {
+    return { kind: "shortcut", pattern: spec.name };
+  }
+  return {
+    kind: "command",
+    program: spec.program,
+    argPatterns: [...spec.args],
+  };
+}
+
+export function parseActionPatternInput(input: string): ActionPattern | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase().startsWith("shortcut:")) {
+    const pattern = trimmed.slice("shortcut:".length).trim();
+    return pattern ? { kind: "shortcut", pattern } : null;
+  }
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  const program = parts[0];
+  if (!program) return null;
+  return {
+    kind: "command",
+    program,
+    argPatterns: parts.slice(1),
+  };
+}
+
+function wildcardMatch(pattern: string, text: string): boolean {
+  if (pattern === "*") return true;
+  if (!pattern.includes("*")) return pattern === text;
+  const escaped = pattern
+    .split("*")
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join(".*");
+  return new RegExp(`^${escaped}$`).test(text);
+}
+
+function matchArgs(
+  argPatterns: readonly string[],
+  args: readonly string[],
+): boolean {
+  if (argPatterns.length === 0) return args.length === 0;
+  let pi = 0;
+  let ai = 0;
+  while (pi < argPatterns.length && ai < args.length) {
+    const pat = argPatterns[pi] ?? "";
+    const arg = args[ai] ?? "";
+    if (pat === "*" && pi === argPatterns.length - 1) return true;
+    if (!wildcardMatch(pat, arg)) return false;
+    pi += 1;
+    ai += 1;
+  }
+  return (
+    pi === argPatterns.length && ai === args.length
+  ) || (pi === argPatterns.length - 1 && argPatterns[pi] === "*" && ai === args.length);
+}
+
+function patternMatchesSpec(pattern: ActionPattern, spec: ActionSpec): boolean {
+  if (pattern.kind === "shortcut" && spec.kind === "shortcut") {
+    return wildcardMatch(pattern.pattern, spec.name);
+  }
+  if (pattern.kind === "command" && spec.kind === "command") {
+    return (
+      wildcardMatch(pattern.program, spec.program) &&
+      matchArgs(pattern.argPatterns, spec.args)
+    );
+  }
+  return false;
+}
+
+export function evaluateActionWithStore(
+  spec: ActionSpec,
+  store: ActionRuleStore,
+): ActionDecision {
+  let allowed = false;
+  for (const rule of store.rules) {
+    if (!patternMatchesSpec(rule.pattern, spec)) continue;
+    if (rule.effect === "deny") return "blocked";
+    allowed = true;
+  }
+  return allowed || store.allowEverything ? "allowedByRule" : "willAsk";
+}
+
+export interface ActionInventorySource {
+  readonly typeId: string;
+  readonly typeTitle: string;
+  readonly sections: readonly {
+    readonly slug: string;
+    readonly title: string;
+    readonly machineAction?: MachineAction | undefined;
+  }[];
+}
+
+export function buildActionsInventory(
+  sources: readonly ActionInventorySource[],
+  store: ActionRuleStore,
+  onlyWillAsk: boolean,
+): ActionsInventory {
+  const allItems: ActionInventoryItem[] = [];
+  const groups: ActionTypeGroup[] = [];
+  let totalActions = 0;
+  let willAskCount = 0;
+  let blockedCount = 0;
+  let allowedCount = 0;
+
+  for (const source of sources) {
+    const sections: ActionSectionGroup[] = [];
+    for (const section of source.sections) {
+      if (!section.machineAction) continue;
+      const spec = machineActionToSpec(section.machineAction);
+      const decision = evaluateActionWithStore(spec, store);
+      const item: ActionInventoryItem = {
+        typeId: source.typeId,
+        sectionSlug: section.slug,
+        sectionTitle: section.title,
+        label: section.title,
+        spec,
+        displayCommand: formatActionSpec(spec),
+        decision,
+      };
+      allItems.push(item);
+      totalActions += 1;
+      if (decision === "willAsk") willAskCount += 1;
+      else if (decision === "blocked") blockedCount += 1;
+      else allowedCount += 1;
+
+      if (onlyWillAsk && decision !== "willAsk") continue;
+      sections.push({
+        sectionSlug: section.slug,
+        sectionTitle: section.title,
+        items: [item],
+      });
+    }
+    if (sections.length > 0) {
+      groups.push({
+        typeId: source.typeId,
+        typeTitle: source.typeTitle,
+        sections,
+      });
+    }
+  }
+
+  const ruleCoverage: ActionRuleCoverage[] = store.rules.map((rule) => ({
+    ruleId: rule.id,
+    matchedCount: allItems.filter((item) =>
+      patternMatchesSpec(rule.pattern, item.spec),
+    ).length,
+  }));
+
+  return {
+    groups,
+    ruleCoverage,
+    totalActions,
+    willAskCount,
+    blockedCount,
+    allowedCount,
+  };
 }

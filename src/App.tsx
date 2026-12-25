@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect } from "react";
 import { NewPlanPage } from "./pages/NewPlanPage";
-import { Outlet, Route, Routes, useLocation } from "react-router";
+import { Navigate, Outlet, Route, Routes, useLocation } from "react-router";
+import { isTauriDesktop } from "./components/desktop/desktop-bridge";
 import { Layout } from "./components/Layout";
 import { DEFAULT_DESCRIPTION, DEFAULT_TITLE, publicRouteFor } from "./public-routes";
 import { ApiPage } from "./pages/ApiPage";
@@ -48,7 +49,12 @@ export function App() {
       <Route path="meet/run/:runId" element={<Suspense fallback={<p role="status">Loading HUD…</p>}><MeetingHudPage /></Suspense>} />
       <Route path="meet/share/:token" element={<Suspense fallback={<p role="status">Loading meeting…</p>}><MeetingShareHudPage /></Suspense>} />
       <Route element={<Layout />}>
-        <Route index element={<HomePage />} />
+        <Route
+          index
+          element={
+            isTauriDesktop() ? <Navigate to="/meet" replace /> : <HomePage />
+          }
+        />
         <Route path="examples" element={<Suspense fallback={<p role="status">Loading example…</p>}>
           <Outlet />
         </Suspense>}>

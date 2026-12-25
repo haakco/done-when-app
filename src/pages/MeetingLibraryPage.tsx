@@ -1,6 +1,19 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { type ChangeEvent, type SubmitEvent, useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router";
+import { ActionsListModal } from "../components/desktop/ActionsListModal";
+import {
+  buildActionsInventory,
+  createDesktopBridge,
+  exactPatternForSpec,
+  isTauriDesktop,
+  type ActionInventoryItem,
+  type ActionInventorySource,
+  type ActionRuleStore,
+  type DesktopBridge,
+  type DesktopSessionInfo,
+} from "../components/desktop/desktop-bridge";
+import { createClientId } from "../components/hud/hud-helpers";
 import {
   createBrowserMeetingClient,
   getOrMintOwnerToken,
@@ -253,10 +266,20 @@ function RunRow({
   );
 }
 
-export function MeetingLibraryPage() {
+export interface MeetingLibraryPageProps {
+  readonly desktopBridge?: DesktopBridge | null;
+}
+
+export function MeetingLibraryPage({
+  desktopBridge: providedDesktopBridge,
+}: MeetingLibraryPageProps = {}) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const client = useMemo(() => createBrowserMeetingClient(), []);
+  const desktopBridge = useMemo<DesktopBridge | null>(() => {
+    if (providedDesktopBridge !== undefined) return providedDesktopBridge;
+    return isTauriDesktop() ? createDesktopBridge() : null;
+  }, [providedDesktopBridge]);
   const libraryQuery = useMeetingLibrary(client);
   const { saveType } = useMeetingMutations(client);
 
@@ -264,6 +287,38 @@ export function MeetingLibraryPage() {
   const [importErrors, setImportErrors] = useState<readonly TemplateParseError[]>([]);
   const [importStatus, setImportStatus] = useState<string | null>(null);
   const [tokenError, setTokenError] = useState<string | null>(null);
+
+  const [desktopSession, setDesktopSession] = useState<DesktopSessionInfo | null>(null);
+  const [desktopBusy, setDesktopBusy] = useState(false);
+  const [desktopError, setDesktopError] = useState<string | null>(null);
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const [onlyWillAsk, setOnlyWillAsk] = useState(false);
+  const [actionStore, setActionStore] = useState<ActionRuleStore>({
+    allowEverything: false,
+    rules: [],
+  });
+  const [actionSources, setActionSources] = useState<readonly ActionInventorySource[]>([]);
+
+  useEffect(() => {
+    if (!desktopBridge) return undefined;
+    let active = true;
+    void desktopBridge
+      .getDesktopSession()
+      .then((session) => {
+        if (!active) return;
+        setDesktopSession(session);
+        setDesktopError(null);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setDesktopError(
+          err instanceof Error ? err.message : "Could not load desktop session.",
+        );
+      });
+    return () => {
+      active = false;
+    };
+  }, [desktopBridge]);
 
   useEffect(() => {
     let active = true;
@@ -362,12 +417,179 @@ export function MeetingLibraryPage() {
     return map;
   }, [library?.types]);
 
+  const inventory = useMemo(
+    () => buildActionsInventory(actionSources, actionStore, onlyWillAsk),
+    [actionSources, actionStore, onlyWillAsk],
+  );
+
+  async function handleDesktopAuthToggle(): Promise<void> {
+    if (!desktopBridge || !desktopSession || desktopBusy) return;
+    setDesktopBusy(true);
+    setDesktopError(null);
+    try {
+      const next = desktopSession.signedIn
+        ? await desktopBridge.desktopSignOut()
+        : await desktopBridge.desktopSignIn();
+      setDesktopSession(next);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() }),
+        queryClient.invalidateQueries({ queryKey: meetingQueryKeys.types() }),
+      ]);
+    } catch (err) {
+      setDesktopError(
+        err instanceof Error
+          ? err.message
+          : desktopSession.signedIn
+            ? "Could not sign out."
+            : "Could not sign in.",
+      );
+    } finally {
+      setDesktopBusy(false);
+    }
+  }
+
+  async function handleOpenActions(): Promise<void> {
+    if (!desktopBridge) return;
+    setDesktopError(null);
+    setActionsOpen(true);
+    try {
+      const store = await desktopBridge.getActionStore();
+      setActionStore(store);
+      const types = library?.types ?? [];
+      const fetched = await Promise.allSettled(
+        types.map((t) => client.getMeetingType(t.id)),
+      );
+      const sources: ActionInventorySource[] = [];
+      for (const res of fetched) {
+        if (res.status !== "fulfilled") continue;
+        const parsed = parseMeetingYaml(res.value.type.yamlContent);
+        if (!parsed.ok) continue;
+        sources.push({
+          typeId: res.value.type.id,
+          typeTitle: res.value.type.title,
+          sections: parsed.template.sections,
+        });
+      }
+      setActionSources(sources);
+    } catch (err) {
+      setDesktopError(
+        err instanceof Error ? err.message : "Could not load desktop actions.",
+      );
+    }
+  }
+
+  function saveRuleForItems(
+    items: readonly ActionInventoryItem[],
+    effect: "allow" | "deny",
+  ): void {
+    if (!desktopBridge || items.length === 0) return;
+    void (async () => {
+      try {
+        let latest = actionStore;
+        for (const item of items) {
+          latest = await desktopBridge.saveActionRule({
+            id: createClientId(),
+            effect,
+            pattern: exactPatternForSpec(item.spec),
+          });
+        }
+        setActionStore(latest);
+      } catch (err) {
+        setDesktopError(
+          err instanceof Error ? err.message : "Could not save action rule.",
+        );
+      }
+    })();
+  }
+
+  function handleDeleteRule(ruleId: string): void {
+    if (!desktopBridge) return;
+    void desktopBridge
+      .deleteActionRule(ruleId)
+      .then((next) => {
+        setActionStore(next);
+      })
+      .catch((err: unknown) => {
+        setDesktopError(
+          err instanceof Error ? err.message : "Could not delete action rule.",
+        );
+      });
+  }
+
+  function handleSetAllowEverything(enabled: boolean): void {
+    if (!desktopBridge) return;
+    void desktopBridge
+      .setAllowEverything(enabled)
+      .then((next) => {
+        setActionStore(next);
+      })
+      .catch((err: unknown) => {
+        setDesktopError(
+          err instanceof Error ? err.message : "Could not update action setting.",
+        );
+      });
+  }
+
   const titleFor = (templateId: string): string => typeTitles.get(templateId) ?? "Meeting";
   const currentRun = library?.current;
   const otherUnfinished = (library?.unfinished ?? []).filter((run) => run.id !== currentRun?.id);
 
   return (
     <div className="meeting-paper">
+      {desktopBridge ? (
+        <div className="desktop-library-bar" role="region" aria-label="Desktop session">
+          <div className="desktop-library-meta">
+            <span>{desktopSession ? desktopSession.host : "Connecting…"}</span>
+            {desktopSession ? (
+              <span
+                className={
+                  desktopSession.signedIn
+                    ? "desktop-badge desktop-badge--allowed"
+                    : "desktop-badge desktop-badge--ask"
+                }
+              >
+                {desktopSession.signedIn ? "Signed in" : "Signed out"}
+              </span>
+            ) : null}
+          </div>
+          <div className="desktop-btn-row">
+            {desktopSession ? (
+              <button
+                type="button"
+                className="desktop-btn desktop-btn--primary"
+                disabled={
+                  desktopBusy ||
+                  (!desktopSession.signedIn && !desktopSession.authAvailable)
+                }
+                onClick={() => {
+                  void handleDesktopAuthToggle();
+                }}
+              >
+                {desktopBusy
+                  ? "Working…"
+                  : desktopSession.signedIn
+                    ? "Sign out"
+                    : "Sign in"}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="desktop-btn"
+              onClick={() => {
+                void handleOpenActions();
+              }}
+            >
+              Actions…
+            </button>
+          </div>
+          {desktopError ? (
+            <p className="desktop-library-error" role="alert">
+              {desktopError}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
       <header className="meeting-paper__header">
         <div>
           <h1>Meetings</h1>
@@ -536,6 +758,30 @@ export function MeetingLibraryPage() {
           </div>
         </details>
       </section>
+
+      {desktopBridge ? (
+        <ActionsListModal
+          open={actionsOpen}
+          inventory={inventory}
+          store={actionStore}
+          onlyWillAsk={onlyWillAsk}
+          onToggleOnlyWillAsk={setOnlyWillAsk}
+          onAllowItem={(item) => {
+            saveRuleForItems([item], "allow");
+          }}
+          onBlockItem={(item) => {
+            saveRuleForItems([item], "deny");
+          }}
+          onBulkAllow={(items) => {
+            saveRuleForItems(items, "allow");
+          }}
+          onDeleteRule={handleDeleteRule}
+          onSetAllowEverything={handleSetAllowEverything}
+          onClose={() => {
+            setActionsOpen(false);
+          }}
+        />
+      ) : null}
     </div>
   );
 }

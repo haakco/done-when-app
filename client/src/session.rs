@@ -134,6 +134,23 @@ impl ClientSession {
             None => client,
         })
     }
+
+    /// Imports a Meeting HUD workspace folder using this session and an optional IANA timezone
+    /// name (defaulting to UTC when omitted or blank).
+    pub fn import_workspace_with_tz_name(
+        &self,
+        folder: &std::path::Path,
+        tz_name: Option<&str>,
+    ) -> ClientResult<crate::import::ImportReport> {
+        let tz = match tz_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => name
+                .parse::<chrono_tz::Tz>()
+                .map_err(|_| ClientError::InvalidInput(format!("unknown IANA timezone: {name}")))?,
+            None => chrono_tz::UTC,
+        };
+        let api = crate::api::MeetingApiClient::from_session(self)?;
+        crate::import::import_workspace(folder, &api, tz)
+    }
 }
 
 /// One GET of a share-card PNG served by the app's host.

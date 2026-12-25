@@ -2,6 +2,10 @@ import type { BrowserSignIn } from "@haakco/custd-sdk";
 import { HOSTED_APP_STATUSES, type HostedApp } from "@haakco/custd-sdk/browser";
 import { CUSTD_HOSTED_APP_LOADING, useCustdHostedApp } from "@haakco/custd-react";
 import { useMemo } from "react";
+import {
+  createTauriFetch,
+  isTauriDesktop,
+} from "../components/desktop/desktop-bridge";
 import { DoneWhenItemsClient } from "./items-client";
 import { createDoneWhenData, type DoneWhenData } from "./source";
 
@@ -34,6 +38,7 @@ function itemsClientFor(app: HostedApp): DoneWhenItemsClient {
   if (!client) {
     client = new DoneWhenItemsClient({
       userToken: () => liveAccessToken(app.signIn),
+      ...(isTauriDesktop() ? { fetch: createTauriFetch() } : {}),
     });
     clientsByApp.set(app, client);
   } else {
