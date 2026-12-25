@@ -4,9 +4,8 @@
 
 use std::time::{Duration, Instant};
 
-use custd_sdk::{
-    AppForecastStoryObservation, AppItemRead, AppReadOptions, Conditional, MeasurementForecastRun,
-};
+use custd_sdk::{AppForecastStoryObservation, AppReadOptions, Conditional, MeasurementForecastRun};
+use done_when_client::AppItemRead;
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};

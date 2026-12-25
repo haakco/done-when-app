@@ -41,22 +41,50 @@ pub const OPERATIONS: &[(&str, Coverage)] = &[
     ("CustdClient::create_measurement_project", TENANT_ADMIN),
     ("CustdClient::list_measurement_projects", TENANT_ADMIN),
     ("CustdClient::get_measurement_project", TENANT_ADMIN),
+    ("CustdClient::update_measurement_project", TENANT_ADMIN),
+    (
+        "CustdClient::create_measurement_calibration_exercise",
+        TENANT_ADMIN,
+    ),
+    ("CustdClient::cancel_measurement_project", TENANT_ADMIN),
+    ("CustdClient::complete_project", TENANT_ADMIN),
+    (
+        "CustdClient::create_measurement_decision_model",
+        TENANT_ADMIN,
+    ),
+    (
+        "CustdClient::list_measurement_decision_models",
+        TENANT_ADMIN,
+    ),
+    ("CustdClient::get_measurement_decision_model", TENANT_ADMIN),
+    (
+        "CustdClient::update_measurement_decision_model",
+        TENANT_ADMIN,
+    ),
+    (
+        "CustdClient::archive_measurement_decision_model",
+        TENANT_ADMIN,
+    ),
+    ("CustdClient::create_project_estimate", TENANT_ADMIN),
+    ("CustdClient::list_project_estimates", TENANT_ADMIN),
+    ("CustdClient::get_measurement_import", TENANT_ADMIN),
     ("CustdClient::add_measurement_observations", TENANT_ADMIN),
     (
         "CustdClient::import_measurement_observations_csv",
         TENANT_ADMIN,
     ),
-    ("CustdClient::create_project_estimate", TENANT_ADMIN),
-    ("CustdClient::list_project_estimates", TENANT_ADMIN),
-    ("CustdClient::complete_project", TENANT_ADMIN),
-    ("CustdClient::run_measurement_forecast", TENANT_ADMIN),
-    ("CustdClient::get_measurement_forecast_run", TENANT_ADMIN),
+    ("CustdClient::create_measurement_run", TENANT_ADMIN),
+    ("CustdClient::create_measurement_series", TENANT_ADMIN),
+    ("CustdClient::create_measurement_target", TENANT_ADMIN),
+    ("CustdClient::reopen_measurement_target", TENANT_ADMIN),
 ];
 
-/// Public SDK functions that build clients rather than call the API. `with_acting_company` names
-/// a tenant for system-administrator cleanup jobs.
+/// Public SDK functions that build clients or convert enums rather than call the API.
+/// `with_acting_company` and `with_owning_user` scope system-administrator requests.
 pub const NOT_OPERATIONS: &[&str] = &[
+    "AppItemProjectUpdateRequestForecastMethod::as_str",
     "BrowserLogin::new",
     "CustdClient::new",
     "CustdClient::with_acting_company",
+    "CustdClient::with_owning_user",
 ];

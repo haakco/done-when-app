@@ -3,14 +3,16 @@
 //! link's role first, so a share link never sends a write.
 
 use custd_sdk::{
-    APP_ITEM_KIND_LINK_COLLECTION, APP_ITEM_KIND_MEASUREMENT_PROJECT, APP_ITEM_KIND_PLAN,
-    APP_ITEM_KIND_UNCERTAINTY_MODEL, AppForecastStory, AppItemCreate, AppItemRead,
-    AppMeasurementProjectCreate, AppModelRun, AppModelRunRequest, AppReadOptions, Conditional,
-    MeasurementForecastRun, MeasurementForecastRunRequest, MeasurementObservation,
-    MeasurementObservationBulk, MeasurementSeriesCreate, MeasurementTargetCreate, ProjectComplete,
+    APP_ITEM_KIND_LINK_COLLECTION, APP_ITEM_KIND_MEASUREMENT_PROJECT,
+    APP_ITEM_KIND_UNCERTAINTY_MODEL, AppForecastStory, AppItemCreate, AppMeasurementProjectCreate,
+    AppModelRun, AppModelRunRequest, AppReadOptions, Conditional, MeasurementForecastRun,
+    MeasurementForecastRunRequest, MeasurementObservation, MeasurementObservationBulk,
+    MeasurementSeriesCreateRequest, MeasurementTargetCreateRequest, ProjectComplete,
     ProjectEstimateCreate,
 };
-use done_when_client::{DoneWhenItemLink, DoneWhenItemsClient};
+use done_when_client::{
+    APP_ITEM_KIND_PLAN, AppItemRead, AppPlanForecast, DoneWhenItemLink, DoneWhenItemsClient,
+};
 use serde::Serialize;
 
 use crate::context::Context;
@@ -347,8 +349,8 @@ pub struct PlanForecastReport {
     pub horizon_miss_fraction: Option<f64>,
 }
 
-impl From<custd_sdk::AppPlanForecast> for PlanForecastReport {
-    fn from(forecast: custd_sdk::AppPlanForecast) -> Self {
+impl From<AppPlanForecast> for PlanForecastReport {
+    fn from(forecast: AppPlanForecast) -> Self {
         Self {
             revision: forecast.revision,
             as_of: forecast.as_of,
@@ -502,14 +504,15 @@ fn counter_project(draft: &CounterDraft, deadline: Option<String>) -> AppMeasure
         kind: COUNTER_PROJECT_KIND.to_owned(),
         name: draft.name.clone(),
         description: None,
-        series: vec![MeasurementSeriesCreate {
+        series: vec![MeasurementSeriesCreateRequest {
             series_code: COUNTER_SERIES_CODE.to_owned(),
             name: draft.unit.clone().unwrap_or_else(|| draft.name.clone()),
             unit_slug: UNIT_SLUG.to_owned(),
             completion_direction: COMPLETION_INCREASE.to_owned(),
             source: SOURCE_MANUAL.to_owned(),
+            unit_label: None,
         }],
-        target: MeasurementTargetCreate {
+        target: MeasurementTargetCreateRequest {
             target_code: TARGET_CODE.to_owned(),
             name: draft.name.clone(),
             target_value: draft.target,
@@ -567,7 +570,7 @@ pub fn add_measurements(
 fn add_rows(
     ctx: &Context,
     owner: &Resolved,
-    read: &AppItemRead,
+    read: &custd_sdk::AppItemRead,
     rows: &[(String, f64)],
     key: Option<&str>,
 ) -> CliResult<AddReport> {
@@ -585,6 +588,7 @@ fn add_rows(
                 observed_at: at.clone(),
                 value: *value,
                 idempotency_key: key.map(str::to_owned),
+                observation_uuid: None,
             })
             .collect(),
     };
@@ -623,7 +627,7 @@ fn add_rows(
 fn refresh_forecast(
     ctx: &Context,
     owner: &Resolved,
-    item: &AppItemRead,
+    item: &custd_sdk::AppItemRead,
     link: &DoneWhenItemLink,
     accepted: i64,
 ) -> CliResult<Option<MeasurementForecastRun>> {
@@ -896,7 +900,7 @@ pub fn claim(ctx: &Context, reference: &str) -> CliResult<ClaimReport> {
         item_uuid: report.item_uuid,
         kind,
         name: report.name,
-        ownership: read.item.ownership,
+        ownership: read.base.item.ownership,
     })
 }
 
@@ -986,8 +990,9 @@ pub fn complete(ctx: &Context, reference: &str, at: Option<&str>) -> CliResult<S
         .link(&client)
         .complete(&ProjectComplete { completed_at })?;
     Ok(StatusReport {
-        item_uuid: read.item.item_uuid,
+        item_uuid: read.base.item.item_uuid,
         status: read
+            .base
             .measurement_project
             .map_or_else(|| "completed".to_owned(), |p| p.status),
     })

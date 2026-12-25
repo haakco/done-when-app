@@ -13,7 +13,7 @@ const SDK_SOURCES: [&str; 8] = [
     "src/client.rs",
     "src/device.rs",
     "src/discovery.rs",
-    "src/measurement.rs",
+    "src/api/measurement_projects.rs",
 ];
 
 fn sdk_root() -> PathBuf {
