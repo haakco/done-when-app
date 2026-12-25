@@ -59,6 +59,8 @@ const (
 	MaxSimulations = 10000
 	// HistogramBinCount is the number of equal-width arrival histogram bins.
 	HistogramBinCount = 20
+	// IntervalConfidence is the share of draws inside the completion interval.
+	IntervalConfidence = 0.9
 	// PosteriorLineLimit bounds the posterior trajectories retained for display.
 	PosteriorLineLimit = 20
 	// PosteriorLinePoints is the number of points sampled along each trajectory.
@@ -532,8 +534,8 @@ func buildPercentiles(anchor time.Time, sorted []float64) (Percentiles, Remainin
 }
 
 func buildInterval(anchor time.Time, sorted []float64) *TimeInterval {
-	low, lowOK := sortedQuantile(sorted, 0.05)
-	high, highOK := sortedQuantile(sorted, 0.95)
+	low, lowOK := sortedQuantile(sorted, (1-IntervalConfidence)/2)
+	high, highOK := sortedQuantile(sorted, (1+IntervalConfidence)/2)
 	if !lowOK || !highOK {
 		return nil
 	}

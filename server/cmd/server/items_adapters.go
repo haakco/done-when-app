@@ -16,6 +16,12 @@ import (
 	"github.com/haakco/done-when-app/server/internal/modelcalc"
 )
 
+const (
+	hoursPerDay   = 24
+	minutesPerDay = 24 * 60
+	secondsPerDay = 24 * 60 * 60
+)
+
 type forecastAdapter struct{}
 
 func (forecastAdapter) RunForecast(_ context.Context, in items.ForecastInput) (items.ForecastRunDTO, error) {
@@ -79,11 +85,11 @@ func buildForecastRunDTO(in items.ForecastInput, res forecast.RunResult, sims in
 
 	warnings := make([]items.ForecastWarningDTO, 0, len(res.Warnings))
 	for _, w := range res.Warnings {
-		warnings = append(warnings, items.ForecastWarningDTO{Code: w.Code, Message: w.Message})
+		warnings = append(warnings, items.ForecastWarningDTO{Code: w.Code, Severity: items.ForecastSeverityWarning, Message: w.Message})
 	}
-	counterJSON, err := json.Marshal(buildCounterPayload(res))
+	counterJSON, err := encodeCounter(res, in.PooledRuns)
 	if err != nil {
-		return items.ForecastRunDTO{}, fmt.Errorf("encode counter payload: %w", err)
+		return items.ForecastRunDTO{}, err
 	}
 	dto := items.ForecastRunDTO{
 		ForecastRunUUID: uuid.NewString(),
@@ -114,26 +120,57 @@ func addTimePct(dst map[string]string, key string, t *time.Time) {
 	}
 }
 
-func buildCounterPayload(res forecast.RunResult) map[string]any {
-	payload := map[string]any{
-		"ratePerDay":    res.RatePerDay,
-		"remainingWork": res.RemainingWork,
-		"neverFraction": res.NeverFraction,
-		"remainingDays": res.RemainingDays,
+// encodeCounter returns no result when there was too little history to simulate.
+func encodeCounter(res forecast.RunResult, pooledRuns int) (json.RawMessage, error) {
+	if res.ArrivalHistogram == nil {
+		return nil, nil
 	}
-	if res.ProbabilityOnTime != nil {
-		payload["probabilityOnTime"] = *res.ProbabilityOnTime
+	counter := items.ForecastCounterDTO{
+		DeadlineProbability: res.ProbabilityOnTime,
+		Rate: items.ForecastRateDTO{
+			PerDay:    res.RatePerDay,
+			PerHour:   res.RatePerDay / hoursPerDay,
+			PerMinute: res.RatePerDay / minutesPerDay,
+			PerSecond: res.RatePerDay / secondsPerDay,
+		},
+		PooledRunCount: max(1, pooledRuns),
+		Detail: items.ForecastDetailDTO{
+			ArrivalHistogram: buildHistogramDTO(*res.ArrivalHistogram),
+			PosteriorLines:   buildPosteriorLineDTOs(res.PosteriorLines),
+		},
 	}
 	if res.CompletionInterval != nil {
-		payload["completionInterval"] = res.CompletionInterval
+		counter.CompletionInterval = &items.ForecastIntervalDTO{
+			Confidence: forecast.IntervalConfidence,
+			Lower:      res.CompletionInterval.Lower,
+			Upper:      res.CompletionInterval.Upper,
+		}
 	}
-	if res.ArrivalHistogram != nil {
-		payload["arrivalHistogram"] = res.ArrivalHistogram
+	raw, err := json.Marshal(counter)
+	if err != nil {
+		return nil, fmt.Errorf("encode counter result: %w", err)
 	}
-	if len(res.PosteriorLines) > 0 {
-		payload["posteriorLines"] = res.PosteriorLines
+	return raw, nil
+}
+
+func buildHistogramDTO(histogram forecast.ArrivalHistogram) items.ForecastHistogramDTO {
+	bins := make([]items.ForecastHistogramBinDTO, 0, len(histogram.Bins))
+	for _, bin := range histogram.Bins {
+		bins = append(bins, items.ForecastHistogramBinDTO{Start: bin.Start, End: bin.End, Count: bin.Count})
 	}
-	return payload
+	return items.ForecastHistogramDTO{Bins: bins, NeverCount: histogram.NeverCount}
+}
+
+func buildPosteriorLineDTOs(lines []forecast.PosteriorLine) []items.ForecastLineDTO {
+	out := make([]items.ForecastLineDTO, 0, len(lines))
+	for _, line := range lines {
+		points := make([]items.ForecastPointDTO, 0, len(line.Points))
+		for _, point := range line.Points {
+			points = append(points, items.ForecastPointDTO{At: point.At, Value: point.Value})
+		}
+		out = append(out, items.ForecastLineDTO{Points: points})
+	}
+	return out
 }
 
 type modelCalcAdapter struct{}
