@@ -406,7 +406,12 @@ jobs:
           overlay="$RUNNER_TEMP/tauri-release-overlay.json"
           VERSION="$VERSION" MATRIX_OS="$MATRIX_OS" PUBLISH="$PUBLISH" node -e '
             const fs = require("node:fs");
-            const cfg = { version: process.env.VERSION };
+            let version = process.env.VERSION;
+            if (process.env.MATRIX_OS === "windows-latest" && /-[^0-9.]/.test(version)) {
+              // WiX MSI rejects non-numeric pre-release labels such as -rc.1.
+              version = version.split("-")[0];
+            }
+            const cfg = { version };
             if (process.env.PUBLISH === "true" && process.env.MATRIX_OS === "windows-latest") {
               cfg.bundle = {
                 windows: {
@@ -547,6 +552,9 @@ jobs:
             echo "SWIFT_TEMP_KEYCHAIN=$keychain"
             echo "SWIFT_TEMP_CERT=$cert_path"
           } >> "$GITHUB_ENV"
+
+      - name: Install librsvg for icon rendering
+        run: brew install librsvg
 
       - name: Build and package MeetingHUD.app
         env:
