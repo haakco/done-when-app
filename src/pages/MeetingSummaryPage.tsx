@@ -2,6 +2,12 @@ import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { CopyButton } from "../components/CopyButton";
 import {
+  createDesktopBridge,
+  isTauriDesktop,
+  type DesktopBridge,
+} from "../components/desktop/desktop-bridge";
+import {
+  MeetingHudApiClient,
   createBrowserMeetingClient,
   useMeetingMutations,
   useMeetingRun,
@@ -106,16 +112,34 @@ function buildRunWorkbook(
   };
 }
 
-export function MeetingSummaryPage() {
+export interface MeetingSummaryPageProps {
+  readonly desktopBridge?: DesktopBridge | null;
+  readonly client?: MeetingHudApiClient;
+}
+
+export function MeetingSummaryPage({
+  desktopBridge: providedDesktopBridge,
+  client: providedClient,
+}: MeetingSummaryPageProps = {}) {
   const { runId } = useParams<{ runId: string }>();
   const navigate = useNavigate();
-  const client = useMemo(() => createBrowserMeetingClient(), []);
+  const client = useMemo(
+    () => providedClient ?? createBrowserMeetingClient(),
+    [providedClient],
+  );
+  const desktopBridge = useMemo<DesktopBridge | null>(() => {
+    if (providedDesktopBridge !== undefined) return providedDesktopBridge;
+    return isTauriDesktop() ? createDesktopBridge() : null;
+  }, [providedDesktopBridge]);
   const runQuery = useMeetingRun(client, runId);
   const { createShareLink, deleteRun } = useMeetingMutations(client);
 
   const [shareUrl, setShareUrl] = useState<string | null>(null);
   const [shareError, setShareError] = useState<string | null>(null);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [savedPath, setSavedPath] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [isSavingFile, setIsSavingFile] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
@@ -294,6 +318,33 @@ export function MeetingSummaryPage() {
     setExportStatus(`Downloaded ${fileName}.`);
   }
 
+  async function handleSaveToFile(): Promise<void> {
+    if (!desktopBridge || isSavingFile) return;
+    setFileError(null);
+    setIsSavingFile(true);
+    try {
+      const fileName = exportFileName(template.title, exportDate, "csv").replace(/\.csv$/, ".md");
+      const targetPath = await desktopBridge.getDefaultSummaryPath(fileName);
+      await desktopBridge.saveSummaryMarkdown(targetPath, markdown);
+      setSavedPath(targetPath);
+      setExportStatus(`Saved to ${targetPath}.`);
+    } catch (err) {
+      setFileError(err instanceof Error ? err.message : "Could not save summary file.");
+    } finally {
+      setIsSavingFile(false);
+    }
+  }
+
+  async function handleRevealSavedFile(): Promise<void> {
+    if (!desktopBridge || !savedPath) return;
+    setFileError(null);
+    try {
+      await desktopBridge.revealInFileManager(savedPath);
+    } catch (err) {
+      setFileError(err instanceof Error ? err.message : "Could not reveal file.");
+    }
+  }
+
   function handleDownloadCsv(): void {
     const fileName = exportFileName(template.title, exportDate, "csv");
     saveFile(new Blob([workbookCsv(workbook)], { type: "text/csv;charset=utf-8" }), fileName);
@@ -430,6 +481,29 @@ export function MeetingSummaryPage() {
 
         <div className="button-row">
           <CopyButton text={markdown} label="Copy summary" showText={false} />
+          {desktopBridge ? (
+            <button
+              type="button"
+              className="button button--primary"
+              disabled={isSavingFile}
+              onClick={() => {
+                void handleSaveToFile();
+              }}
+            >
+              {isSavingFile ? "Saving…" : "Save to file…"}
+            </button>
+          ) : null}
+          {desktopBridge && savedPath ? (
+            <button
+              type="button"
+              className="button"
+              onClick={() => {
+                void handleRevealSavedFile();
+              }}
+            >
+              Reveal in file manager
+            </button>
+          ) : null}
           <button type="button" className="button" onClick={handleDownloadMarkdown}>
             Download Markdown (.md)
           </button>
@@ -440,6 +514,11 @@ export function MeetingSummaryPage() {
             Download CSV (.csv)
           </button>
         </div>
+        {fileError ? (
+          <p className="field__error" role="alert">
+            {fileError}
+          </p>
+        ) : null}
         {exportStatus ? (
           <p className="status-line" role="status">
             {exportStatus}

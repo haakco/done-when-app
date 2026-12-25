@@ -12,6 +12,10 @@ import {
   type UseMutationResult,
   type UseQueryResult,
 } from "@tanstack/react-query";
+import {
+  createTauriFetch,
+  isTauriDesktop,
+} from "../components/desktop/desktop-bridge";
 import type {
   FinishSummary,
   NoteKind,
@@ -745,13 +749,16 @@ export async function getOrMintOwnerToken(
 export function createBrowserMeetingClient(options?: {
   readonly baseUrl?: string | undefined;
   readonly bearerToken?: string | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
 }): MeetingHudApiClient {
   const bearerToken = options?.bearerToken;
   const ownerToken = bearerToken ? undefined : (loadStoredOwnerToken() ?? undefined);
+  const fetchImpl = options?.fetchImpl ?? (isTauriDesktop() ? createTauriFetch() : undefined);
   return new MeetingHudApiClient({
     baseUrl: options?.baseUrl,
     bearerToken,
     ownerToken,
+    fetchImpl,
   });
 }
 

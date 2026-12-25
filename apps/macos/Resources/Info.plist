@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>Meeting HUD</string>
+  <string>Done When Meetings</string>
   <key>CFBundleDisplayName</key>
-  <string>Meeting HUD</string>
+  <string>Done When Meetings</string>
   <key>CFBundleIdentifier</key>
-  <string>co.uk.brandtraction.meeting-hud</string>
+  <string>co.haak.donewhen.macos</string>
   <key>CFBundleExecutable</key>
   <string>MeetingHUD</string>
   <key>CFBundleIconFile</key>
@@ -32,7 +32,7 @@
   <array>
     <dict>
       <key>CFBundleURLName</key>
-      <string>co.uk.brandtraction.meeting-hud.oauth</string>
+      <string>co.haak.donewhen.macos.oauth</string>
       <key>CFBundleURLSchemes</key>
       <array>
         <string>donewhen</string>

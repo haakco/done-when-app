@@ -33,6 +33,7 @@ import {
   type RunNote,
   type TimingEvent,
 } from "../lib/meeting-hud-core";
+import type { DesktopBridge } from "../components/desktop/desktop-bridge";
 import { HudView } from "../components/hud/HudView";
 import {
   DONE_ROW_PATH,
@@ -81,11 +82,13 @@ function HudRunWorkspace({
   snapshot,
   client,
   channelStatus,
+  desktopBridge,
 }: {
   readonly runId: string;
   readonly snapshot: RunSnapshotDto;
   readonly client: MeetingHudApiClient;
   readonly channelStatus: CustdChannelStatus;
+  readonly desktopBridge?: DesktopBridge | null | undefined;
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -669,6 +672,7 @@ function HudRunWorkspace({
       onRatingChange={handleRatingChange}
       onFinish={handleFinish}
       onConfirmCancel={handleConfirmCancel}
+      desktopBridge={desktopBridge}
     />
   );
 }
@@ -676,11 +680,13 @@ function HudRunWorkspace({
 export interface MeetingHudPageProps {
   readonly watchChannel?: UseChannelOptions<RunSnapshotDto>["watchChannel"];
   readonly client?: MeetingHudApiClient;
+  readonly desktopBridge?: DesktopBridge | null;
 }
 
 export function MeetingHudPage({
   watchChannel,
   client: providedClient,
+  desktopBridge,
 }: MeetingHudPageProps = {}) {
   const { runId } = useParams<{ runId: string }>();
   const queryClient = useQueryClient();
@@ -772,6 +778,7 @@ export function MeetingHudPage({
       snapshot={query.data}
       client={client}
       channelStatus={channel.status}
+      desktopBridge={desktopBridge}
     />
   );
 }

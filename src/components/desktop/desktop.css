@@ -336,3 +336,85 @@
   background: var(--hud-amber-band);
   color: var(--hud-text);
 }
+
+/* ── Desktop HUD overlay & library integration ────────────────────────────── */
+
+html.desktop-hud-transparent,
+body.desktop-hud-transparent {
+  background: transparent;
+}
+
+.hud-root--desktop {
+  --hud-desktop-bg: color-mix(
+    in srgb,
+    var(--hud-bg-color, var(--hud-bg)) calc(var(--hud-bg-opacity, 100) * 1%),
+    transparent
+  );
+  background: var(--hud-desktop-bg);
+}
+
+.hud-root--desktop .hud-shell {
+  background: var(--hud-desktop-bg);
+}
+
+.hud-root--desktop.hud-root--translucent .hud-header,
+.hud-root--desktop.hud-root--translucent .hud-footer,
+.hud-root--desktop.hud-root--translucent .hud-section--active .hud-section-header {
+  background: color-mix(
+    in srgb,
+    var(--hud-bg-color, var(--hud-surface)) calc(var(--hud-bg-opacity, 100) * 1%),
+    transparent
+  );
+}
+
+.hud-root--desktop.hud-root--translucent {
+  text-shadow:
+    0 1px 2px var(--hud-bg),
+    0 -1px 2px var(--hud-bg),
+    1px 0 2px var(--hud-bg),
+    -1px 0 2px var(--hud-bg);
+}
+
+.hud-overlay-drawer {
+  padding: var(--hud-space-3) var(--hud-space-5);
+  border-bottom: var(--hud-rule);
+  background: var(--hud-surface);
+}
+
+.hud-action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--hud-space-3);
+  padding: var(--hud-space-3) var(--hud-space-5);
+  border-bottom: var(--hud-rule);
+  background: var(--hud-surface);
+}
+
+.desktop-library-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  margin-bottom: var(--space-4);
+  background: var(--hud-surface);
+  color: var(--hud-text);
+  border: var(--hud-rule);
+  font-family: var(--hud-font);
+  font-size: var(--hud-text-xs);
+}
+
+.desktop-library-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.desktop-library-error {
+  margin: var(--space-2) 0 0;
+  color: var(--hud-danger);
+  font-size: var(--hud-text-xs);
+}
