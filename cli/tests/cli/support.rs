@@ -175,11 +175,14 @@ fn answer(base: &str, state: &mut State, request: &Received) -> (u16, Option<Str
     if path == "/.well-known/custd.json" {
         return ok(json!({
             "apiBaseUrl": base, "host": base, "siteUuid": "s-1", "browserKey": "site_pk_test",
-            "environment": "prod", "capabilities": ["app_data", "sign_in"],
+            "environment": "prod", "identityMode": "cookieless",
+            "capabilities": ["app_data", "sign_in"],
             "signIn": { "issuer": base, "clientId": "done-when", "audience": "custd",
                 "authorizationEndpoint": format!("{base}/oauth2/auth"),
                 "tokenEndpoint": format!("{base}/oauth2/token"),
-                "redirectUri": format!("{base}/auth/callback") },
+                "endSessionEndpoint": format!("{base}/oauth2/sessions/logout"),
+                "redirectUri": format!("{base}/auth/callback"),
+                "postLogoutRedirectUri": format!("{base}/") },
             "nativeSignIn": {
                 "issuer": base,
                 "authorizationEndpoint": format!("{base}/oauth2/auth"),

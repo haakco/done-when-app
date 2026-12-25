@@ -105,10 +105,12 @@ fn model_progress(run: &custd_sdk::AppModelRun) -> String {
         let Some(maximum) = counts.iter().copied().max().filter(|&value| value > 0) else {
             continue;
         };
+        let max_u64 = u64::try_from(maximum).unwrap_or(1);
         let bars: String = counts
             .iter()
             .map(|&count| {
-                let level = (u64::from(count) * 8).div_ceil(u64::from(maximum));
+                let count_u64 = u64::try_from(count).unwrap_or(0);
+                let level = (count_u64 * 8).div_ceil(max_u64).min(8);
                 BARS[level as usize]
             })
             .collect();

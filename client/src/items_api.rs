@@ -7,10 +7,10 @@ use std::fmt;
 use std::time::Duration;
 
 use custd_sdk::{
-    AppForecastStory, AppItemCreate, AppItemCreated, AppItemList, AppItemRead,
-    AppLinkCollectionEntry, AppModelRun, AppModelRunRequest, AppPlanForecast, AppReadOptions,
-    Conditional, MeasurementForecastRun, MeasurementForecastRunRequest, MeasurementObservationBulk,
-    MeasurementObservationImport, ProjectComplete, ProjectEstimate, ProjectEstimateCreate,
+    AppForecastStory, AppItemCreate, AppItemCreated, AppItemList, AppLinkCollectionEntry,
+    AppModelRun, AppModelRunRequest, AppReadOptions, Conditional, MeasurementForecastRun,
+    MeasurementForecastRunRequest, MeasurementObservationBulk, MeasurementObservationImport,
+    ProjectComplete, ProjectEstimate, ProjectEstimateCreate,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,58 @@ use crate::api::{
     DEFAULT_TIMEOUT, encode_segment, map_transport_error, normalize_token, read_body,
 };
 use crate::error::{ClientError, ClientResult};
+
+/// Item kind string for Done When plan items.
+pub const APP_ITEM_KIND_PLAN: &str = "plan";
+
+/// Summary fields of a Done When plan returned on `/api/v1/app/item`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPlanSummary {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub deadline: Option<String>,
+}
+
+/// Item read payload returned by Done When's `/api/v1/app/item` routes, extending
+/// `custd_sdk::AppItemRead` with Done When's own `plan` summary.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppItemRead {
+    #[serde(flatten)]
+    pub base: custd_sdk::AppItemRead,
+    #[serde(default)]
+    pub plan: Option<AppPlanSummary>,
+}
+
+impl std::ops::Deref for AppItemRead {
+    type Target = custd_sdk::AppItemRead;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
+/// Forecast returned by Done When's `/api/v1/app/item/plan/forecast` route.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPlanForecast {
+    pub revision: i64,
+    pub as_of: String,
+    pub horizon: String,
+    pub model: String,
+    pub required_parts: u32,
+    pub completed_parts: u32,
+    pub missing_parts: Vec<String>,
+    pub median: Option<String>,
+    pub lower: Option<String>,
+    pub upper: Option<String>,
+    pub deadline_probability: Option<f64>,
+    pub horizon_miss_fraction: Option<f64>,
+}
 
 /// HTTP header carrying the signed-in user's access token beside (or instead of) a link token.
 pub const USER_TOKEN_HEADER: &str = "X-Custd-User-Token";
