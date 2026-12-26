@@ -781,9 +781,9 @@ func TestF60_ExpiredPlanPartReportedMissingAndCacheClockInvariant(t *testing.T) 
 		},
 	})
 
-	// Create 2 parts: one long-lived, one short-lived (600s).
+	// Create 2 parts: one account-owned, one anonymous short-lived (600s) linked via share token.
 	pLong := createCounter(t, h, "Long Part", 50, 3600*24*30, "acct-a")
-	pShort := createCounter(t, h, "Short Part", 50, 600, "acct-a")
+	pShort := createCounter(t, h, "Short Part", 50, 600, "")
 	for _, tok := range []string{pLong.OwnerToken, pShort.OwnerToken} {
 		if r := doReq(t, h, http.MethodPost, "/api/v1/app/item/measurements", items.MeasurementBulkRequest{
 			Rows: []items.MeasurementRowRequest{
@@ -813,7 +813,7 @@ func TestF60_ExpiredPlanPartReportedMissingAndCacheClockInvariant(t *testing.T) 
 		ExpectedRevision: 1,
 		Parts: []items.PlanUpdatePartRequest{
 			{ItemUUID: pLong.Item.Item.ItemUUID, Required: true, Prerequisites: []string{}},
-			{ItemUUID: pShort.Item.Item.ItemUUID, Required: true, Prerequisites: []string{}},
+			{ItemUUID: pShort.Item.Item.ItemUUID, Required: true, LinkToken: pShort.ShareToken, Prerequisites: []string{}},
 		},
 	}, planAuth); r.Code != http.StatusOK {
 		t.Fatalf("update plan: %d %s", r.Code, r.Body.String())

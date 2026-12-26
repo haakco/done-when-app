@@ -103,7 +103,7 @@ func loadPlanPartRecords(ctx context.Context, q rowsQuerier, planID int64, onlyP
 		SELECT p.part_item_uuid::text, p.required, p.part_link_id, p.via_link OR p.part_link_id IS NOT NULL, l.item_id,
 		       i.id, i.kind, i.owner_principal_id, i.name, i.revision, i.idle_expiry_seconds, i.created_at, i.updated_at, i.expires_at
 		FROM dw_plan_parts p
-		LEFT JOIN dw_items i ON i.uuid = p.part_item_uuid AND i.expires_at > $3
+		LEFT JOIN dw_items i ON i.uuid = p.part_item_uuid AND (i.expires_at IS NULL OR i.expires_at > $3)
 		LEFT JOIN dw_item_links l ON l.id = p.part_link_id
 		WHERE p.plan_id = $1 AND ($2::uuid IS NULL OR p.part_item_uuid = $2::uuid)
 		ORDER BY p.part_order ASC, p.id ASC
@@ -140,7 +140,7 @@ func scanPlanPart(row pgx.CollectableRow) (planPartRecord, error) {
 	if id != nil {
 		part.Target = &ItemRecord{
 			ID: *id, UUID: part.ItemUUID, Kind: *kind, OwnerPrincipalID: owner, Name: name, Revision: *revision,
-			IdleExpirySeconds: *expiry, CreatedAt: *created, UpdatedAt: *updated, ExpiresAt: *expires,
+			IdleExpirySeconds: *expiry, CreatedAt: *created, UpdatedAt: *updated, ExpiresAt: expires,
 		}
 	}
 	return part, nil
@@ -355,7 +355,7 @@ func loadItemsByUUIDTx(ctx context.Context, tx pgx.Tx, parts []PlanUpdatePartReq
 		ids = append(ids, part.ItemUUID)
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT id, uuid::text, owner_principal_id FROM dw_items WHERE uuid = ANY($1::uuid[]) AND expires_at > $2
+		SELECT id, uuid::text, owner_principal_id FROM dw_items WHERE uuid = ANY($1::uuid[]) AND (expires_at IS NULL OR expires_at > $2)
 	`, ids, now)
 	if err != nil {
 		return nil, fmt.Errorf("load plan part items: %w", err)

@@ -59,6 +59,7 @@ func HashToken(raw string) string {
 }
 
 // ItemRecord holds a loaded dw_items row.
+// ExpiresAt is nil for account-owned items, which stay until explicitly deleted.
 type ItemRecord struct {
 	ID                int64
 	UUID              string
@@ -69,7 +70,14 @@ type ItemRecord struct {
 	IdleExpirySeconds int
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
-	ExpiresAt         time.Time
+	ExpiresAt         *time.Time
+}
+
+func formatExpiresAt(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 // LinkRecord holds a loaded dw_item_links row joined with its item.
@@ -108,7 +116,11 @@ func (s *Store) CreateItem(ctx context.Context, req CreateItemRequest, ownerPrin
 	}
 	itemUUID := uuid.NewString()
 	itemName := deriveInitialName(req)
-	expiresAt := now.Add(time.Duration(expiry) * time.Second)
+	var expiresAt *time.Time
+	if ownerPrincipalID == nil || *ownerPrincipalID == "" {
+		t := now.Add(time.Duration(expiry) * time.Second)
+		expiresAt = &t
+	}
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -192,14 +204,14 @@ func insertKindDefaults(ctx context.Context, tx pgx.Tx, item ItemRecord, req Cre
 	}
 }
 
-// GetItemByUUID returns a live dw_items row (expires_at > now).
+// GetItemByUUID returns a live dw_items row (account-owned or expires_at > now).
 func (s *Store) GetItemByUUID(ctx context.Context, itemUUID string, now time.Time) (ItemRecord, error) {
 	if err := validateUUID(itemUUID, "item"); err != nil {
 		return ItemRecord{}, err
 	}
 	return s.scanItem(ctx, `
 		SELECT id, uuid::text, kind, owner_principal_id, name, revision, idle_expiry_seconds, created_at, updated_at, expires_at
-		FROM dw_items WHERE uuid = $1::uuid AND expires_at > $2
+		FROM dw_items WHERE uuid = $1::uuid AND (expires_at IS NULL OR expires_at > $2)
 	`, itemUUID, now)
 }
 
@@ -207,7 +219,7 @@ func (s *Store) GetItemByUUID(ctx context.Context, itemUUID string, now time.Tim
 func (s *Store) GetItemByID(ctx context.Context, itemID int64, now time.Time) (ItemRecord, error) {
 	return s.scanItem(ctx, `
 		SELECT id, uuid::text, kind, owner_principal_id, name, revision, idle_expiry_seconds, created_at, updated_at, expires_at
-		FROM dw_items WHERE id = $1 AND expires_at > $2
+		FROM dw_items WHERE id = $1 AND (expires_at IS NULL OR expires_at > $2)
 	`, itemID, now)
 }
 
@@ -235,7 +247,7 @@ func (s *Store) GetLinkByTokenHash(ctx context.Context, tokenHash string, now ti
 		       i.id, i.uuid::text, i.kind, i.owner_principal_id, i.name, i.revision, i.idle_expiry_seconds, i.created_at, i.updated_at, i.expires_at
 		FROM dw_item_links l
 		JOIN dw_items i ON i.id = l.item_id
-		WHERE l.token_hash = $1 AND i.expires_at > $2
+		WHERE l.token_hash = $1 AND (i.expires_at IS NULL OR i.expires_at > $2)
 	`, tokenHash, now).Scan(
 		&link.ID, &link.UUID, &link.ItemID, &link.ItemUUID, &link.ItemKind, &link.LinkRole, &link.TokenHash, &link.ShareToken, &link.CreatedAt,
 		&item.ID, &item.UUID, &item.Kind, &item.OwnerPrincipalID, &item.Name, &item.Revision, &item.IdleExpirySeconds, &item.CreatedAt, &item.UpdatedAt, &item.ExpiresAt,
@@ -402,7 +414,7 @@ func (s *Store) ClaimItem(ctx context.Context, itemID int64, principalID string,
 
 	var currentOwner *string
 	err = tx.QueryRow(ctx, `
-		SELECT owner_principal_id FROM dw_items WHERE id = $1 AND expires_at > $2 FOR UPDATE
+		SELECT owner_principal_id FROM dw_items WHERE id = $1 AND (expires_at IS NULL OR expires_at > $2) FOR UPDATE
 	`, itemID, now).Scan(&currentOwner)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return newProblem(404, CodeNotFound, "Not found", "This item is not available or has expired.")
@@ -417,7 +429,7 @@ func (s *Store) ClaimItem(ctx context.Context, itemID int64, principalID string,
 		_, err = tx.Exec(ctx, `
 			UPDATE dw_items
 			SET owner_principal_id = $2, revision = revision + 1, updated_at = $3::timestamptz,
-			    expires_at = $3::timestamptz + (idle_expiry_seconds * INTERVAL '1 second')
+			    expires_at = NULL
 			WHERE id = $1
 		`, itemID, principalID, now)
 		if err != nil {
@@ -438,7 +450,7 @@ func (s *Store) ListOwnedItems(ctx context.Context, principalID string, now time
 		LEFT JOIN dw_measurement_projects mp ON mp.item_id = i.id
 		LEFT JOIN dw_uncertainty_models um ON um.item_id = i.id
 		LEFT JOIN dw_plans p ON p.item_id = i.id
-		WHERE i.owner_principal_id = $1 AND i.expires_at > $2
+		WHERE i.owner_principal_id = $1 AND (i.expires_at IS NULL OR i.expires_at > $2)
 		ORDER BY i.updated_at DESC, i.id DESC
 		LIMIT $3
 	`, principalID, now, MaxMyItemsList)
@@ -450,7 +462,8 @@ func (s *Store) ListOwnedItems(ctx context.Context, principalID string, now time
 	out := make([]ItemSummaryDTO, 0)
 	for rows.Next() {
 		var sItem ItemSummaryDTO
-		var updatedAt, expiresAt time.Time
+		var updatedAt time.Time
+		var expiresAt *time.Time
 		if err := rows.Scan(
 			&sItem.ItemUUID, &sItem.Kind, &sItem.Version, &sItem.IdleExpirySeconds,
 			&updatedAt, &expiresAt, &sItem.Name, &sItem.Status, &sItem.SeriesCode,
@@ -460,7 +473,7 @@ func (s *Store) ListOwnedItems(ctx context.Context, principalID string, now time
 		sItem.Role = RoleOwner
 		sItem.Ownership = OwnershipYours
 		sItem.UpdatedAt = updatedAt.UTC().Format(time.RFC3339Nano)
-		sItem.ExpiresAt = expiresAt.UTC().Format(time.RFC3339Nano)
+		sItem.ExpiresAt = formatExpiresAt(expiresAt)
 		out = append(out, sItem)
 	}
 	return out, rows.Err()
@@ -484,19 +497,19 @@ func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind strin
 func updateItemSettingsTx(ctx context.Context, tx pgx.Tx, itemID int64, kind string, req UpdateSettingsRequest, now time.Time) (int, error) {
 	recorded := 0
 	if req.IdleExpirySeconds != nil {
+		var isAnonymous bool
 		var maxStaleDays int
 		if err := tx.QueryRow(ctx, `
-			SELECT COALESCE(MAX(stale_days), 0)
-			FROM dw_item_alert_rules
-			WHERE item_id = $1 AND rule_type = $2
-		`, itemID, AlertRuleEstimateStale).Scan(&maxStaleDays); err != nil {
+			SELECT NULLIF(i.owner_principal_id, '') IS NULL,
+			       COALESCE((SELECT MAX(r.stale_days) FROM dw_item_alert_rules r WHERE r.item_id = i.id AND r.rule_type = $2), 0)
+			FROM dw_items i
+			WHERE i.id = $1
+		`, itemID, AlertRuleEstimateStale).Scan(&isAnonymous, &maxStaleDays); err != nil {
 			return 0, fmt.Errorf("check stale alert window: %w", err)
 		}
-		if maxStaleDays > 0 {
-			if *req.IdleExpirySeconds <= maxStaleDays*86400 {
-				return 0, newProblem(400, CodeInvalid, "Invalid idleExpirySeconds",
-					fmt.Sprintf("idleExpirySeconds cannot be shorter than the %d-day estimate_stale alert window.", maxStaleDays))
-			}
+		if isAnonymous && maxStaleDays > 0 && *req.IdleExpirySeconds <= maxStaleDays*86400 {
+			return 0, newProblem(400, CodeInvalid, "Invalid idleExpirySeconds",
+				fmt.Sprintf("idleExpirySeconds cannot be shorter than the %d-day estimate_stale alert window.", maxStaleDays))
 		}
 	}
 	if req.Name != nil || req.IdleExpirySeconds != nil {
@@ -506,7 +519,11 @@ func updateItemSettingsTx(ctx context.Context, tx pgx.Tx, itemID int64, kind str
 			    idle_expiry_seconds = COALESCE($3, idle_expiry_seconds),
 			    revision = revision + 1,
 			    updated_at = $4::timestamptz,
-			    expires_at = $4::timestamptz + (COALESCE($3, idle_expiry_seconds) * INTERVAL '1 second')
+			    expires_at = CASE
+			        WHEN NULLIF(owner_principal_id, '') IS NULL
+			            THEN $4::timestamptz + (COALESCE($3, idle_expiry_seconds) * INTERVAL '1 second')
+			        ELSE NULL
+			    END
 			WHERE id = $1
 		`, itemID, req.Name, req.IdleExpirySeconds, now)
 		if err != nil {
@@ -612,7 +629,7 @@ func (s *Store) ListCollectionEntries(ctx context.Context, collectionItemID int6
 		FROM dw_link_collection_entries e
 		JOIN dw_item_links l ON l.id = e.link_id
 		JOIN dw_items i ON i.id = l.item_id
-		WHERE e.collection_item_id = $1 AND i.expires_at > $2
+		WHERE e.collection_item_id = $1 AND (i.expires_at IS NULL OR i.expires_at > $2)
 		ORDER BY e.entry_order ASC, e.id ASC
 	`, collectionItemID, now)
 	if err != nil {
@@ -648,7 +665,7 @@ func (s *Store) CollectionContainsItem(ctx context.Context, collectionItemID int
 		FROM dw_link_collection_entries e
 		JOIN dw_item_links l ON l.id = e.link_id
 		JOIN dw_items i ON i.id = l.item_id
-		WHERE e.collection_item_id = $1 AND i.uuid = $2::uuid AND i.expires_at > $3
+		WHERE e.collection_item_id = $1 AND i.uuid = $2::uuid AND (i.expires_at IS NULL OR i.expires_at > $3)
 		LIMIT 1
 	`, collectionItemID, itemUUID, now).Scan(
 		&rec.ID, &rec.UUID, &rec.Kind, &rec.OwnerPrincipalID, &rec.Name,
@@ -680,24 +697,24 @@ func (s *Store) ItemThroughContainer(ctx context.Context, containerItemID *int64
 		           FROM dw_link_collection_entries e
 		           JOIN dw_item_links l ON l.id = e.link_id
 		           JOIN dw_items c ON c.id = e.collection_item_id
-		           WHERE l.item_id = i.id AND c.expires_at > $2
+		           WHERE l.item_id = i.id AND (c.expires_at IS NULL OR c.expires_at > $2)
 		             AND (c.id = $3::bigint OR c.owner_principal_id = $4::text)
 		       ) AS in_dashboard
 		FROM dw_items i
-		WHERE i.uuid = $1::uuid AND i.expires_at > $2 AND (
+		WHERE i.uuid = $1::uuid AND (i.expires_at IS NULL OR i.expires_at > $2) AND (
 			EXISTS (
 				SELECT 1
 				FROM dw_link_collection_entries e
 				JOIN dw_item_links l ON l.id = e.link_id
 				JOIN dw_items c ON c.id = e.collection_item_id
-				WHERE l.item_id = i.id AND c.expires_at > $2
+				WHERE l.item_id = i.id AND (c.expires_at IS NULL OR c.expires_at > $2)
 					AND (c.id = $3::bigint OR c.owner_principal_id = $4::text)
 			) OR EXISTS (
 				SELECT 1
 				FROM dw_plan_parts p
 				JOIN dw_items c ON c.id = p.item_id
 				LEFT JOIN dw_item_links l ON l.id = p.part_link_id
-				WHERE p.part_item_uuid = i.uuid AND c.expires_at > $2
+				WHERE p.part_item_uuid = i.uuid AND (c.expires_at IS NULL OR c.expires_at > $2)
 					AND (c.id = $3::bigint OR c.owner_principal_id = $4::text)
 					AND (l.item_id = i.id OR (NOT p.via_link AND NULLIF(i.owner_principal_id, '') = c.owner_principal_id))
 			)
@@ -716,9 +733,10 @@ func (s *Store) ItemThroughContainer(ctx context.Context, containerItemID *int64
 	return rec, !inDashboard, nil
 }
 
-// ExpireIdle deletes all items with expires_at <= now; ON DELETE CASCADE clears every child row.
+// ExpireIdle deletes anonymous items with expires_at <= now; account-owned items have NULL expires_at
+// and are kept until deleted. ON DELETE CASCADE clears every child row.
 func (s *Store) ExpireIdle(ctx context.Context, now time.Time) (int64, error) {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM dw_items WHERE expires_at <= $1`, now.UTC())
+	tag, err := s.pool.Exec(ctx, `DELETE FROM dw_items WHERE expires_at IS NOT NULL AND expires_at <= $1`, now.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("expire idle items: %w", err)
 	}
@@ -801,7 +819,11 @@ func (s *Store) touchItem(ctx context.Context, itemID int64, now time.Time) erro
 	_, err := s.pool.Exec(ctx, `
 		UPDATE dw_items
 		SET revision = revision + 1, updated_at = $2::timestamptz,
-		    expires_at = $2::timestamptz + (idle_expiry_seconds * INTERVAL '1 second')
+		    expires_at = CASE
+		        WHEN NULLIF(owner_principal_id, '') IS NULL
+		            THEN $2::timestamptz + (idle_expiry_seconds * INTERVAL '1 second')
+		        ELSE NULL
+		    END
 		WHERE id = $1
 	`, itemID, now)
 	return err
@@ -825,7 +847,11 @@ func touchItemTx(ctx context.Context, tx pgx.Tx, itemID int64, now time.Time) er
 	_, err := tx.Exec(ctx, `
 		UPDATE dw_items
 		SET revision = revision + 1, updated_at = $2::timestamptz,
-		    expires_at = $2::timestamptz + (idle_expiry_seconds * INTERVAL '1 second')
+		    expires_at = CASE
+		        WHEN NULLIF(owner_principal_id, '') IS NULL
+		            THEN $2::timestamptz + (idle_expiry_seconds * INTERVAL '1 second')
+		        ELSE NULL
+		    END
 		WHERE id = $1
 	`, itemID, now)
 	if err != nil {

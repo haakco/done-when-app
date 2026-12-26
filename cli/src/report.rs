@@ -137,7 +137,11 @@ impl Report for ItemReport {
                 entry.entry_uuid, entry.item_uuid, entry.kind
             ));
         }
-        lines.push(format!("Deleted if unchanged until {}", self.expires_at));
+        if self.expires_at.is_empty() {
+            lines.push("Kept in your account until you delete it".to_owned());
+        } else {
+            lines.push(format!("Deleted if unchanged until {}", self.expires_at));
+        }
         lines.join("\n")
     }
 }
@@ -242,5 +246,47 @@ impl Report for DeleteReport {
             self.name,
             self.item_uuid
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_item(expires_at: &str) -> ItemReport {
+        ItemReport {
+            kind: ItemKind::Counter,
+            item_uuid: "item-1".to_owned(),
+            name: "Pages".to_owned(),
+            access: "owner".to_owned(),
+            status: "active".to_owned(),
+            target_value: Some(10.0),
+            unit: Some("pages".to_owned()),
+            deadline: None,
+            expires_at: expires_at.to_owned(),
+            estimates: vec![],
+            entries: vec![],
+            forecast: None,
+            plan_forecast: None,
+        }
+    }
+
+    #[test]
+    fn show_report_says_kept_in_account_when_expires_at_is_empty() {
+        let text = sample_item("").text();
+        assert!(
+            text.contains("Kept in your account until you delete it"),
+            "unexpected report text: {text}"
+        );
+        assert!(!text.contains("Deleted if unchanged"));
+    }
+
+    #[test]
+    fn show_report_shows_expiry_date_for_anonymous_items() {
+        let text = sample_item("2027-01-02T00:00:00Z").text();
+        assert!(
+            text.contains("Deleted if unchanged until 2027-01-02T00:00:00Z"),
+            "unexpected report text: {text}"
+        );
     }
 }

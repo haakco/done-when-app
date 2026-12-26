@@ -2145,7 +2145,9 @@ components:
         version: { type: integer, format: int64 }
         idleExpirySeconds: { type: integer }
         updatedAt: { type: string, format: date-time }
-        expiresAt: { type: string, format: date-time }
+        expiresAt:
+          type: string
+          description: RFC3339 timestamp when an unowned item expires if unchanged, or empty string for account-owned items which stay until deleted.
     AppItemLink:
       type: object
       required: [linkUuid, role, createdAt]

@@ -49,24 +49,31 @@ export function LinksAndExpiry({ data, access, kind, meta }: Props) {
           <CopyButton label="Copy owner link" text={absoluteUrl(`${window.location.pathname}${window.location.hash}`)} showText={false} />
         </div>
       ) : null}
-      <form
-        className="form"
-        onSubmit={(event) => {
-          event.preventDefault();
-          save.mutate(expiry);
-        }}
-      >
-        <h3>Expiry</h3>
-        <p className="small muted">Deleted on {formatDate(meta.expiresAt)} unless it changes before then.</p>
-        <ExpiryField value={expiry} onChange={setExpiry} />
-        <div className="button-row">
-          <button type="submit" className="button" disabled={save.isPending}>
-            {save.isPending ? "Saving…" : "Save expiry"}
-          </button>
-          {save.isSuccess ? <span role="status">Saved.</span> : null}
+      {meta.ownership !== "unowned" || !meta.expiresAt ? (
+        <div>
+          <h3>Expiry</h3>
+          <p className="small muted">Kept in your account until you delete it.</p>
         </div>
-        <WriteError error={save.error} />
-      </form>
+      ) : (
+        <form
+          className="form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            save.mutate(expiry);
+          }}
+        >
+          <h3>Expiry</h3>
+          <p className="small muted">Deleted on {formatDate(meta.expiresAt)} unless it changes before then.</p>
+          <ExpiryField value={expiry} onChange={setExpiry} />
+          <div className="button-row">
+            <button type="submit" className="button" disabled={save.isPending}>
+              {save.isPending ? "Saving…" : "Save expiry"}
+            </button>
+            {save.isSuccess ? <span role="status">Saved.</span> : null}
+          </div>
+          <WriteError error={save.error} />
+        </form>
+      )}
     </div>
   );
 }

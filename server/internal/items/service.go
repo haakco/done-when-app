@@ -345,7 +345,7 @@ func (s *Service) ReadItem(ctx context.Context, access AccessContext) (ItemReadD
 			Version:           rec.Revision,
 			IdleExpirySeconds: rec.IdleExpirySeconds,
 			UpdatedAt:         rec.UpdatedAt.UTC().Format(time.RFC3339Nano),
-			ExpiresAt:         rec.ExpiresAt.UTC().Format(time.RFC3339Nano),
+			ExpiresAt:         formatExpiresAt(rec.ExpiresAt),
 		},
 	}
 	if access.Role == RoleOwner {

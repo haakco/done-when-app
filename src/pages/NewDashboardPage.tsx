@@ -1,7 +1,7 @@
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { useNavigate } from "react-router";
-import { ExpiryField } from "../components/ExpiryField";
+import { CreateExpiryField } from "../components/ExpiryField";
 import { Field } from "../components/Field";
 import { WriteError } from "../components/ItemStates";
 import { PartialCreateNotice } from "../components/PartialCreateNotice";
@@ -51,7 +51,7 @@ function DashboardForm({ data }: { data: DoneWhenData }) {
       <details className="more">
         <summary>More options: expiry</summary>
         <div className="more__body">
-          <ExpiryField value={expiry} onChange={setExpiry} />
+          <CreateExpiryField value={expiry} onChange={setExpiry} />
         </div>
       </details>
       <WriteError error={create.error} />

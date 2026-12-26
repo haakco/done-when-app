@@ -210,7 +210,7 @@ func resolveSourceTokensTx(ctx context.Context, tx pgx.Tx, tokens []string, now 
 		JOIN dw_items i ON i.id = l.item_id
 		LEFT JOIN dw_measurement_projects mp ON mp.item_id = i.id
 		LEFT JOIN dw_uncertainty_models um ON um.item_id = i.id
-		WHERE l.token_hash = ANY($1) AND i.expires_at > $2
+		WHERE l.token_hash = ANY($1) AND (i.expires_at IS NULL OR i.expires_at > $2)
 	`, hashes, now)
 	if err != nil {
 		return nil, fmt.Errorf("resolve model links: %w", err)
@@ -512,13 +512,13 @@ func (s *Store) quantitiesToRelink(ctx context.Context, versionID int64, dstOwne
 		WHERE b.version_id = $1
 		  AND NOT EXISTS (
 			SELECT 1 FROM dw_item_links l JOIN dw_items i ON i.id = l.item_id
-			WHERE l.id = b.source_link_id AND i.expires_at > $2
+			WHERE l.id = b.source_link_id AND (i.expires_at IS NULL OR i.expires_at > $2)
 		  )
 		  AND NOT EXISTS (
 			SELECT 1 FROM dw_items i
 			LEFT JOIN dw_measurement_projects mp ON mp.item_id = i.id
 			LEFT JOIN dw_uncertainty_models um ON um.item_id = i.id
-			WHERE i.expires_at > $2 AND $3 <> '' AND i.owner_principal_id = $3
+			WHERE (i.expires_at IS NULL OR i.expires_at > $2) AND $3 <> '' AND i.owner_principal_id = $3
 			  AND b.source_project_uuid IN (i.uuid, mp.uuid, um.uuid)
 		  )
 		ORDER BY b.id ASC
@@ -635,7 +635,7 @@ func (s *Store) lookupBoundTargetItem(ctx context.Context, targetUUID string, no
 		FROM dw_items i
 		LEFT JOIN dw_measurement_projects mp ON mp.item_id = i.id
 		LEFT JOIN dw_uncertainty_models um ON um.item_id = i.id
-		WHERE i.expires_at > $2
+		WHERE (i.expires_at IS NULL OR i.expires_at > $2)
 		  AND (i.uuid = $1::uuid OR mp.uuid = $1::uuid OR um.uuid = $1::uuid)
 		LIMIT 1
 	`, targetUUID, now).Scan(
