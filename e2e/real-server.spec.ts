@@ -236,6 +236,7 @@ test.describe("Real Go server + Postgres browser E2E", () => {
       );
       await pageB.goto(runUrl);
       await expect(pageB.getByRole("heading", { level: 1, name: meetingTitle })).toBeVisible();
+      await expect(pageA.locator("textarea.hud-notes-textarea")).toBeEnabled();
 
       // Device A goes offline and edits the active item's note while Device B edits and saves online
       await ctxA.setOffline(true);
