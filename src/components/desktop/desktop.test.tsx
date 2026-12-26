@@ -19,11 +19,8 @@ import {
   createDesktopBridge,
   createDesktopWebSocketFactory,
   createTauriFetch,
-  evaluateActionWithStore,
   isTauriDesktop,
-  parseActionRuleStoreWire,
-  parseActionSpecWire,
-  parseOverlaySettingsWire,
+  type ActionReview,
   type ActionRuleStore,
   type ActionsInventory,
   type DesktopApiResponse,
@@ -83,16 +80,10 @@ const SAMPLE_STORE: ActionRuleStore = {
     {
       id: "rule-git",
       effect: "allow",
-      pattern: { kind: "command", program: "git", argPatterns: ["*"] },
     },
     {
       id: "rule-deny",
       effect: "deny",
-      pattern: {
-        kind: "command",
-        program: "git",
-        argPatterns: ["push", "*"],
-      },
     },
   ],
 };
@@ -103,8 +94,8 @@ const SAMPLE_INVENTORY: ActionsInventory = {
   blockedCount: 1,
   willAskCount: 1,
   ruleCoverage: [
-    { ruleId: "rule-git", matchedCount: 2 },
-    { ruleId: "rule-deny", matchedCount: 1 },
+    { ruleId: "rule-git", label: "git *", matchedCount: 2 },
+    { ruleId: "rule-deny", label: "git push *", matchedCount: 1 },
   ],
   groups: [
     {
@@ -171,6 +162,12 @@ const SAMPLE_INVENTORY: ActionsInventory = {
   ],
 };
 
+const REVIEW: ActionReview = {
+  decision: "willAsk",
+  displayCommand: 'rm "my file" "*"',
+  suggestedPattern: 'exactly: rm "my file" "*"',
+};
+
 describe("desktop bridge", () => {
   it("reports non-Tauri environment in jsdom and invokes injectable transport", async () => {
     expect(isTauriDesktop()).toBe(false);
@@ -179,19 +176,19 @@ describe("desktop bridge", () => {
     const transport: DesktopTransport = {
       invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
         calls.push({ cmd, args });
-        return Promise.resolve("willAsk") as Promise<T>;
+        return Promise.resolve(REVIEW) as Promise<T>;
       },
     };
     const bridge = createDesktopBridge(transport);
-    const decision = await bridge.evaluateAction({
+    const review = await bridge.reviewAction({
       kind: "command",
       program: "git",
       args: ["status"],
     });
-    expect(decision).toBe("willAsk");
+    expect(review).toEqual(REVIEW);
     expect(calls).toEqual([
       {
-        cmd: "evaluate_action",
+        cmd: "review_action",
         args: { spec: { kind: "command", program: "git", args: ["status"] } },
       },
     ]);
@@ -293,57 +290,6 @@ describe("desktop bridge", () => {
       },
     ]);
   });
-
-  it("matches Rust camelCase wire contract and rejects unknown/snake_case fields fail-closed", () => {
-    const storeWire =
-      '{"allowEverything":false,"rules":[{"id":"rule-allow-git","effect":"allow","pattern":{"kind":"command","program":"git","argPatterns":["*"]}},{"id":"rule-deny-push","effect":"deny","pattern":{"kind":"command","program":"git","argPatterns":["push","*"]}},{"id":"rule-shortcut","effect":"allow","pattern":{"kind":"shortcut","pattern":"Weekly *"}}]}';
-    const parsedStore = parseActionRuleStoreWire(JSON.parse(storeWire));
-    expect(JSON.stringify(parsedStore)).toBe(storeWire);
-
-    const pushSpec = parseActionSpecWire(
-      JSON.parse('{"kind":"command","program":"git","args":["push","--force"]}'),
-    );
-    const statusSpec = parseActionSpecWire(
-      JSON.parse('{"kind":"command","program":"git","args":["status"]}'),
-    );
-    expect(evaluateActionWithStore(pushSpec, parsedStore)).toBe("blocked");
-    expect(evaluateActionWithStore(statusSpec, parsedStore)).toBe(
-      "allowedByRule",
-    );
-
-    const overlayWire =
-      '{"backgroundColor":"#1a2b3c","opacity":70,"alwaysOnTop":true,"clickThrough":false}';
-    const parsedOverlay = parseOverlaySettingsWire(JSON.parse(overlayWire));
-    expect(JSON.stringify(parsedOverlay)).toBe(overlayWire);
-
-    // Reject snake_case & unknown fields fail-closed.
-    expect(() =>
-      parseActionRuleStoreWire(
-        JSON.parse(
-          '{"allowEverything":false,"rules":[{"id":"r1","effect":"deny","pattern":{"kind":"command","program":"git","arg_patterns":["push","*"]}}]}',
-        ),
-      ),
-    ).toThrow(/unknown field/i);
-    expect(() =>
-      parseActionRuleStoreWire(
-        JSON.parse('{"allow_everything":true,"rules":[]}'),
-      ),
-    ).toThrow(/unknown field/i);
-    expect(() =>
-      parseActionSpecWire(
-        JSON.parse(
-          '{"kind":"command","program":"git","args":["status"],"shell":true}',
-        ),
-      ),
-    ).toThrow(/unknown field/i);
-    expect(() =>
-      parseOverlaySettingsWire(
-        JSON.parse(
-          '{"background_color":"#0d1117","opacity":100,"alwaysOnTop":false,"clickThrough":false}',
-        ),
-      ),
-    ).toThrow(/unknown field/i);
-  });
 });
 
 describe("OverlaySettingsPanel", () => {
@@ -439,7 +385,7 @@ describe("OverlaySettingsPanel", () => {
 describe("ActionsListModal", () => {
   it("groups actions, filters will ask, supports bulk allow, and displays rule coverage", () => {
     const onToggleOnlyWillAsk = vi.fn<(next: boolean) => void>();
-    const onBulkAllow = vi.fn();
+    const onSetDecision = vi.fn();
     const onDeleteRule = vi.fn();
 
     render(
@@ -449,9 +395,8 @@ describe("ActionsListModal", () => {
         store={SAMPLE_STORE}
         onlyWillAsk={false}
         onToggleOnlyWillAsk={onToggleOnlyWillAsk}
-        onAllowItem={vi.fn()}
-        onBlockItem={vi.fn()}
-        onBulkAllow={onBulkAllow}
+        error={null}
+        onSetDecision={onSetDecision}
         onDeleteRule={onDeleteRule}
         onSetAllowEverything={vi.fn()}
         onClose={vi.fn()}
@@ -468,7 +413,9 @@ describe("ActionsListModal", () => {
 
     fireEvent.click(screen.getByLabelText("Open Notes"));
     fireEvent.click(screen.getByRole("button", { name: "Allow selected (1)" }));
-    expect(onBulkAllow).toHaveBeenCalledTimes(1);
+    expect(onSetDecision.mock.calls[0]?.[0]).toMatchObject([{ label: "Open Notes" }]);
+    expect(onSetDecision.mock.calls[0]?.[1]).toBe("allow");
+    expect(screen.getByText("git push *")).toBeTruthy();
 
     const deleteButtons = screen.getAllByRole("button", { name: "Delete" });
     const firstDelete = deleteButtons[0];
@@ -489,9 +436,8 @@ describe("ActionsListModal", () => {
         store={SAMPLE_STORE}
         onlyWillAsk={false}
         onToggleOnlyWillAsk={vi.fn()}
-        onAllowItem={vi.fn()}
-        onBlockItem={vi.fn()}
-        onBulkAllow={vi.fn()}
+        error={null}
+        onSetDecision={vi.fn()}
         onDeleteRule={vi.fn()}
         onSetAllowEverything={onSetAllowEverything}
         onClose={vi.fn()}
@@ -514,9 +460,8 @@ describe("ActionsListModal", () => {
         store={{ ...SAMPLE_STORE, allowEverything: true }}
         onlyWillAsk={false}
         onToggleOnlyWillAsk={vi.fn()}
-        onAllowItem={vi.fn()}
-        onBlockItem={vi.fn()}
-        onBulkAllow={vi.fn()}
+        error={null}
+        onSetDecision={vi.fn()}
         onDeleteRule={vi.fn()}
         onSetAllowEverything={onSetAllowEverything}
         onClose={vi.fn()}
@@ -544,6 +489,8 @@ describe("ActionConfirmDialog", () => {
           args: ["pull", "origin", "main"],
         }}
         displayCommand="git pull origin main"
+        suggestedPattern="git pull origin main"
+        error="Shells need an exact command."
         onRunOnce={onRunOnce}
         onAlwaysAllowThis={onAlwaysAllowThis}
         onAlwaysAllowMatching={onAlwaysAllowMatching}
@@ -552,6 +499,7 @@ describe("ActionConfirmDialog", () => {
     );
 
     expect(screen.getByText("git pull origin main")).toBeTruthy();
+    expect(screen.getByRole("dialog").textContent).toContain("Shells need an exact command.");
 
     fireEvent.click(screen.getByRole("button", { name: "Run once" }));
     expect(onRunOnce).toHaveBeenCalledTimes(1);
@@ -560,7 +508,7 @@ describe("ActionConfirmDialog", () => {
     expect(onAlwaysAllowThis).toHaveBeenCalledTimes(1);
 
     const patternInput = screen.getByLabelText(
-      "Wildcard pattern for matching allow",
+      "Pattern to always allow (* matches anything)",
     );
     fireEvent.change(patternInput, { target: { value: "git pull *" } });
     fireEvent.click(
@@ -615,14 +563,16 @@ function createMockDesktopBridge(
     ),
     resetOverlaySettings: vi.fn(() => Promise.resolve(SAMPLE_SETTINGS)),
     getActionStore: vi.fn(() => Promise.resolve(SAMPLE_STORE)),
-    saveActionRule: vi.fn(() => Promise.resolve(SAMPLE_STORE)),
+    setActionDecisions: vi.fn(() => Promise.resolve(SAMPLE_STORE)),
+    allowMatchingActions: vi.fn(() => Promise.resolve(SAMPLE_STORE)),
+    getActionsInventory: vi.fn(() => Promise.resolve(SAMPLE_INVENTORY)),
     deleteActionRule: vi.fn(() => Promise.resolve(SAMPLE_STORE)),
     setAllowEverything: vi.fn(() => Promise.resolve(SAMPLE_STORE)),
-    evaluateAction: vi.fn(() => Promise.resolve("willAsk" as const)),
+    reviewAction: vi.fn(() => Promise.resolve(REVIEW)),
     runAction: vi.fn(() =>
       Promise.resolve({ exitCode: 0, stdout: "ok", stderr: "", success: true }),
     ),
-    saveSummaryMarkdown: vi.fn(() => Promise.resolve()),
+    saveSummaryMarkdown: vi.fn((path: string) => Promise.resolve(path)),
     revealInFileManager: vi.fn(() => Promise.resolve()),
     ...overrides,
   };
@@ -716,6 +666,7 @@ describe("createTauriFetch", () => {
       cmd: "desktop_api_request",
       args: {
         request: {
+          host: "",
           method: "GET",
           path: "/api/v1/library",
           body: null,
@@ -777,8 +728,8 @@ describe("MeetingSummaryPage desktop file export", () => {
       Promise.resolve(`/Users/test/Meetings/${suggestedFilename}`),
     );
     const saveSummaryMarkdown = vi.fn<
-      (path: string, markdown: string) => Promise<void>
-    >(() => Promise.resolve());
+      (path: string, markdown: string) => Promise<string>
+    >((path) => Promise.resolve(path.replace(".md", " (2).md")));
     const revealInFileManager = vi.fn<(path: string) => Promise<void>>(() =>
       Promise.resolve(),
     );
@@ -836,7 +787,9 @@ describe("MeetingSummaryPage desktop file export", () => {
       screen.getByRole("button", { name: "Reveal in file manager" }),
     );
     await waitFor(() => {
-      expect(revealInFileManager).toHaveBeenCalledWith(savedPath);
+      expect(revealInFileManager).toHaveBeenCalledWith(
+        savedPath?.replace(".md", " (2).md"),
+      );
     });
   });
 });

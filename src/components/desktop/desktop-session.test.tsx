@@ -1,0 +1,389 @@
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  MeetingHudApiClient,
+  enqueuePendingOp,
+  listParkedOps,
+  listPendingOps,
+  loadStoredOwnerToken,
+  saveStoredOwnerToken,
+} from "../../data/meeting-hud-api";
+import { setDesktopHost } from "../../lib/app-host";
+import { rememberRecent, recentItems } from "../../lib/device";
+import { absoluteUrl } from "../../lib/links";
+import { parseMeetingYaml } from "../../lib/meeting-hud-core";
+import { saveFile } from "../../lib/xlsx";
+import { HudView } from "../hud/HudView";
+import { DesktopAccountControl } from "./DesktopAccountControl";
+import { DesktopActions } from "./DesktopActions";
+import { createDesktopBridge, createTauriFetch, type DesktopBridge } from "./desktop-bridge";
+import { DesktopSession, useDesktopSession } from "./desktop-session";
+import { sendAllPending, syncDesktop } from "./desktop-sync";
+
+const HOST_A = "https://a.example";
+const HOST_B = "https://b.example";
+
+interface Shell {
+  readonly bridge: DesktopBridge;
+  readonly calls: { cmd: string; args: Record<string, unknown> | undefined }[];
+  readonly emit: () => void;
+}
+
+/** A desktop shell that answers each command from `answers`; an Error answer is refused. */
+function fakeShell(answers: Record<string, unknown> = {}): Shell {
+  const calls: Shell["calls"] = [];
+  let handler: (() => void) | null = null;
+  const all: Record<string, unknown> = {
+    desktop_get_session: { host: HOST_A, signedIn: true, authAvailable: true, accountKey: "account:sub:1" },
+    desktop_sign_out: { host: HOST_A, signedIn: false, authAvailable: true },
+    desktop_local_library: { types: [], runs: [], latestRunId: null, pendingOutboxCount: 0 },
+    desktop_sync_now: { flushed: 0, remaining: 0, online: true, lastError: null, latestRunId: null },
+    ...answers,
+  };
+  const bridge = createDesktopBridge({
+    invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+      calls.push({ cmd, args });
+      const answer = all[cmd];
+      return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer as T);
+    },
+    listen: (_event, next) => {
+      handler = next;
+      return Promise.resolve(() => {
+        handler = null;
+      });
+    },
+  });
+  return { bridge, calls, emit: () => handler?.() };
+}
+
+function queueNote(runId: string): void {
+  enqueuePendingOp({
+    opId: `op-${runId}`,
+    runId,
+    createdAt: "2026-12-26T09:00:00.000Z",
+    op: { type: "note", noteId: "n1", payload: { kind: "item", path: "a/b", body: "hello", revision: 1 } },
+  });
+}
+
+function clientAnswering(status: number): MeetingHudApiClient {
+  return new MeetingHudApiClient({
+    ownerToken: "t",
+    fetchImpl: () =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify(
+            status < 300
+              ? { note: { id: "n1", body: "hello", revision: 1 }, changeSeq: 1, serverTime: "2026-12-26T09:00:00.000Z" }
+              : { error: "bad", message: "Refused" },
+          ),
+          { status, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+  });
+}
+
+beforeEach(() => {
+  window.localStorage.clear();
+  setDesktopHost(HOST_A);
+});
+
+afterEach(() => {
+  cleanup();
+  setDesktopHost(null);
+  Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+});
+
+describe("one server at a time", () => {
+  it("shares links on the chosen server, not the app's own address", () => {
+    expect(absoluteUrl("/meet/share/x")).toBe("https://a.example/meet/share/x");
+    setDesktopHost(null);
+    expect(absoluteUrl("/meet/share/x")).toBe(`${window.location.origin}/meet/share/x`);
+  });
+
+  it("never reads one server's owner link, unsent changes or recent items on another", () => {
+    saveStoredOwnerToken("secret-a");
+    queueNote("run-a");
+    rememberRecent({
+      itemUuid: "i",
+      kind: "counter",
+      name: "A",
+      role: "owner",
+      path: "/edit/c#secret",
+      openedAt: "2026-12-26T09:00:00.000Z",
+    });
+
+    setDesktopHost(HOST_B);
+    expect(loadStoredOwnerToken()).toBeNull();
+    expect(listPendingOps()).toEqual([]);
+    expect(recentItems()).toEqual([]);
+
+    setDesktopHost(HOST_A);
+    expect(loadStoredOwnerToken()).toBe("secret-a");
+    expect(listPendingOps()).toHaveLength(1);
+    expect(recentItems()).toHaveLength(1);
+  });
+
+  it("names the server each request was made for", async () => {
+    const invoke = vi.fn(() => Promise.resolve({ status: 200, contentType: null, body: "" }));
+    await createTauriFetch({ invoke: invoke as never })("/api/v1/library");
+    expect(invoke).toHaveBeenCalledWith("desktop_api_request", {
+      request: expect.objectContaining({ host: HOST_A }) as unknown,
+    });
+  });
+});
+
+describe("desktop sign-in", () => {
+  it("signs in through the shell and gives pages an account without a token", async () => {
+    const invoke = vi.fn((cmd: string) =>
+      Promise.resolve({
+        host: HOST_A,
+        signedIn: cmd === "desktop_sign_in",
+        authAvailable: true,
+        accountKey: cmd === "desktop_sign_in" ? "account:sub:1" : null,
+      }),
+    );
+    Object.assign(window, { __TAURI_INTERNALS__: { invoke, transformCallback: () => 1 } });
+    const { result } = renderHook(() => useDesktopSession());
+    await waitFor(() => {
+      expect(result.current?.loading).toBe(false);
+    });
+    expect(result.current?.account).toBeNull();
+
+    act(() => {
+      result.current?.signIn();
+    });
+    await waitFor(() => {
+      expect(result.current?.signedIn).toBe(true);
+    });
+    expect(invoke).toHaveBeenCalledWith("desktop_sign_in", undefined);
+    expect(result.current?.account?.key).toBe("https://a.example account:sub:1");
+    expect(await result.current?.account?.accessToken()).toBe("");
+  });
+
+  it("starts the app again after a change and keeps the page after a failure", async () => {
+    const restart = vi.fn();
+    const ok = fakeShell({ set_desktop_host: { host: HOST_B, signedIn: false, authAvailable: true } });
+    expect(await new DesktopSession(ok.bridge, restart).switchHost(HOST_B)).toBe(true);
+    expect(restart).toHaveBeenCalledTimes(1);
+
+    const failing = new DesktopSession(
+      fakeShell({ desktop_sign_in: new Error("No browser") }).bridge,
+      restart,
+    );
+    await failing.signIn();
+    expect(failing.getState().failure).toBe("No browser");
+    expect(restart).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("signing out with unsent changes", () => {
+  it("says what is lost, and discards only when told to", async () => {
+    queueNote("run-1");
+    const shell = fakeShell();
+    render(<DesktopAccountControl bridge={shell.bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.textContent).toContain("1 change to your meetings on https://a.example exists only");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(shell.calls.some(({ cmd }) => cmd === "desktop_sign_out")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete 1 change and sign out" }));
+    await waitFor(() => {
+      expect(listPendingOps()).toEqual([]);
+    });
+    expect(shell.calls).toContainEqual({ cmd: "desktop_sign_out", args: { force: true } });
+  });
+
+  it("keeps the changes when signing out fails", async () => {
+    queueNote("run-1");
+    const shell = fakeShell({ desktop_sign_out: new Error("Keychain is locked") });
+    render(<DesktopAccountControl bridge={shell.bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete 1 change and sign out" }));
+    expect(await screen.findByText("Keychain is locked")).toBeTruthy();
+    expect(listPendingOps()).toHaveLength(1);
+  });
+
+  it("signs out at once when nothing is waiting", async () => {
+    const shell = fakeShell();
+    render(<DesktopAccountControl bridge={shell.bridge} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(shell.calls).toContainEqual({ cmd: "desktop_sign_out", args: { force: false } });
+  });
+});
+
+describe("Sync now", () => {
+  it("sends this window's own queue and counts it", async () => {
+    queueNote("run-1");
+    const client = clientAnswering(200);
+    const result = await syncDesktop(fakeShell().bridge, () => sendAllPending(client));
+    expect(result).toEqual({ message: "Synced 1 change.", unsent: 0, failed: false });
+  });
+
+  it("does not report refused changes as synced", async () => {
+    queueNote("run-1");
+    const client = clientAnswering(400);
+    const result = await syncDesktop(fakeShell().bridge, () => sendAllPending(client));
+    expect(listParkedOps()).toHaveLength(1);
+    expect(result).toMatchObject({ unsent: 1, failed: true });
+    expect(result.message).toContain("refused 1 change");
+  });
+});
+
+describe("saving files", () => {
+  it("writes exports through the shell and says where they went", async () => {
+    const invoke = vi.fn(() => Promise.resolve("/Users/me/Downloads/x (2).csv"));
+    Object.assign(window, { __TAURI_INTERNALS__: { invoke, transformCallback: () => 1 } });
+    expect(await saveFile(new Blob(["ab"]), "x.csv")).toBe("Saved to /Users/me/Downloads/x (2).csv.");
+    expect(invoke).toHaveBeenCalledWith("desktop_save_export", { fileName: "x.csv", bytes: [97, 98] });
+  });
+});
+
+const TEMPLATE = `title: Weekly
+durationMinutes: 30
+sections:
+  - slug: notes
+    title: Open Notes
+    weight: 1
+    kind: machineAction
+    command:
+      program: open
+      args: ["My File.txt"]
+`;
+
+const OVERLAY = { backgroundColor: "#0d1117", opacity: 100, alwaysOnTop: false, clickThrough: true };
+
+function renderHud(shell: Shell): void {
+  const parsed = parseMeetingYaml(TEMPLATE);
+  if (!parsed.ok) throw new Error(JSON.stringify(parsed.errors));
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter>
+        <HudView
+          runId="r"
+          template={parsed.template}
+          startedAt="2026-12-26T09:00:00.000Z"
+          durationMinutes={30}
+          nowMs={Date.parse("2026-12-26T09:01:00.000Z")}
+          events={[]}
+          notes={[]}
+          rollCall={{ original: [], present: [], additional: [] }}
+          ratings={{}}
+          readOnly={false}
+          syncStatus={{ kind: "synced", label: "Synced" } as never}
+          desktopBridge={shell.bridge}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+const CAPABILITIES = {
+  os: "macos",
+  isWayland: false,
+  alwaysOnTopSupported: true,
+  alwaysOnTopReason: null,
+  positioningSupported: true,
+  positioningReason: null,
+  transparencySupported: true,
+  transparencyReason: null,
+  clickThroughSupported: true,
+  clickThroughReason: null,
+  shortcutsSupported: true,
+  shortcutsReason: null,
+};
+
+describe("the meeting window", () => {
+  it("shows click-through off after the menu shortcut turned it off", async () => {
+    const shell = fakeShell({
+      get_platform_capabilities: CAPABILITIES,
+      get_overlay_settings: OVERLAY,
+    });
+    renderHud(shell);
+    fireEvent.click(await screen.findByRole("button", { name: "Overlay" }));
+    const box = await screen.findByLabelText<HTMLInputElement>("Click-through empty area");
+    expect(box.checked).toBe(true);
+    act(() => {
+      shell.emit();
+    });
+    expect(box.checked).toBe(false);
+  });
+
+  it("shows the shell's own wording and keeps the question open when a rule is refused", async () => {
+    const shell = fakeShell({
+      get_platform_capabilities: CAPABILITIES,
+      get_overlay_settings: OVERLAY,
+      review_action: {
+        decision: "willAsk",
+        displayCommand: 'open "My File.txt"',
+        suggestedPattern: 'open "My File.txt"',
+      },
+      set_action_decisions: new Error("Still blocked by the deny rule `open *`."),
+    });
+    renderHud(shell);
+    fireEvent.click(await screen.findByRole("button", { name: "Run Open Notes" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain('open "My File.txt"');
+    fireEvent.click(screen.getByRole("button", { name: "Always allow this" }));
+    await waitFor(() => {
+      expect(screen.getByRole("dialog").textContent).toContain("Still blocked by the deny rule");
+    });
+    expect(shell.calls.some(({ cmd }) => cmd === "run_action")).toBe(false);
+  });
+});
+
+describe("the actions list", () => {
+  it("shows a refused change inside the dialog", async () => {
+    const spec = { kind: "command", program: "git", args: ["push"] };
+    const shell = fakeShell({
+      get_action_store: { allowEverything: false, rules: [{ id: "r1", effect: "deny" }] },
+      actions_inventory: {
+        groups: [
+          {
+            typeId: "t",
+            typeTitle: "Weekly",
+            sections: [
+              {
+                sectionSlug: "s",
+                sectionTitle: "Push",
+                items: [
+                  {
+                    typeId: "t",
+                    sectionSlug: "s",
+                    sectionTitle: "Push",
+                    label: "Push",
+                    spec,
+                    displayCommand: "git push",
+                    decision: "blocked",
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        ruleCoverage: [{ ruleId: "r1", label: "git *", matchedCount: 1 }],
+        totalActions: 1,
+        willAskCount: 0,
+        blockedCount: 1,
+        allowedCount: 0,
+      },
+      set_action_decisions: new Error("Still blocked by the deny rule `git *`."),
+    });
+    render(<DesktopActions bridge={shell.bridge} loadSources={() => Promise.resolve([])} />);
+    fireEvent.click(screen.getByRole("button", { name: "Actions…" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => {
+      expect(screen.getByRole("dialog").textContent).toContain("Still blocked by the deny rule");
+    });
+    expect(shell.calls).toContainEqual({
+      cmd: "set_action_decisions",
+      args: { specs: [spec], effect: "allow" },
+    });
+  });
+});

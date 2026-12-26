@@ -2,6 +2,8 @@ import { CustdAccountMenu } from "@haakco/custd-react";
 import { NavLink, Outlet, useLocation } from "react-router";
 import { TV_PARAM, useTvMode } from "../lib/use-motion";
 import { CelebrationsToggle } from "./Moments";
+import { DesktopAccountControl } from "./desktop/DesktopAccountControl";
+import { getDesktopBridge } from "./desktop/desktop-bridge";
 import { useSession } from "./Session";
 
 export function Layout() {
@@ -73,6 +75,11 @@ function BigScreenLayout() {
 }
 
 function AccountControl() {
+  const bridge = getDesktopBridge();
+  return bridge ? <DesktopAccountControl bridge={bridge} /> : <WebAccountControl />;
+}
+
+function WebAccountControl() {
   const session = useSession();
   if (!session.available) return null;
   if (!session.signedIn) {

@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from "react";
-import { suggestWildcardPattern, type ActionSpec } from "./desktop-bridge";
+import type { ActionSpec } from "./desktop-bridge";
 import "./desktop.css";
 
 export interface ActionConfirmDialogProps {
@@ -7,6 +7,8 @@ export interface ActionConfirmDialogProps {
   readonly label: string;
   readonly spec: ActionSpec;
   readonly displayCommand: string;
+  readonly suggestedPattern: string;
+  readonly error?: string | null;
   readonly onRunOnce: () => void;
   readonly onAlwaysAllowThis: () => void;
   readonly onAlwaysAllowMatching: (pattern: string) => void;
@@ -18,6 +20,8 @@ export function ActionConfirmDialog({
   label,
   spec,
   displayCommand,
+  suggestedPattern,
+  error = null,
   onRunOnce,
   onAlwaysAllowThis,
   onAlwaysAllowMatching,
@@ -25,14 +29,12 @@ export function ActionConfirmDialog({
 }: ActionConfirmDialogProps) {
   const headingId = useId();
   const patternId = useId();
-  const [patternState, setPatternState] = useState<{
-    spec: ActionSpec;
+  const [typed, setTyped] = useState<{
+    suggestedPattern: string;
     value: string;
-  }>(() => ({ spec, value: suggestWildcardPattern(spec) }));
+  } | null>(null);
   const patternDraft =
-    patternState.spec === spec
-      ? patternState.value
-      : suggestWildcardPattern(spec);
+    typed?.suggestedPattern === suggestedPattern ? typed.value : suggestedPattern;
 
   useEffect(() => {
     if (!open) {
@@ -76,7 +78,7 @@ export function ActionConfirmDialog({
 
         <div className="desktop-field">
           <label htmlFor={patternId} className="desktop-label">
-            Wildcard pattern for matching allow
+            Pattern to always allow (* matches anything)
           </label>
           <input
             id={patternId}
@@ -85,10 +87,16 @@ export function ActionConfirmDialog({
             value={patternDraft}
             spellCheck={false}
             onChange={(event) => {
-              setPatternState({ spec, value: event.target.value });
+              setTyped({ suggestedPattern, value: event.target.value });
             }}
           />
         </div>
+
+        {error ? (
+          <p className="desktop-library-error" role="alert">
+            {error}
+          </p>
+        ) : null}
 
         <div className="desktop-btn-row">
           <button

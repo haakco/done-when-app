@@ -7,8 +7,10 @@ import { App } from "./App";
 import {
   createDesktopWebSocketFactory,
   createTauriFetch,
+  getDesktopBridge,
   isTauriDesktop,
 } from "./components/desktop/desktop-bridge";
+import { setDesktopHost } from "./lib/app-host";
 import "@haakco/custd-react/account-menu.css";
 import "./components/desktop/desktop.css";
 import "./styles/app.css";
@@ -30,10 +32,11 @@ const queryClient = new QueryClient({
 });
 
 // One session per browser, not per tab: a member who signed in stays signed in when Done When opens in
-// another tab or after the browser restarts. Sign-out clears it for every tab.
+// another tab or after the browser restarts. Sign-out clears it for every tab. The desktop app signs in
+// through its shell instead, so a browser session is never kept there.
 const HOSTED_APP_OPTIONS = isTauriDesktop()
   ? {
-      signInStorage: window.localStorage,
+      signInStorage: window.sessionStorage,
       fetch: createTauriFetch(),
       webSocket: createDesktopWebSocketFactory(),
     }
@@ -64,23 +67,40 @@ function readDehydratedState(): DehydratedState | undefined {
   }
 }
 
-const dehydratedState = readDehydratedState();
-const tree = (
-  <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <HydrationBoundary state={dehydratedState}>
-        <BrowserRouter>
-          <HostedApp>
-            <App />
-          </HostedApp>
-        </BrowserRouter>
-      </HydrationBoundary>
-    </QueryClientProvider>
-  </StrictMode>
-);
+function renderApp(root: HTMLElement): void {
+  const dehydratedState = readDehydratedState();
+  const tree = (
+    <StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <HydrationBoundary state={dehydratedState}>
+          <BrowserRouter>
+            <HostedApp>
+              <App />
+            </HostedApp>
+          </BrowserRouter>
+        </HydrationBoundary>
+      </QueryClientProvider>
+    </StrictMode>
+  );
+  if (dehydratedState !== undefined && root.hasChildNodes()) {
+    hydrateRoot(root, tree);
+  } else {
+    createRoot(root).render(tree);
+  }
+}
 
-if (dehydratedState !== undefined && root.hasChildNodes()) {
-  hydrateRoot(root, tree);
+const desktopBridge = getDesktopBridge();
+if (desktopBridge) {
+  // Stored work belongs to one server, so the app must know its server before it reads any.
+  desktopBridge.getActiveHost().then(
+    (host) => {
+      setDesktopHost(host);
+      renderApp(root);
+    },
+    (error: unknown) => {
+      root.textContent = `Done When could not read its settings. ${String(error)}`;
+    },
+  );
 } else {
-  createRoot(root).render(tree);
+  renderApp(root);
 }

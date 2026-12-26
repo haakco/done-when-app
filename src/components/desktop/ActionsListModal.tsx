@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import {
-  formatPatternLabel,
   type ActionDecision,
+  type ActionEffect,
   type ActionInventoryItem,
   type ActionRuleStore,
   type ActionsInventory,
@@ -10,13 +10,16 @@ import "./desktop.css";
 
 export interface ActionsListModalProps {
   readonly open: boolean;
-  readonly inventory: ActionsInventory;
-  readonly store: ActionRuleStore;
+  /** Null until the actions are read. */
+  readonly inventory: ActionsInventory | null;
+  readonly store: ActionRuleStore | null;
+  readonly error: string | null;
   readonly onlyWillAsk: boolean;
   readonly onToggleOnlyWillAsk: (next: boolean) => void;
-  readonly onAllowItem: (item: ActionInventoryItem) => void;
-  readonly onBlockItem: (item: ActionInventoryItem) => void;
-  readonly onBulkAllow: (items: readonly ActionInventoryItem[]) => void;
+  readonly onSetDecision: (
+    items: readonly ActionInventoryItem[],
+    effect: ActionEffect,
+  ) => void;
   readonly onDeleteRule: (ruleId: string) => void;
   readonly onSetAllowEverything: (enabled: boolean) => void;
   readonly onClose: () => void;
@@ -53,11 +56,10 @@ export function ActionsListModal({
   open,
   inventory,
   store,
+  error,
   onlyWillAsk,
   onToggleOnlyWillAsk,
-  onAllowItem,
-  onBlockItem,
-  onBulkAllow,
+  onSetDecision,
   onDeleteRule,
   onSetAllowEverything,
   onClose,
@@ -89,19 +91,20 @@ export function ActionsListModal({
     return null;
   }
 
-  const coverageById = new Map<string, number>();
-  for (const entry of inventory.ruleCoverage) {
-    coverageById.set(entry.ruleId, entry.matchedCount);
-  }
-
-  const visibleItems: ActionInventoryItem[] = [];
-  for (const group of inventory.groups) {
-    for (const section of group.sections) {
-      for (const item of section.items) {
-        visibleItems.push(item);
-      }
-    }
-  }
+  const coverageById = new Map(
+    (inventory?.ruleCoverage ?? []).map((entry) => [entry.ruleId, entry]),
+  );
+  const isVisible = (item: ActionInventoryItem): boolean =>
+    !onlyWillAsk || item.decision === "willAsk";
+  const groups = (inventory?.groups ?? [])
+    .map((group) => ({
+      ...group,
+      sections: group.sections.filter((section) => section.items.some(isVisible)),
+    }))
+    .filter((group) => group.sections.length > 0);
+  const visibleItems = groups.flatMap((group) =>
+    group.sections.flatMap((section) => section.items.filter(isVisible)),
+  );
 
   const selectedItems = visibleItems.filter((item) =>
     selectedKeys.has(itemKey(item)),
@@ -141,7 +144,7 @@ export function ActionsListModal({
             <h2 id={headingId} className="desktop-panel-title">
               Actions
             </h2>
-            {store.allowEverything ? (
+            {store?.allowEverything ? (
               <span className="desktop-badge desktop-badge--ask">
                 all actions allowed
               </span>
@@ -151,6 +154,12 @@ export function ActionsListModal({
             Close
           </button>
         </div>
+
+        {error ? (
+          <p className="desktop-library-error" role="alert">
+            {error}
+          </p>
+        ) : null}
 
         <div className="desktop-toolbar">
           <label htmlFor={filterId} className="desktop-checkbox-row">
@@ -163,7 +172,7 @@ export function ActionsListModal({
                 onToggleOnlyWillAsk(event.target.checked);
               }}
             />
-            <span>Will ask ({inventory.willAskCount})</span>
+            <span>Will ask ({inventory?.willAskCount ?? 0})</span>
           </label>
 
           <label htmlFor={allowAllId} className="desktop-checkbox-row">
@@ -171,7 +180,8 @@ export function ActionsListModal({
               id={allowAllId}
               type="checkbox"
               className="desktop-checkbox"
-              checked={store.allowEverything}
+              checked={store?.allowEverything ?? false}
+              disabled={!store}
               onChange={(event) => {
                 handleAllowEverythingToggle(event.target.checked);
               }}
@@ -184,7 +194,7 @@ export function ActionsListModal({
             className="desktop-btn desktop-btn--allow"
             disabled={selectedItems.length === 0}
             onClick={() => {
-              onBulkAllow(selectedItems);
+              onSetDecision(selectedItems, "allow");
               setSelectedKeys(new Set());
             }}
           >
@@ -222,10 +232,12 @@ export function ActionsListModal({
           </div>
         ) : null}
 
-        {inventory.groups.length === 0 ? (
-          <p className="desktop-muted">No matching action buttons.</p>
+        {groups.length === 0 ? (
+          <p className="desktop-muted" role="status">
+            {inventory || error ? "No matching action buttons." : "Reading actions…"}
+          </p>
         ) : (
-          inventory.groups.map((group) => (
+          groups.map((group) => (
             <section key={group.typeId} className="desktop-group">
               <h3 className="desktop-group-title">{group.typeTitle}</h3>
               {group.sections.map((section) => (
@@ -234,7 +246,7 @@ export function ActionsListModal({
                     {section.sectionTitle}
                   </h4>
                   <ul className="desktop-list">
-                    {section.items.map((item) => {
+                    {section.items.filter(isVisible).map((item) => {
                       const key = itemKey(item);
                       const badge = decisionBadge(item.decision);
                       return (
@@ -263,7 +275,7 @@ export function ActionsListModal({
                               type="button"
                               className="desktop-btn desktop-btn--allow"
                               onClick={() => {
-                                onAllowItem(item);
+                                onSetDecision([item], "allow");
                               }}
                             >
                               Allow
@@ -272,7 +284,7 @@ export function ActionsListModal({
                               type="button"
                               className="desktop-btn desktop-btn--danger"
                               onClick={() => {
-                                onBlockItem(item);
+                                onSetDecision([item], "deny");
                               }}
                             >
                               Block
@@ -290,16 +302,17 @@ export function ActionsListModal({
 
         <section className="desktop-group">
           <h3 className="desktop-group-title">Saved rules</h3>
-          {store.rules.length === 0 ? (
+          {!store || store.rules.length === 0 ? (
             <p className="desktop-muted">No saved device-local rules.</p>
           ) : (
             <ul className="desktop-list">
               {store.rules.map((rule) => {
-                const count = coverageById.get(rule.id) ?? 0;
+                const coverage = coverageById.get(rule.id);
+                const count = coverage?.matchedCount ?? 0;
                 return (
                   <li key={rule.id} className="desktop-action-row">
                     <div className="desktop-action-top">
-                      <span>{formatPatternLabel(rule.pattern)}</span>
+                      <code>{coverage?.label ?? rule.id}</code>
                       <div className="desktop-btn-row">
                         <span
                           className={

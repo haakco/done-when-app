@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { CopyButton } from "../components/CopyButton";
 import { defaultItemsApiBaseUrl } from "../data";
+import { publicOrigin } from "../lib/app-host";
 
 type Example = { title: string; note: string; code: (api: string) => string };
 
@@ -80,12 +81,11 @@ ${authHeader("OWNER_TOKEN")} \\
 ];
 
 const noopSubscribe = () => () => {};
-const getClientOrigin = () => window.location.origin;
 const getServerOrigin = () => "$DONE_WHEN_API";
 
 export function ApiPage() {
   const configured = defaultItemsApiBaseUrl();
-  const origin = useSyncExternalStore(noopSubscribe, getClientOrigin, getServerOrigin);
+  const origin = useSyncExternalStore(noopSubscribe, publicOrigin, getServerOrigin);
   const api = configured || origin;
   return (
     <>

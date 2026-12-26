@@ -1,6 +1,7 @@
 import { appItemOwnerUrl, appItemShareUrl, parseAppItemLink } from "@haakco/custd-sdk/browser";
 import { KIND_PATH } from "../data/mappers";
 import type { ItemAccess, ItemKind } from "../data/types";
+import { publicOrigin } from "./app-host";
 
 const ITEM_FRAGMENT = "item=";
 
@@ -24,7 +25,7 @@ export function sharePath(kind: ItemKind, shareToken: string): string {
   return pathOf(appItemShareUrl({ host: "app.invalid", kindPath: KIND_PATH[kind], token: shareToken }));
 }
 
-export function absoluteUrl(path: string, origin: string = window.location.origin): string {
+export function absoluteUrl(path: string, origin: string = publicOrigin()): string {
   return `${origin}${path}`;
 }
 

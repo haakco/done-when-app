@@ -4,8 +4,9 @@ import type {
   MachineAction,
   RollCallData,
 } from "../../lib/meeting-hud-core";
+import { getDesktopHost } from "../../lib/app-host";
 
-export const CLICK_THROUGH_DISABLED_EVENT = "desktop:click-through-disabled";
+const CLICK_THROUGH_DISABLED_EVENT = "desktop:click-through-disabled";
 
 export interface PlatformCapabilities {
   readonly os: string;
@@ -41,18 +42,26 @@ export type ActionEffect = "allow" | "deny";
 
 export type ActionDecision = "allowedByRule" | "willAsk" | "blocked";
 
-export type ActionPattern =
-  | { readonly kind: "shortcut"; readonly pattern: string }
-  | {
-      readonly kind: "command";
-      readonly program: string;
-      readonly argPatterns: readonly string[];
-    };
-
 export interface ActionRule {
   readonly id: string;
   readonly effect: ActionEffect;
-  readonly pattern: ActionPattern;
+}
+
+/** What the confirmation shows about one action; the Rust shell owns the rules and the wording. */
+export interface ActionReview {
+  readonly decision: ActionDecision;
+  readonly displayCommand: string;
+  readonly suggestedPattern: string;
+}
+
+export interface ActionInventorySource {
+  readonly typeId: string;
+  readonly typeTitle: string;
+  readonly sections: readonly {
+    readonly slug: string;
+    readonly title: string;
+    readonly machineAction: MachineAction;
+  }[];
 }
 
 export interface ActionRuleStore {
@@ -84,6 +93,7 @@ export interface ActionTypeGroup {
 
 export interface ActionRuleCoverage {
   readonly ruleId: string;
+  readonly label: string;
   readonly matchedCount: number;
 }
 
@@ -105,10 +115,13 @@ export interface ActionExecutionResult {
 
 export interface DesktopTransport {
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  /** Calls `handler` for each event the shell sends; resolves to a function that stops it. */
+  readonly listen?: (event: string, handler: () => void) => Promise<() => void>;
 }
 
 interface TauriInternals {
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  transformCallback(handler: () => void): number;
 }
 
 function getTauriInternals(): TauriInternals | null {
@@ -131,6 +144,7 @@ export interface DesktopSessionInfo {
   readonly host: string;
   readonly signedIn: boolean;
   readonly authAvailable: boolean;
+  readonly accountKey?: string | null;
 }
 
 export interface DesktopApiHeader {
@@ -139,6 +153,8 @@ export interface DesktopApiHeader {
 }
 
 export interface DesktopApiRequest {
+  /** The server this page was opened for; the shell refuses the request once it uses another. */
+  readonly host: string;
   readonly method: string;
   readonly path: string;
   readonly body?: string | null;
@@ -248,7 +264,8 @@ export interface DesktopBridge {
   getDesktopSession(): Promise<DesktopSessionInfo>;
   readonly setDesktopHost?: (host: string) => Promise<DesktopSessionInfo>;
   desktopSignIn(): Promise<DesktopSessionInfo>;
-  desktopSignOut(): Promise<DesktopSessionInfo>;
+  /** `discardUnsent` also signs out when changes on this computer were never sent. */
+  desktopSignOut(discardUnsent?: boolean): Promise<DesktopSessionInfo>;
   desktopApiRequest(request: DesktopApiRequest): Promise<DesktopApiResponse>;
   getDefaultSummaryPath(suggestedFilename: string): Promise<string>;
   importMeetingHudFolder(folderPath: string): Promise<DesktopImportReport>;
@@ -260,20 +277,36 @@ export interface DesktopBridge {
   saveOverlaySettings(settings: OverlaySettings): Promise<OverlaySettings>;
   resetOverlaySettings(): Promise<OverlaySettings>;
   getActionStore(): Promise<ActionRuleStore>;
-  saveActionRule(rule: ActionRule): Promise<ActionRuleStore>;
+  getActionsInventory(
+    sources: readonly ActionInventorySource[],
+  ): Promise<ActionsInventory>;
+  /** Allows or blocks exactly these actions, all or none. */
+  setActionDecisions(
+    specs: readonly ActionSpec[],
+    effect: ActionEffect,
+  ): Promise<ActionRuleStore>;
+  /** Allows every action like `spec` that matches the typed pattern. */
+  allowMatchingActions(
+    spec: ActionSpec,
+    pattern: string,
+  ): Promise<ActionRuleStore>;
   deleteActionRule(ruleId: string): Promise<ActionRuleStore>;
   setAllowEverything(
     enabled: boolean,
     confirmed?: boolean,
   ): Promise<ActionRuleStore>;
-  evaluateAction(spec: ActionSpec): Promise<ActionDecision>;
+  reviewAction(spec: ActionSpec): Promise<ActionReview>;
   runAction(
     spec: ActionSpec,
     allowOnce: boolean,
     confirmed?: boolean,
   ): Promise<ActionExecutionResult>;
-  saveSummaryMarkdown(path: string, markdown: string): Promise<void>;
+  /** Resolves to the path written, which gets a number when the name is taken. */
+  saveSummaryMarkdown(path: string, markdown: string): Promise<string>;
   revealInFileManager(path: string): Promise<void>;
+  readonly onClickThroughDisabled?: (
+    handler: () => void,
+  ) => Promise<() => void>;
   readonly getLocalLibrary?: () => Promise<DesktopLocalLibrary>;
   readonly getLocalRun?: (
     runId: string,
@@ -282,6 +315,9 @@ export interface DesktopBridge {
 }
 
 export interface DesktopBridgeWithLocalSync extends DesktopBridge {
+  getActiveHost(): Promise<string>;
+  /** Saves a document in the Downloads folder and resolves to the path written. */
+  saveExport(fileName: string, bytes: Uint8Array): Promise<string>;
   setDesktopHost(host: string): Promise<DesktopSessionInfo>;
   getLocalLibrary(): Promise<DesktopLocalLibrary>;
   getLocalRun(runId: string): Promise<DesktopLocalRunSnapshot | null>;
@@ -333,6 +369,22 @@ function createWindowTransport(): DesktopTransport {
         throw normalizeDesktopError(err);
       });
     },
+    async listen(event, handler): Promise<() => void> {
+      const internals = getTauriInternals();
+      if (!internals) {
+        throw new Error("Tauri desktop runtime is not available.");
+      }
+      const eventId = await internals.invoke<number>("plugin:event|listen", {
+        event,
+        target: { kind: "Any" },
+        handler: internals.transformCallback(handler),
+      });
+      return () => {
+        void internals
+          .invoke("plugin:event|unlisten", { event, eventId })
+          .catch(() => undefined);
+      };
+    },
   };
 }
 
@@ -347,7 +399,9 @@ async function invokeVoid(
 export function createDesktopBridge(
   transport: DesktopTransport = createWindowTransport(),
 ): DesktopBridgeWithLocalSync {
+  const { listen } = transport;
   return {
+    getActiveHost: () => invokeNormalized<string>(transport, "desktop_active_host"),
     getDesktopSession: () =>
       invokeNormalized<DesktopSessionInfo>(transport, "desktop_get_session"),
     setDesktopHost: (host) =>
@@ -356,8 +410,10 @@ export function createDesktopBridge(
       }),
     desktopSignIn: () =>
       invokeNormalized<DesktopSessionInfo>(transport, "desktop_sign_in"),
-    desktopSignOut: () =>
-      invokeNormalized<DesktopSessionInfo>(transport, "desktop_sign_out"),
+    desktopSignOut: (discardUnsent = false) =>
+      invokeNormalized<DesktopSessionInfo>(transport, "desktop_sign_out", {
+        force: discardUnsent,
+      }),
     desktopApiRequest: (request) =>
       invokeNormalized<DesktopApiResponse>(transport, "desktop_api_request", {
         request,
@@ -394,9 +450,19 @@ export function createDesktopBridge(
       invokeNormalized<OverlaySettings>(transport, "reset_overlay_settings"),
     getActionStore: () =>
       invokeNormalized<ActionRuleStore>(transport, "get_action_store"),
-    saveActionRule: (rule) =>
-      invokeNormalized<ActionRuleStore>(transport, "save_action_rule", {
-        rule,
+    getActionsInventory: (sources) =>
+      invokeNormalized<ActionsInventory>(transport, "actions_inventory", {
+        sources,
+      }),
+    setActionDecisions: (specs, effect) =>
+      invokeNormalized<ActionRuleStore>(transport, "set_action_decisions", {
+        specs,
+        effect,
+      }),
+    allowMatchingActions: (spec, pattern) =>
+      invokeNormalized<ActionRuleStore>(transport, "allow_matching_actions", {
+        spec,
+        pattern,
       }),
     deleteActionRule: (ruleId) =>
       invokeNormalized<ActionRuleStore>(transport, "delete_action_rule", {
@@ -407,8 +473,8 @@ export function createDesktopBridge(
         enabled,
         confirmed,
       }),
-    evaluateAction: (spec) =>
-      invokeNormalized<ActionDecision>(transport, "evaluate_action", { spec }),
+    reviewAction: (spec) =>
+      invokeNormalized<ActionReview>(transport, "review_action", { spec }),
     runAction: (spec, allowOnce, confirmed = allowOnce) =>
       invokeNormalized<ActionExecutionResult>(transport, "run_action", {
         spec,
@@ -416,7 +482,15 @@ export function createDesktopBridge(
         confirmed,
       }),
     saveSummaryMarkdown: (path, markdown) =>
-      invokeVoid(transport, "save_summary_markdown", { path, markdown }),
+      invokeNormalized<string>(transport, "save_summary_markdown", {
+        path,
+        markdown,
+      }),
+    saveExport: (fileName, bytes) =>
+      invokeNormalized<string>(transport, "desktop_save_export", {
+        fileName,
+        bytes: Array.from(bytes),
+      }),
     revealInFileManager: (path) =>
       invokeVoid(transport, "reveal_in_file_manager", { path }),
     getLocalLibrary: () =>
@@ -435,7 +509,22 @@ export function createDesktopBridge(
         "desktop_sync_now",
         runId !== undefined ? { runId } : {},
       ),
+    ...(listen
+      ? {
+          onClickThroughDisabled: (handler: () => void) =>
+            listen(CLICK_THROUGH_DISABLED_EVENT, handler),
+        }
+      : {}),
   };
+}
+
+let sharedBridge: DesktopBridgeWithLocalSync | null = null;
+
+/** The desktop shell, or null on the web. One object, so everything shares one sign-in state. */
+export function getDesktopBridge(): DesktopBridgeWithLocalSync | null {
+  if (!isTauriDesktop()) return null;
+  sharedBridge ??= createDesktopBridge();
+  return sharedBridge;
 }
 
 function isProxiedPath(pathname: string): boolean {
@@ -529,6 +618,7 @@ export function createTauriFetch(
     }
 
     const request: DesktopApiRequest = {
+      host: getDesktopHost() ?? "",
       method,
       path: proxiedPath,
       body,
@@ -630,23 +720,6 @@ export function formatOverlayBackground(
   return `color-mix(in srgb, ${backgroundColor} ${clamped}%, transparent)`;
 }
 
-export function formatPatternLabel(pattern: ActionPattern): string {
-  if (pattern.kind === "shortcut") {
-    return `shortcut: ${pattern.pattern}`;
-  }
-  return pattern.argPatterns.length > 0
-    ? `${pattern.program} ${pattern.argPatterns.join(" ")}`
-    : pattern.program;
-}
-
-export function suggestWildcardPattern(spec: ActionSpec): string {
-  if (spec.kind === "shortcut") {
-    const firstWord = spec.name.trim().split(/\s+/)[0] ?? "";
-    return firstWord ? `shortcut: ${firstWord} *` : `shortcut: ${spec.name}`;
-  }
-  return `${spec.program} *`;
-}
-
 export function machineActionToSpec(action: MachineAction): ActionSpec {
   if ("shortcut" in action) {
     return { kind: "shortcut", name: action.shortcut };
@@ -655,326 +728,5 @@ export function machineActionToSpec(action: MachineAction): ActionSpec {
     kind: "command",
     program: action.command.program,
     args: action.command.args,
-  };
-}
-
-export function formatActionSpec(spec: ActionSpec): string {
-  if (spec.kind === "shortcut") {
-    return `shortcut: ${spec.name}`;
-  }
-  return spec.args.length > 0
-    ? `${spec.program} ${spec.args.join(" ")}`
-    : spec.program;
-}
-
-export function exactPatternForSpec(spec: ActionSpec): ActionPattern {
-  if (spec.kind === "shortcut") {
-    return { kind: "shortcut", pattern: spec.name };
-  }
-  return {
-    kind: "command",
-    program: spec.program,
-    argPatterns: [...spec.args],
-  };
-}
-
-export function parseActionPatternInput(input: string): ActionPattern | null {
-  const trimmed = input.trim();
-  if (!trimmed) return null;
-  if (trimmed.toLowerCase().startsWith("shortcut:")) {
-    const pattern = trimmed.slice("shortcut:".length).trim();
-    return pattern ? { kind: "shortcut", pattern } : null;
-  }
-  const parts = trimmed.split(/\s+/).filter(Boolean);
-  const program = parts[0];
-  if (!program) return null;
-  return {
-    kind: "command",
-    program,
-    argPatterns: parts.slice(1),
-  };
-}
-
-function wildcardMatch(pattern: string, text: string): boolean {
-  if (pattern === "*") return true;
-  if (!pattern.includes("*")) return pattern === text;
-  const escaped = pattern
-    .split("*")
-    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-    .join(".*");
-  return new RegExp(`^${escaped}$`).test(text);
-}
-
-function matchArgs(
-  argPatterns: readonly string[],
-  args: readonly string[],
-): boolean {
-  if (argPatterns.length === 0) return args.length === 0;
-  let pi = 0;
-  let ai = 0;
-  while (pi < argPatterns.length && ai < args.length) {
-    const pat = argPatterns[pi] ?? "";
-    const arg = args[ai] ?? "";
-    if (pat === "*" && pi === argPatterns.length - 1) return true;
-    if (!wildcardMatch(pat, arg)) return false;
-    pi += 1;
-    ai += 1;
-  }
-  return (
-    pi === argPatterns.length && ai === args.length
-  ) || (pi === argPatterns.length - 1 && argPatterns[pi] === "*" && ai === args.length);
-}
-
-function patternMatchesSpec(pattern: ActionPattern, spec: ActionSpec): boolean {
-  if (pattern.kind === "shortcut" && spec.kind === "shortcut") {
-    return wildcardMatch(pattern.pattern, spec.name);
-  }
-  if (pattern.kind === "command" && spec.kind === "command") {
-    return (
-      wildcardMatch(pattern.program, spec.program) &&
-      matchArgs(pattern.argPatterns, spec.args)
-    );
-  }
-  return false;
-}
-
-export function evaluateActionWithStore(
-  spec: ActionSpec,
-  store: ActionRuleStore,
-): ActionDecision {
-  let allowed = false;
-  for (const rule of store.rules) {
-    if (!patternMatchesSpec(rule.pattern, spec)) continue;
-    if (rule.effect === "deny") return "blocked";
-    allowed = true;
-  }
-  return allowed || store.allowEverything ? "allowedByRule" : "willAsk";
-}
-
-export interface ActionInventorySource {
-  readonly typeId: string;
-  readonly typeTitle: string;
-  readonly sections: readonly {
-    readonly slug: string;
-    readonly title: string;
-    readonly machineAction?: MachineAction | undefined;
-  }[];
-}
-
-export function buildActionsInventory(
-  sources: readonly ActionInventorySource[],
-  store: ActionRuleStore,
-  onlyWillAsk: boolean,
-): ActionsInventory {
-  const allItems: ActionInventoryItem[] = [];
-  const groups: ActionTypeGroup[] = [];
-  let totalActions = 0;
-  let willAskCount = 0;
-  let blockedCount = 0;
-  let allowedCount = 0;
-
-  for (const source of sources) {
-    const sections: ActionSectionGroup[] = [];
-    for (const section of source.sections) {
-      if (!section.machineAction) continue;
-      const spec = machineActionToSpec(section.machineAction);
-      const decision = evaluateActionWithStore(spec, store);
-      const item: ActionInventoryItem = {
-        typeId: source.typeId,
-        sectionSlug: section.slug,
-        sectionTitle: section.title,
-        label: section.title,
-        spec,
-        displayCommand: formatActionSpec(spec),
-        decision,
-      };
-      allItems.push(item);
-      totalActions += 1;
-      if (decision === "willAsk") willAskCount += 1;
-      else if (decision === "blocked") blockedCount += 1;
-      else allowedCount += 1;
-
-      if (onlyWillAsk && decision !== "willAsk") continue;
-      sections.push({
-        sectionSlug: section.slug,
-        sectionTitle: section.title,
-        items: [item],
-      });
-    }
-    if (sections.length > 0) {
-      groups.push({
-        typeId: source.typeId,
-        typeTitle: source.typeTitle,
-        sections,
-      });
-    }
-  }
-
-  const ruleCoverage: ActionRuleCoverage[] = store.rules.map((rule) => ({
-    ruleId: rule.id,
-    matchedCount: allItems.filter((item) =>
-      patternMatchesSpec(rule.pattern, item.spec),
-    ).length,
-  }));
-
-  return {
-    groups,
-    ruleCoverage,
-    totalActions,
-    willAskCount,
-    blockedCount,
-    allowedCount,
-  };
-}
-
-function asStrictRecord(
-  value: unknown,
-  label: string,
-  allowedKeys: readonly string[],
-): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new Error(`${label} must be a JSON object`);
-  }
-  const record = value as Record<string, unknown>;
-  const allowed = new Set(allowedKeys);
-  for (const key of Object.keys(record)) {
-    if (!allowed.has(key)) {
-      throw new Error(`Unknown field "${key}" in ${label}`);
-    }
-  }
-  return record;
-}
-
-function asString(value: unknown, label: string): string {
-  if (typeof value !== "string") {
-    throw new Error(`${label} must be a string`);
-  }
-  return value;
-}
-
-function asStringArray(value: unknown, label: string): readonly string[] {
-  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
-    throw new Error(`${label} must be an array of strings`);
-  }
-  return value as readonly string[];
-}
-
-function asBoolean(value: unknown, label: string): boolean {
-  if (typeof value !== "boolean") {
-    throw new Error(`${label} must be a boolean`);
-  }
-  return value;
-}
-
-export function parseActionSpecWire(value: unknown): ActionSpec {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new Error("ActionSpec must be a JSON object");
-  }
-  const kind = (value as Record<string, unknown>)["kind"];
-  if (kind === "shortcut") {
-    const rec = asStrictRecord(value, "ActionSpec.shortcut", ["kind", "name"]);
-    return { kind: "shortcut", name: asString(rec["name"], "ActionSpec.name") };
-  }
-  if (kind === "command") {
-    const rec = asStrictRecord(value, "ActionSpec.command", [
-      "kind",
-      "program",
-      "args",
-    ]);
-    return {
-      kind: "command",
-      program: asString(rec["program"], "ActionSpec.program"),
-      args: asStringArray(rec["args"], "ActionSpec.args"),
-    };
-  }
-  throw new Error(`Unknown ActionSpec kind: ${String(kind)}`);
-}
-
-export function parseActionPatternWire(value: unknown): ActionPattern {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new Error("ActionPattern must be a JSON object");
-  }
-  const kind = (value as Record<string, unknown>)["kind"];
-  if (kind === "shortcut") {
-    const rec = asStrictRecord(value, "ActionPattern.shortcut", [
-      "kind",
-      "pattern",
-    ]);
-    return {
-      kind: "shortcut",
-      pattern: asString(rec["pattern"], "ActionPattern.pattern"),
-    };
-  }
-  if (kind === "command") {
-    const rec = asStrictRecord(value, "ActionPattern.command", [
-      "kind",
-      "program",
-      "argPatterns",
-    ]);
-    return {
-      kind: "command",
-      program: asString(rec["program"], "ActionPattern.program"),
-      argPatterns:
-        rec["argPatterns"] === undefined
-          ? []
-          : asStringArray(rec["argPatterns"], "ActionPattern.argPatterns"),
-    };
-  }
-  throw new Error(`Unknown ActionPattern kind: ${String(kind)}`);
-}
-
-export function parseActionRuleWire(value: unknown): ActionRule {
-  const rec = asStrictRecord(value, "ActionRule", ["id", "effect", "pattern"]);
-  const effect = rec["effect"];
-  if (effect !== "allow" && effect !== "deny") {
-    throw new Error(`Unknown ActionRule effect: ${String(effect)}`);
-  }
-  return {
-    id: asString(rec["id"], "ActionRule.id"),
-    effect,
-    pattern: parseActionPatternWire(rec["pattern"]),
-  };
-}
-
-export function parseActionRuleStoreWire(value: unknown): ActionRuleStore {
-  const rec = asStrictRecord(value, "ActionRuleStore", [
-    "allowEverything",
-    "rules",
-  ]);
-  const rawRules = rec["rules"] ?? [];
-  if (!Array.isArray(rawRules)) {
-    throw new Error("ActionRuleStore.rules must be an array");
-  }
-  return {
-    allowEverything:
-      rec["allowEverything"] === undefined
-        ? false
-        : asBoolean(rec["allowEverything"], "ActionRuleStore.allowEverything"),
-    rules: rawRules.map((rule) => parseActionRuleWire(rule)),
-  };
-}
-
-export function parseOverlaySettingsWire(value: unknown): OverlaySettings {
-  const rec = asStrictRecord(value, "OverlaySettings", [
-    "backgroundColor",
-    "opacity",
-    "alwaysOnTop",
-    "clickThrough",
-  ]);
-  const opacity = rec["opacity"];
-  if (typeof opacity !== "number" || !Number.isInteger(opacity)) {
-    throw new Error("OverlaySettings.opacity must be an integer");
-  }
-  return {
-    backgroundColor: asString(
-      rec["backgroundColor"],
-      "OverlaySettings.backgroundColor",
-    ),
-    opacity,
-    alwaysOnTop: asBoolean(rec["alwaysOnTop"], "OverlaySettings.alwaysOnTop"),
-    clickThrough: asBoolean(
-      rec["clickThrough"],
-      "OverlaySettings.clickThrough",
-    ),
   };
 }

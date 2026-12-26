@@ -4,6 +4,7 @@
 // Storage can be blocked or full; every read then falls back to "nothing remembered".
 
 import type { Access, ItemKind } from "../data/types";
+import { hostStorage } from "./app-host";
 import { parseGuessBook, type GuessBook } from "./guesses";
 
 const SHARE_PREFIX = "done-when:share:";
@@ -17,7 +18,7 @@ const CHANGE_EVENT = "done-when:device";
 
 function read(key: string): string | null {
   try {
-    return globalThis.localStorage.getItem(key);
+    return hostStorage(globalThis.localStorage).getItem(key);
   } catch {
     return null;
   }
@@ -25,8 +26,9 @@ function read(key: string): string | null {
 
 function write(key: string, value: string | null): void {
   try {
-    if (value === null) globalThis.localStorage.removeItem(key);
-    else globalThis.localStorage.setItem(key, value);
+    const storage = hostStorage(globalThis.localStorage);
+    if (value === null) storage.removeItem(key);
+    else storage.setItem(key, value);
   } catch {
     // Blocked or full: the app works without the memory.
   }
