@@ -131,6 +131,30 @@ done-when add - 25 --at 2026-11-19T09:00:00Z --idempotency-key source-reading-42
 
 CSV imports report each row and exit unsuccessfully if any row fails.
 
+### Run meetings offline
+
+Meeting commands save on this device first and then send. When the server cannot be reached, a save still exits 0 and
+says `Saved on this device only: N change(s) wait to be sent`.
+
+```sh
+done-when meeting sync                 # send what waits and fetch the library
+done-when meeting outbox list          # changes the server refused
+done-when meeting outbox retry <id>
+done-when meeting outbox discard <id>  # drop the change and take the server's copy
+done-when meeting outbox adopt         # send work from before you signed in, as you
+```
+
+| Result | Exit code |
+| --- | --- |
+| Saved, or saved on this device only because the server cannot be reached | 0 |
+| `meeting sync` while changes still wait or were refused | 1 |
+| The server refused the change, or refused your sign-in | 1 |
+
+Changes made while signed out, or by a version that did not separate accounts, are never sent by themselves, because
+they may belong to someone else. Meeting commands say how many there are; `meeting outbox adopt` moves all of them into
+the account you are signed in with and sends them. The desktop app shows the same work beside "Sign out" and asks before
+it moves it. The two apps keep separate copies, so each offers only its own.
+
 ### Run or inspect a model
 
 Open an existing model in Done When. Run it from a saved item name or pass its owner link
