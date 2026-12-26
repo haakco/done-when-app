@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -51,11 +53,61 @@ func run(args []string, logger *slog.Logger) error {
 		return runMigrate(cfg, logger)
 	case "expire":
 		return runExpire(cfg, logger)
+	case "prune-anonymous-meetings":
+		var subArgs []string
+		if len(args) > 1 {
+			subArgs = args[1:]
+		}
+		return runPruneAnonymousMeetings(cfg, subArgs, logger)
 	case "serve":
 		return runServe(cfg, logger)
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected serve, migrate, or expire)", cmd)
+		return fmt.Errorf("unknown subcommand %q (expected serve, migrate, expire, or prune-anonymous-meetings)", cmd)
 	}
+}
+
+func runPruneAnonymousMeetings(cfg config.Config, args []string, logger *slog.Logger) error {
+	fs := flag.NewFlagSet("prune-anonymous-meetings", flag.ContinueOnError)
+	titlePrefix := fs.String("title-prefix", "", "delete anonymous link-owned meeting types and runs whose title starts with this prefix")
+	olderThanRaw := fs.String("older-than", "", "optional minimum idle age (Go duration, e.g. 24h)")
+	dryRun := fs.Bool("dry-run", false, "report matching records without deleting")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	var olderThan *time.Duration
+	if raw := strings.TrimSpace(*olderThanRaw); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return fmt.Errorf("invalid --older-than %q: %w", raw, err)
+		}
+		olderThan = &d
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), expireTimeout)
+	defer cancel()
+
+	pool, err := store.OpenPool(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	res, err := store.New(pool).PruneAnonymousMeetings(ctx, time.Now().UTC(), store.PruneAnonymousMeetingsOptions{
+		TitlePrefix: *titlePrefix,
+		OlderThan:   olderThan,
+		DryRun:      *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	logger.Info("anonymous_meetings_pruned",
+		"dry_run", *dryRun,
+		"title_prefix", strings.TrimSpace(*titlePrefix),
+		"deleted_types", res.DeletedTypes,
+		"deleted_runs", res.DeletedRuns,
+		"deleted_sessions", res.DeletedSessions,
+	)
+	return nil
 }
 
 func runExpire(cfg config.Config, logger *slog.Logger) error {
@@ -78,11 +130,18 @@ func runExpire(cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	expiredMeetings, err := store.New(pool).ExpireIdleAnonymousMeetings(ctx, now.Add(-cfg.MeetingLinkIdleExpiry))
+	if err != nil {
+		return err
+	}
 	logger.Info("idle_expiry_completed",
 		"deleted_items", deleted,
 		"pruned_forecast_runs", pruned.ForecastRunsDeleted,
 		"pruned_plan_forecast_runs", pruned.PlanForecastRunsDeleted,
 		"pruned_model_runs", pruned.ModelRunsDeleted,
+		"deleted_anonymous_meeting_types", expiredMeetings.DeletedTypes,
+		"deleted_anonymous_meeting_runs", expiredMeetings.DeletedRuns,
+		"deleted_anonymous_meeting_sessions", expiredMeetings.DeletedSessions,
 	)
 	return nil
 }
@@ -179,7 +238,7 @@ func runServe(cfg config.Config, logger *slog.Logger) error {
 		IdleTimeout:       60 * time.Second,
 	}
 	itemSvc.StartAlertWorker(rootCtx)
-	go runMaintenanceLoop(rootCtx, itemSvc, logger)
+	go runMaintenanceLoop(rootCtx, itemSvc, repo, cfg.MeetingLinkIdleExpiry, logger)
 	return serveGracefullyWithDrain(rootCtx, httpServer, logger, func() {
 		svc.WaitPendingPublishes()
 		alertCtx, alertCancel := context.WithTimeout(context.Background(), publishDrainTimeout)
@@ -190,7 +249,7 @@ func runServe(cfg config.Config, logger *slog.Logger) error {
 	}, publishDrainTimeout)
 }
 
-func runMaintenanceLoop(ctx context.Context, svc *items.Service, logger *slog.Logger) {
+func runMaintenanceLoop(ctx context.Context, svc *items.Service, repo *store.Store, meetingLinkIdleTTL time.Duration, logger *slog.Logger) {
 	ticker := time.NewTicker(idleExpiryInterval)
 	defer ticker.Stop()
 	for {
@@ -203,6 +262,15 @@ func runMaintenanceLoop(ctx context.Context, svc *items.Service, logger *slog.Lo
 				logger.Error("idle_expiry_failed", "err", err)
 			} else if deleted > 0 {
 				logger.Info("idle_expiry_completed", "deleted", deleted)
+			}
+			if expiredMeetings, err := repo.ExpireIdleAnonymousMeetings(ctx, utcNow.Add(-meetingLinkIdleTTL)); err != nil {
+				logger.Error("anonymous_meeting_expiry_failed", "err", err)
+			} else if expiredMeetings.DeletedTypes+expiredMeetings.DeletedRuns+expiredMeetings.DeletedSessions > 0 {
+				logger.Info("anonymous_meeting_expiry_completed",
+					"deleted_types", expiredMeetings.DeletedTypes,
+					"deleted_runs", expiredMeetings.DeletedRuns,
+					"deleted_sessions", expiredMeetings.DeletedSessions,
+				)
 			}
 			if pruned, err := svc.PruneOldRuns(ctx, utcNow); err != nil {
 				logger.Error("run_pruning_failed", "err", err)

@@ -16,9 +16,11 @@ const (
 	defaultDBMinConns        = 2
 	defaultDBMaxConnLifetime = 30 * time.Minute
 	defaultDBMaxConnIdleTime = 5 * time.Minute
-	defaultAuthAudiences     = "app,app-native"
-	defaultRealtimeAudience  = "custd"
-	defaultErrorEnvironment  = "production"
+	defaultAuthAudiences        = "app,app-native"
+	defaultRealtimeAudience     = "custd"
+	defaultErrorEnvironment     = "production"
+	defaultMeetingLinkIdleTTL   = 90 * 24 * time.Hour
+	minMeetingLinkIdleTTL       = 60 * time.Second
 )
 
 // Config holds runtime configuration parsed from environment variables.
@@ -49,6 +51,7 @@ type Config struct {
 	NotificationToken       string
 	NotificationTemplateKey string
 	RunMigrationsOnStart    bool
+	MeetingLinkIdleExpiry   time.Duration
 }
 
 // ErrorCaptureEnabled reports whether Custd error capture has both a base URL and write key.
@@ -147,7 +150,24 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, err
 	}
 	cfg.RunMigrationsOnStart = runMig
+	if err := loadMeetingLinkIdleExpiry(lookup, &cfg); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
+}
+
+func loadMeetingLinkIdleExpiry(lookup func(string) (string, bool), cfg *Config) error {
+	cfg.MeetingLinkIdleExpiry = defaultMeetingLinkIdleTTL
+	raw := strings.TrimSpace(getString(lookup, "MEETING_LINK_IDLE_EXPIRY_SECONDS", ""))
+	if raw == "" {
+		return nil
+	}
+	secs, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || time.Duration(secs)*time.Second < minMeetingLinkIdleTTL {
+		return fmt.Errorf("config: MEETING_LINK_IDLE_EXPIRY_SECONDS must be an integer >= %d", int(minMeetingLinkIdleTTL/time.Second))
+	}
+	cfg.MeetingLinkIdleExpiry = time.Duration(secs) * time.Second
+	return nil
 }
 
 func loadDBPoolSettings(lookup func(string) (string, bool), cfg *Config) error {

@@ -3,6 +3,7 @@ package config
 import (
 	"slices"
 	"testing"
+	"time"
 )
 
 func mapLookup(values map[string]string) func(string) (string, bool) {
@@ -173,5 +174,35 @@ func TestLoadFrom_ErrorsWriteKeyFallbackAndUnsetDefaults(t *testing.T) {
 	}
 	if badCfg.ErrorCaptureEnabled() {
 		t.Fatal("expected ErrorCaptureEnabled() false for invalid DSN")
+	}
+}
+
+func TestLoadFrom_MeetingLinkIdleExpiry(t *testing.T) {
+	cfg, err := LoadFrom(mapLookup(map[string]string{
+		"DATABASE_URL": "postgres://user:pass@db:5432/donewhen",
+	}))
+	if err != nil {
+		t.Fatalf("LoadFrom default: %v", err)
+	}
+	if cfg.MeetingLinkIdleExpiry != 90*24*time.Hour {
+		t.Fatalf("default MeetingLinkIdleExpiry = %v, want 90d", cfg.MeetingLinkIdleExpiry)
+	}
+
+	custom, err := LoadFrom(mapLookup(map[string]string{
+		"DATABASE_URL":                     "postgres://user:pass@db:5432/donewhen",
+		"MEETING_LINK_IDLE_EXPIRY_SECONDS": "604800",
+	}))
+	if err != nil {
+		t.Fatalf("LoadFrom custom: %v", err)
+	}
+	if custom.MeetingLinkIdleExpiry != 7*24*time.Hour {
+		t.Fatalf("custom MeetingLinkIdleExpiry = %v, want 7d", custom.MeetingLinkIdleExpiry)
+	}
+
+	if _, err := LoadFrom(mapLookup(map[string]string{
+		"DATABASE_URL":                     "postgres://user:pass@db:5432/donewhen",
+		"MEETING_LINK_IDLE_EXPIRY_SECONDS": "10",
+	})); err == nil {
+		t.Fatal("expected error for MEETING_LINK_IDLE_EXPIRY_SECONDS < 60")
 	}
 }
