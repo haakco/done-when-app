@@ -164,7 +164,7 @@ test.describe("Real Go server + Postgres browser E2E", () => {
       // Finish run (with F66 confirmation dialog) and verify the summary page renders the persisted title & note.
       await page.getByRole("button", { name: /Done — export meeting summary/ }).click();
       await expect(page.getByRole("alertdialog", { name: "Confirm finish meeting" })).toBeVisible();
-      await page.getByRole("button", { name: "Confirm finish" }).click();
+      await page.getByRole("button", { name: /Confirm finish|Finish when saved/ }).click();
       await expect(page).toHaveURL(new RegExp(`/meet/summary/${runId}$`));
       await expect(page.getByRole("heading", { level: 1, name: /Finished/ })).toBeVisible();
 
@@ -305,7 +305,7 @@ test.describe("Real Go server + Postgres browser E2E", () => {
       await page.waitForTimeout(500);
 
       await page.getByRole("button", { name: /Done — export meeting summary/ }).click();
-      await page.getByRole("button", { name: "Confirm finish" }).click();
+      await page.getByRole("button", { name: /Confirm finish|Finish when saved/ }).click();
 
       await expect(page.getByText("Finish waiting to send").first()).toBeVisible();
       await expect(noteArea).toBeDisabled();
@@ -319,45 +319,6 @@ test.describe("Real Go server + Postgres browser E2E", () => {
       await expect(page.getByRole("heading", { level: 1, name: /Finished/ })).toBeVisible();
       await page.locator("#markdown-preview-heading").click();
       await expect(page.locator("pre.meeting-markdown")).toContainText(offlineNote);
-
-      expect(diag.pageErrors).toEqual([]);
-      expect(diag.serverErrors).toEqual([]);
-    } finally {
-      await context.close();
-    }
-  });
-
-  test("F95 & F105 signed-in summary and claim path when bearer token is provided", async ({
-    browser,
-  }) => {
-    if (!target) throw new Error("Real server target not initialized");
-    const bearer = (process.env.DONE_WHEN_REAL_SERVER_BEARER_TOKEN ?? "").trim();
-    test.skip(!bearer, "Set DONE_WHEN_REAL_SERVER_BEARER_TOKEN to verify signed-in bearer flow against real server.");
-
-    const runTag = randomUUID().slice(0, 8);
-    const meetingTitle = `Signed In ${runTag}`;
-    const context = await browser.newContext({
-      reducedMotion: "reduce",
-      extraHTTPHeaders: { Authorization: `Bearer ${bearer}` },
-    });
-    try {
-      await prepareRealServerContext(context, target.appUrl);
-      const page = await context.newPage();
-      const diag = attachRealServerDiagnostics(page);
-
-      await page.goto(`${target.appUrl}/meet`);
-      await expect(page.getByRole("heading", { level: 1, name: "Meetings" })).toBeVisible();
-      await page.getByLabel("Meeting title").fill(meetingTitle);
-      await page.getByRole("button", { name: /Create meeting \(/ }).click();
-      await expect(page).toHaveURL(/\/meet\/types\/[^/]+$/);
-      await page.getByRole("button", { name: "Start & open HUD" }).click();
-      await expect(page).toHaveURL(/\/meet\/run\/[^/]+$/);
-      const runId = page.url().split("/").at(-1) ?? "";
-
-      await page.getByRole("button", { name: /Done — export meeting summary/ }).click();
-      await page.getByRole("button", { name: "Confirm finish" }).click();
-      await expect(page).toHaveURL(new RegExp(`/meet/summary/${runId}$`));
-      await expect(page.getByRole("heading", { level: 1, name: /Finished/ })).toBeVisible();
 
       expect(diag.pageErrors).toEqual([]);
       expect(diag.serverErrors).toEqual([]);

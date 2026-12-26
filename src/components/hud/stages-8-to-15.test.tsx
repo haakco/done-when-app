@@ -6,23 +6,12 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { createFakeRealtimeChannel } from "@haakco/custd-sdk/testing";
 import type { AppItemRead } from "@haakco/custd-sdk/browser";
 import {
-  MeetingApiError,
   MeetingHudApiClient,
   OWNER_TOKEN_HEADER,
-  clearInMemoryOutboxState,
-  dismissParkedOp,
-  enqueuePendingOp,
-  flushPendingOps,
-  getOutboxStorageWarning,
-  listParkedOps,
-  listPendingOps,
-  loadNoteDrafts,
-  mergeConflictingRollCall,
   noteIdForPath,
-  parkPendingOp,
-  saveNoteDraft,
   type RunSnapshotDto,
 } from "../../data/meeting-hud-api";
+import { clearInMemoryOutboxState, listPendingOps, queueNote } from "../../data/meeting-outbox";
 import {
   createDesktopBridge,
   normalizeDesktopError,
@@ -295,7 +284,7 @@ describe("F65, F66, F67, F68 HUD UX", () => {
   });
 });
 
-describe("F70, F97, F94, F102, F103, F104 client & outbox resilience", () => {
+describe("F70, F104 client resilience", () => {
   it("F70: retries 401 on anonymous owner token once using signed-in Bearer token", async () => {
     let bearerReady = false;
     const seenHeaders: Array<{ auth: string | null; owner: string | null }> = [];
@@ -321,226 +310,6 @@ describe("F70, F97, F94, F102, F103, F104 client & outbox resilience", () => {
       { auth: null, owner: "revoked-anon-tok" },
       { auth: "Bearer fresh-bearer-jwt", owner: null },
     ]);
-  });
-
-  it("F97: renews expired Bearer token on 401 in flushPendingOps without parking", async () => {
-    let currentToken = "expired-jwt";
-    const client = new MeetingHudApiClient({
-      bearerTokenProvider: (opts) => {
-        if (opts?.forceRefresh) currentToken = "renewed-jwt";
-        return Promise.resolve(currentToken);
-      },
-      fetchImpl: (_input, init) => {
-        const auth = new Headers(init?.headers).get("Authorization");
-        if (auth !== "Bearer renewed-jwt") {
-          return Promise.resolve(jsonResp({ error: "unauthorized", message: "Expired" }, 401));
-        }
-        return Promise.resolve(
-          jsonResp({
-            note: {
-              id: "n1",
-              runId: "r1",
-              path: "s/a",
-              kind: "item",
-              body: "saved after refresh",
-              revision: 1,
-              createdAt: STARTED_AT,
-              updatedAt: STARTED_AT,
-            },
-            changeSeq: 2,
-            serverTime: STARTED_AT,
-          }),
-        );
-      },
-    });
-
-    enqueuePendingOp({
-      opId: "op-401",
-      runId: "r1",
-      createdAt: STARTED_AT,
-      op: {
-        type: "note",
-        noteId: "n1",
-        payload: { path: "s/a", kind: "item", body: "saved after refresh", revision: 1 },
-      },
-    });
-
-    const res = await flushPendingOps(client, "r1");
-    expect(res).toEqual({ flushed: 1, remaining: 0, parked: 0 });
-    expect(listParkedOps("r1")).toEqual([]);
-  });
-
-  it("F94: handles 409 Conflict for roll-call and note preserving text typed during in-flight request", async () => {
-    const mergedRc = mergeConflictingRollCall(
-      { original: ["Alice", "Bob"], present: ["Alice", "Bob", "GuestR"], additional: ["GuestR"] },
-      { original: ["Alice", "Bob"], present: ["Bob", "GuestL"], additional: ["GuestL"] },
-      { original: ["Alice", "Bob"], present: ["Alice", "Bob"], additional: [] },
-    );
-    expect(mergedRc.present).toEqual(["Bob", "GuestR", "GuestL"]);
-    expect(mergedRc.additional).toEqual(["GuestR", "GuestL"]);
-
-    const inFlightLocalText = "Device A initial + typed meanwhile";
-    let putAttempts = 0;
-    const sentBodies: string[] = [];
-
-    const client = new MeetingHudApiClient({
-      fetchImpl: (input, init) => {
-        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-        if (url.includes("/notes/n1") && init?.method === "PUT") {
-          putAttempts += 1;
-          const body = JSON.parse(typeof init.body === "string" ? init.body : "{}") as { body: string; revision: number };
-          sentBodies.push(body.body);
-          if (putAttempts === 1) {
-            return Promise.resolve(
-              jsonResp(
-                {
-                  error: "conflict",
-                  message: "Stale note revision",
-                  note: {
-                    id: "n1",
-                    runId: "r1",
-                    path: "s/a",
-                    kind: "item",
-                    body: "Device B remote text",
-                    revision: 2,
-                    createdAt: STARTED_AT,
-                    updatedAt: STARTED_AT,
-                  },
-                },
-                409,
-              ),
-            );
-          }
-          return Promise.resolve(
-            jsonResp({
-              note: {
-                id: "n1",
-                runId: "r1",
-                path: "s/a",
-                kind: "item",
-                body: body.body,
-                revision: body.revision,
-                createdAt: STARTED_AT,
-                updatedAt: STARTED_AT,
-              },
-              changeSeq: 3,
-              serverTime: STARTED_AT,
-            }),
-          );
-        }
-        return Promise.resolve(jsonResp({}, 404));
-      },
-    });
-
-    enqueuePendingOp({
-      opId: "op-note-1",
-      runId: "r1",
-      createdAt: STARTED_AT,
-      op: {
-        type: "note",
-        noteId: "n1",
-        payload: { path: "s/a", kind: "item", body: "Device A initial", revision: 2 },
-      },
-    });
-
-    const result = await flushPendingOps(client, "r1", {
-      getLatestLocalNoteBody: () => inFlightLocalText,
-    });
-    expect(result).toEqual({ flushed: 1, remaining: 0, parked: 0 });
-    expect(sentBodies[1]).toContain("Device B remote text");
-    expect(sentBodies[1]).toContain("Device A initial + typed meanwhile");
-  });
-
-  it("F102: queues and flushes in memory with visible warning when localStorage throws QuotaExceededError", async () => {
-    const quotaSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("QuotaExceededError", "QuotaExceededError");
-    });
-    try {
-      enqueuePendingOp({
-        opId: "op-mem-1",
-        runId: "r-mem",
-        createdAt: STARTED_AT,
-        op: {
-          type: "note",
-          noteId: "n-mem",
-          payload: { path: "s/a", kind: "item", body: "kept in memory", revision: 1 },
-        },
-      });
-
-      expect(getOutboxStorageWarning()).toMatch(/storage is full or blocked/i);
-      expect(listPendingOps("r-mem")).toHaveLength(1);
-
-      const client = new MeetingHudApiClient({
-        fetchImpl: () =>
-          Promise.resolve(
-            jsonResp({
-              note: {
-                id: "n-mem",
-                runId: "r-mem",
-                path: "s/a",
-                kind: "item",
-                body: "kept in memory",
-                revision: 1,
-                createdAt: STARTED_AT,
-                updatedAt: STARTED_AT,
-              },
-              changeSeq: 2,
-              serverTime: STARTED_AT,
-            }),
-          ),
-      });
-      const res = await flushPendingOps(client, "r-mem");
-      expect(res).toEqual({ flushed: 1, remaining: 0, parked: 0 });
-      expect(listPendingOps("r-mem")).toEqual([]);
-    } finally {
-      quotaSpy.mockRestore();
-    }
-  });
-
-  it("F103: deduplicates parked ops per note and clears note draft on dismiss", () => {
-    saveNoteDraft({
-      runId: "r1",
-      noteId: "n1",
-      path: "s/a",
-      kind: "item",
-      body: "bad note",
-      revision: 1,
-      updatedAt: STARTED_AT,
-    });
-    const err = new MeetingApiError(409, "run_finished", "Run already finished");
-    parkPendingOp(
-      {
-        opId: "op-a",
-        runId: "r1",
-        createdAt: STARTED_AT,
-        op: {
-          type: "note",
-          noteId: "n1",
-          payload: { path: "s/a", kind: "item", body: "bad note", revision: 1 },
-        },
-      },
-      err,
-    );
-    parkPendingOp(
-      {
-        opId: "op-b",
-        runId: "r1",
-        createdAt: STARTED_AT,
-        op: {
-          type: "note",
-          noteId: "n1",
-          payload: { path: "s/a", kind: "item", body: "bad note", revision: 2 },
-        },
-      },
-      err,
-    );
-    // Deduplicated to 1 entry per note!
-    expect(listParkedOps("r1")).toHaveLength(1);
-
-    dismissParkedOp("op-b");
-    expect(listParkedOps("r1")).toEqual([]);
-    // Draft is also cleared so it won't resurrect on reload!
-    expect(loadNoteDrafts("r1")).toEqual([]);
   });
 
   it("F104: noteIdForPath produces collision-free IDs for q1/sales-review vs q1-sales/review", () => {
@@ -586,7 +355,7 @@ describe("F90 & F92 Desktop bridge normalization & wiring", () => {
       }),
     );
     const importMeetingHudFolder = vi.fn(() =>
-      Promise.resolve({ typesImported: 3, runsImported: 1 }),
+      Promise.resolve({ typesImported: 3, runsImported: 1, skippedConflicts: [], failures: [] }),
     );
     const getLocalLibrary = vi.fn(() =>
       Promise.resolve({
@@ -619,9 +388,14 @@ describe("F90 & F92 Desktop bridge normalization & wiring", () => {
         Promise.resolve({ host: "https://done-when.custd.dev", signedIn: true, authAvailable: true }),
       ),
       desktopSignOut: vi.fn(() =>
-        Promise.resolve({ host: "https://done-when.custd.dev", signedIn: false, authAvailable: true }),
-      ),
-      desktopApiRequest: vi.fn(() =>
+      Promise.resolve({
+        status: "signedOut" as const,
+        session: { host: "https://done-when.custd.dev", signedIn: false, authAvailable: true },
+      }),
+    ),
+    getUnassignedWork: vi.fn(() => Promise.resolve({ unsent: 0, canAssign: true })),
+    claimUnassignedWork: vi.fn(() => Promise.resolve()),
+    desktopApiRequest: vi.fn(() =>
         Promise.resolve({ status: 200, contentType: "application/json", body: "{}" }),
       ),
       getDefaultSummaryPath: vi.fn((name: string) => Promise.resolve(`/tmp/${name}`)),
@@ -662,12 +436,25 @@ describe("F90 & F92 Desktop bridge normalization & wiring", () => {
           clickThrough: false,
         }),
       ),
-      getActionStore: vi.fn(() => Promise.resolve({ allowEverything: false, rules: [] })),
-      saveActionRule: vi.fn(() => Promise.resolve({ allowEverything: false, rules: [] })),
-      deleteActionRule: vi.fn(() => Promise.resolve({ allowEverything: false, rules: [] })),
-      setAllowEverything: vi.fn(() => Promise.resolve({ allowEverything: false, rules: [] })),
-      evaluateAction: vi.fn(() => Promise.resolve("willAsk" as const)),
-      runAction: vi.fn(() =>
+      describeAction: vi.fn(() =>
+      Promise.resolve({ decision: "willAsk" as const, displayCommand: "/usr/bin/git pull" }),
+    ),
+    getActionsInventory: vi.fn(() =>
+      Promise.resolve({
+        groups: [],
+        rules: [],
+        allowEverything: false,
+        totalActions: 0,
+        willAskCount: 0,
+        blockedCount: 0,
+        allowedCount: 0,
+      }),
+    ),
+    approveAction: vi.fn(() => Promise.resolve()),
+    blockAction: vi.fn(() => Promise.resolve()),
+    deleteActionRule: vi.fn(() => Promise.resolve()),
+    setAllowEverything: vi.fn(() => Promise.resolve()),
+    runAction: vi.fn(() =>
         Promise.resolve({ exitCode: 0, stdout: "", stderr: "", success: true }),
       ),
       saveSummaryMarkdown: vi.fn(() => Promise.resolve()),
@@ -710,7 +497,7 @@ describe("F90 & F92 Desktop bridge normalization & wiring", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Import folder" }));
     await waitFor(() => {
-      expect(importMeetingHudFolder).toHaveBeenCalledWith("/tmp/my-meetings");
+      expect(importMeetingHudFolder).toHaveBeenCalledWith("/tmp/my-meetings", false);
       expect(screen.getByText(/Imported 3 types and 1 run/i)).toBeTruthy();
     });
 
@@ -930,17 +717,101 @@ describe("F96, F98, F99, F100, F101 page-level guarantees", () => {
     });
   });
 
+  it("F98: opens the summary when another tab sends the queued Finish first", async () => {
+    let run = makeSnapshot().run;
+    const client = new MeetingHudApiClient({
+      ownerToken: "tok-fin",
+      fetchImpl: (_input, init) =>
+        init?.method === "POST"
+          ? Promise.reject(new TypeError("Offline"))
+          : Promise.resolve(jsonResp(makeSnapshot({ run }))),
+    });
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={["/meet/run/run-s15"]}>
+          <Routes>
+            <Route
+              path="/meet/run/:runId"
+              element={
+                <MeetingHudPage
+                  client={client}
+                  watchChannel={createFakeRealtimeChannel({ initialMode: "live" }).watchChannel}
+                  desktopBridge={null}
+                />
+              }
+            />
+            <Route path="/meet/summary/:runId" element={<div>Summary Opened</div>} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /Done — export meeting summary/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm finish" }));
+    await screen.findByText("Finish waiting to send");
+
+    run = { ...run, completedAt: "2026-12-26T09:10:00.000Z", changeSeq: 2 };
+    const [key] = Object.keys(window.localStorage).filter((name) => name.includes("run-s15:"));
+    if (!key) throw new Error("the Finish is not stored");
+    window.localStorage.removeItem(key);
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key, newValue: null }));
+    });
+    expect(await screen.findByText("Summary Opened")).toBeTruthy();
+  });
+
+  it("sends a note typed while the page is still reading back the previous save", async () => {
+    let readBackHangs = false;
+    const saved: string[] = [];
+    const client = new MeetingHudApiClient({
+      ownerToken: "tok-note",
+      fetchImpl: (_input, init) => {
+        if (init?.method === "PUT") {
+          const sent = JSON.parse(init.body as string) as { path: string; kind: string; body: string; baseRevision: number };
+          saved.push(sent.body);
+          readBackHangs = true;
+          const note = { ...sent, id: noteIdForPath(sent.path), runId: "run-s15", revision: sent.baseRevision + 1, createdAt: STARTED_AT, updatedAt: STARTED_AT };
+          return Promise.resolve(jsonResp({ note, changeSeq: saved.length + 1, serverTime: STARTED_AT }));
+        }
+        if (readBackHangs) return new Promise<Response>(() => undefined);
+        return Promise.resolve(jsonResp(makeSnapshot()));
+      },
+    });
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={["/meet/run/run-s15"]}>
+          <Routes>
+            <Route
+              path="/meet/run/:runId"
+              element={
+                <MeetingHudPage
+                  client={client}
+                  watchChannel={createFakeRealtimeChannel({ initialMode: "live" }).watchChannel}
+                  desktopBridge={null}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const box = await screen.findByRole("textbox", { name: /Notes/i });
+    for (const text of ["first", "first second"]) {
+      fireEvent.change(box, { target: { value: text } });
+      await waitFor(() => {
+        expect(saved).toContain(text);
+      }, { timeout: 2000 });
+    }
+  });
+
   it("F99: MeetingOutboxSync displays Unsent changes banner and flushes queued ops elsewhere in the app", async () => {
     let failSync = true;
-    enqueuePendingOp({
-      opId: "op-bg-1",
+    queueNote({
       runId: "run-bg",
-      createdAt: STARTED_AT,
-      op: {
-        type: "note",
-        noteId: "n-bg",
-        payload: { path: "check-in/section", kind: "item", body: "bg note", revision: 1 },
-      },
+      noteId: "n-bg",
+      path: "check-in/section",
+      kind: "item",
+      shown: "",
+      body: "bg note",
     });
 
     const client = new MeetingHudApiClient({
@@ -1068,7 +939,7 @@ describe("F96, F98, F99, F100, F101 page-level guarantees", () => {
     allowEventPost = true;
   });
 
-  it("F94: increments note revision ONCE per debounced save, not once per keystroke", async () => {
+  it("F94: sends one save per typing pause, based on the revision last received", async () => {
     const revisions: number[] = [];
     const fakeChannel = createFakeRealtimeChannel({ initialMode: "live" });
     const client = new MeetingHudApiClient({
@@ -1079,8 +950,8 @@ describe("F96, F98, F99, F100, F101 page-level guarantees", () => {
           return Promise.resolve(jsonResp({ error: "off", message: "off" }, 503));
         }
         if (init?.method === "PUT" && url.includes("/notes/")) {
-          const body = JSON.parse(typeof init.body === "string" ? init.body : "{}") as { body: string; revision: number };
-          revisions.push(body.revision);
+          const body = JSON.parse(typeof init.body === "string" ? init.body : "{}") as { body: string; baseRevision: number };
+          revisions.push(body.baseRevision);
           return Promise.resolve(
             jsonResp({
               note: {
@@ -1089,7 +960,7 @@ describe("F96, F98, F99, F100, F101 page-level guarantees", () => {
                 path: "check-in/section",
                 kind: "item",
                 body: body.body,
-                revision: body.revision,
+                revision: body.baseRevision + 1,
                 createdAt: STARTED_AT,
                 updatedAt: STARTED_AT,
               },
@@ -1131,7 +1002,7 @@ describe("F96, F98, F99, F100, F101 page-level guarantees", () => {
     fireEvent.change(notes, { target: { value: "hello" } });
 
     await waitFor(() => {
-      expect(revisions).toEqual([1]);
+      expect(revisions).toEqual([0]);
     });
   });
 

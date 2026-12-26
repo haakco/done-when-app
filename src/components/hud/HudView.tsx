@@ -1,4 +1,5 @@
 import {
+  useCallback,
   type CSSProperties,
   useEffect,
   useMemo,
@@ -9,11 +10,8 @@ import { ActionConfirmDialog } from "../desktop/ActionConfirmDialog";
 import { OverlaySettingsPanel } from "../desktop/OverlaySettingsPanel";
 import {
   createDesktopBridge,
-  exactPatternForSpec,
-  formatActionSpec,
   isTauriDesktop,
   machineActionToSpec,
-  parseActionPatternInput,
   type ActionSpec,
   type DesktopBridge,
   type OverlaySettings,
@@ -27,6 +25,8 @@ import {
   getCompletedPaths,
   getLastActivated,
   type FallbackTransition,
+  type MeetingItem,
+  type MeetingSection,
   type MeetingTemplate,
   type RatingsByPath,
   type RollCallData,
@@ -40,16 +40,15 @@ import { HudPanels } from "./HudPanels";
 import { ProgressRail } from "./ProgressRail";
 import {
   DONE_ROW_PATH,
-  createClientId,
   equalizeSectionWeights,
   findSectionAndItem,
   getFirstCheckablePath,
   getNavigablePaths,
-  isItemCheckable,
+  getDonePath,
   isTextEntryTarget,
   type SyncStatusState,
 } from "./hud-helpers";
-import type { ParkedOp } from "../../data/meeting-hud-api";
+import type { PendingOp } from "../../data/meeting-outbox";
 
 const LOW_OPACITY_THRESHOLD = 75;
 const TRANSPARENT_HTML_CLASS = "desktop-hud-transparent";
@@ -75,12 +74,15 @@ export interface HudViewProps {
   readonly readOnly: boolean;
   readonly isShareView?: boolean;
   readonly finishPending?: boolean;
-  readonly isFinishing?: boolean;
   readonly isDeleting?: boolean;
   readonly syncStatus: SyncStatusState;
   readonly storageWarning?: string | null | undefined;
   readonly activePath?: string | null | undefined;
   readonly onActivePathChange?: ((nextPath: string, prevPath: string | null) => void) | undefined;
+  /** Where the meeting is, when `activePath` stays behind because someone is writing there. */
+  readonly meetingPath?: string | null | undefined;
+  readonly onFollowMeeting?: (() => void) | undefined;
+  readonly onNotesFocusChange?: ((focused: boolean) => void) | undefined;
   readonly onToggleComplete?: ((path: string, nextCompleted: boolean) => void) | undefined;
   readonly onNoteChange?: ((path: string, body: string) => void) | undefined;
   readonly onAddSpinOff?: ((path: string | null, body: string) => void) | undefined;
@@ -92,7 +94,8 @@ export interface HudViewProps {
     | undefined;
   readonly onFinish?: (() => void) | undefined;
   readonly onConfirmCancel?: (() => void) | undefined;
-  readonly parkedOps?: readonly ParkedOp[] | undefined;
+  readonly parkedOps?: readonly PendingOp[] | undefined;
+  readonly unsentCount?: number;
   readonly onRetryParked?: ((opId: string) => void) | undefined;
   readonly onDismissParked?: ((opId: string) => void) | undefined;
   readonly shareUrl?: string | null | undefined;
@@ -104,6 +107,10 @@ export interface HudViewProps {
   readonly onDesktopSyncNow?: (() => void) | undefined;
   readonly desktopSyncBusy?: boolean | undefined;
   readonly desktopSyncStatus?: string | null | undefined;
+}
+
+function itemLabel({ section, item }: { section: MeetingSection; item: MeetingItem }): string {
+  return item.slug === "section" ? section.title : item.title;
 }
 
 export function HudView({
@@ -121,12 +128,14 @@ export function HudView({
   readOnly,
   isShareView = false,
   finishPending = false,
-  isFinishing = false,
   isDeleting = false,
   syncStatus,
   storageWarning,
   activePath: controlledActivePath,
   onActivePathChange,
+  meetingPath,
+  onFollowMeeting,
+  onNotesFocusChange,
   onToggleComplete,
   onNoteChange,
   onAddSpinOff,
@@ -135,6 +144,7 @@ export function HudView({
   onFinish,
   onConfirmCancel,
   parkedOps,
+  unsentCount = 0,
   onRetryParked,
   onDismissParked,
   shareUrl,
@@ -222,8 +232,14 @@ export function HudView({
     return getFirstCheckablePath(effectiveBaseTemplate) ?? navigablePaths[0] ?? null;
   }, [events, effectiveBaseTemplate, navigablePaths]);
 
-  const [internalActivePath, setInternalActivePath] = useState<string | null>(
-    initialPath,
+  // A choice made here lasts until the meeting itself moves on, so viewers follow the live item.
+  const [chosenPath, setChosenPath] = useState({ path: initialPath, whileAt: initialPath });
+  const internalActivePath = chosenPath.whileAt === initialPath ? chosenPath.path : initialPath;
+  const setInternalActivePath = useCallback(
+    (path: string | null): void => {
+      setChosenPath({ path, whileAt: initialPath });
+    },
+    [initialPath],
   );
   const activePath =
     controlledActivePath !== undefined
@@ -282,6 +298,12 @@ export function HudView({
     [effectiveBaseTemplate, resolvedActivePath],
   );
 
+  const meetingMovedTo = useMemo(() => {
+    if (!meetingPath || meetingPath === activePath) return null;
+    const moved = findSectionAndItem(effectiveBaseTemplate, meetingPath);
+    return moved && itemLabel(moved);
+  }, [activePath, effectiveBaseTemplate, meetingPath]);
+
   const activeNoteBody = useMemo(() => {
     if (!resolvedActivePath || resolvedActivePath === DONE_ROW_PATH) return "";
     const match = notes.find(
@@ -308,20 +330,17 @@ export function HudView({
         onActivePathChange(nextPath, resolvedActivePath);
       }
     };
-  }, [controlledActivePath, onActivePathChange, resolvedActivePath]);
+  }, [controlledActivePath, onActivePathChange, resolvedActivePath, setInternalActivePath]);
 
-  const handleDoneAndNext = useMemo(() => {
-    return (): void => {
-      if (controlsReadOnly || !activeInfo) return;
-      if (!isItemCheckable(activeInfo.section, activeInfo.item)) return;
-      const isDone = completedPaths.has(activeInfo.item.path);
-      if (!isDone) {
-        onToggleComplete?.(activeInfo.item.path, true);
-      }
-      const idx = navigablePaths.indexOf(activeInfo.item.path);
-      const nextPath = idx >= 0 ? navigablePaths[idx + 1] : undefined;
-      if (nextPath) selectPath(nextPath);
-    };
+  const handleDoneAndNext = useCallback((): void => {
+    if (controlsReadOnly || !activeInfo) return;
+    const donePath = getDonePath(activeInfo.section, activeInfo.item);
+    if (donePath && !completedPaths.has(donePath)) {
+      onToggleComplete?.(donePath, true);
+    }
+    const idx = navigablePaths.indexOf(activeInfo.item.path);
+    const nextPath = idx >= 0 ? navigablePaths[idx + 1] : undefined;
+    if (nextPath) selectPath(nextPath);
   }, [activeInfo, completedPaths, controlsReadOnly, navigablePaths, onToggleComplete, selectPath]);
 
   const handleRequestFinish = useMemo(() => {
@@ -376,6 +395,7 @@ export function HudView({
       }
 
       if (rollCallOpen) return;
+      if (target instanceof HTMLElement && target.closest('[role="alertdialog"]')) return;
       if (
         typeof document !== "undefined" &&
         document.querySelector('[role="dialog"]')
@@ -432,12 +452,7 @@ export function HudView({
         }
         event.preventDefault();
         if (resolvedActivePath === DONE_ROW_PATH) {
-          if (effectiveConfirmingFinish) {
-            setConfirmingFinish(false);
-            onFinish?.();
-          } else {
-            setConfirmingFinish(true);
-          }
+          setConfirmingFinish(true);
           return;
         }
         notesRef.current?.focus();
@@ -467,22 +482,15 @@ export function HudView({
         }
         event.preventDefault();
         if (resolvedActivePath === DONE_ROW_PATH) {
-          if (effectiveConfirmingFinish) {
-            setConfirmingFinish(false);
-            onFinish?.();
-          } else {
-            setConfirmingFinish(true);
-          }
+          setConfirmingFinish(true);
           return;
         }
-        if (activeInfo && isItemCheckable(activeInfo.section, activeInfo.item)) {
-          const isDone = completedPaths.has(activeInfo.item.path);
-          onToggleComplete?.(activeInfo.item.path, !isDone);
-          if (!isDone) {
-            const idx = navigablePaths.indexOf(activeInfo.item.path);
-            const nextPath = idx >= 0 ? navigablePaths[idx + 1] : undefined;
-            if (nextPath) selectPath(nextPath);
-          }
+        if (!activeInfo) return;
+        const donePath = getDonePath(activeInfo.section, activeInfo.item);
+        if (donePath && completedPaths.has(donePath)) {
+          onToggleComplete?.(donePath, false);
+        } else {
+          handleDoneAndNext();
         }
       }
     }
@@ -497,8 +505,8 @@ export function HudView({
     controlsReadOnly,
     desktopBridge,
     effectiveConfirmingFinish,
+    handleDoneAndNext,
     navigablePaths,
-    onFinish,
     onToggleComplete,
     overlayOpen,
     resolvedActivePath,
@@ -584,11 +592,10 @@ export function HudView({
 
   function handleTriggerAction(label: string, spec: ActionSpec): void {
     if (!desktopBridge || controlsReadOnly) return;
-    const displayCommand = formatActionSpec(spec);
     setActionStatus(null);
     void desktopBridge
-      .evaluateAction(spec)
-      .then((decision) => {
+      .describeAction(spec)
+      .then(({ decision, displayCommand }) => {
         if (decision === "blocked") {
           setActionStatus(`${label} is blocked by a device rule.`);
           return;
@@ -611,36 +618,7 @@ export function HudView({
     const { label, spec } = actionConfirm;
     setActionConfirm(null);
     void desktopBridge
-      .saveActionRule({
-        id: createClientId(),
-        effect: "allow",
-        pattern: exactPatternForSpec(spec),
-      })
-      .then(() => {
-        executeDesktopAction(label, spec, false);
-      })
-      .catch((err: unknown) => {
-        setActionStatus(
-          err instanceof Error ? err.message : "Could not save allow rule.",
-        );
-      });
-  }
-
-  function handleConfirmAlwaysAllowMatching(patternText: string): void {
-    if (!desktopBridge || !actionConfirm) return;
-    const pattern = parseActionPatternInput(patternText);
-    if (!pattern) {
-      setActionStatus("Enter a valid wildcard pattern.");
-      return;
-    }
-    const { label, spec } = actionConfirm;
-    setActionConfirm(null);
-    void desktopBridge
-      .saveActionRule({
-        id: createClientId(),
-        effect: "allow",
-        pattern,
-      })
+      .approveAction(spec)
       .then(() => {
         executeDesktopAction(label, spec, false);
       })
@@ -808,7 +786,8 @@ export function HudView({
               readOnly={isShareView}
               isCompleted={isCompleted}
               finishPending={finishPending}
-              isFinishing={isFinishing}
+              unsentCount={unsentCount}
+              refusedCount={parkedOps?.length ?? 0}
               confirmingFinish={effectiveConfirmingFinish}
               onSelectPath={selectPath}
               onToggleComplete={(path, nextCompleted) => {
@@ -835,12 +814,11 @@ export function HudView({
             <HudPanels
               activePath={resolvedActivePath}
               activeLabel={
-                activeInfo
-                  ? activeInfo.item.slug === "section"
-                    ? activeInfo.section.title
-                    : activeInfo.item.title
-                  : null
+                activeInfo ? itemLabel(activeInfo) : null
               }
+              meetingMovedTo={meetingMovedTo}
+              onFollowMeeting={onFollowMeeting}
+              onFocusChange={onNotesFocusChange}
               noteBody={activeNoteBody}
               spinOffs={spinOffs}
               readOnly={isShareView}
@@ -874,9 +852,7 @@ export function HudView({
 
       {actionConfirm ? (
         <ActionConfirmDialog
-          open={true}
           label={actionConfirm.label}
-          spec={actionConfirm.spec}
           displayCommand={actionConfirm.displayCommand}
           onRunOnce={() => {
             const { label, spec } = actionConfirm;
@@ -884,7 +860,6 @@ export function HudView({
             executeDesktopAction(label, spec, true);
           }}
           onAlwaysAllowThis={handleConfirmAlwaysAllowThis}
-          onAlwaysAllowMatching={handleConfirmAlwaysAllowMatching}
           onDeny={() => {
             setActionConfirm(null);
           }}

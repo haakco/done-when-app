@@ -182,6 +182,7 @@ else
 fi
 
 LAST_STATUS_JSON=""
+RESUME_HINT="The two apps may be on different versions; run scripts/deploy.sh again to finish."
 
 deploy_and_wait() {
   local label="$1"
@@ -206,7 +207,15 @@ deploy_and_wait() {
   local summary=""
 
   while true; do
-    status_json="$("$CUSTDCTL" apps hosting status "${app_flags[@]}" --json)"
+    if ! status_json="$("$CUSTDCTL" apps hosting status "${app_flags[@]}" --json)"; then
+      if (( SECONDS >= deadline )); then
+        echo "error: could not read ${app_slug} status for ${WAIT_SECONDS}s. ${RESUME_HINT}" >&2
+        exit 1
+      fi
+      echo "    status check failed; trying again" >&2
+      sleep "$POLL_INTERVAL"
+      continue
+    fi
     parsed="$(node -e '
       const d = JSON.parse(process.argv[1]);
       const targetSha = process.argv[2];
@@ -245,6 +254,7 @@ deploy_and_wait() {
       failed)
         echo "error: ${app_slug} deployment entered failed state (${summary})" >&2
         echo "$status_json" >&2
+        echo "$RESUME_HINT" >&2
         exit 1
         ;;
     esac
@@ -252,6 +262,7 @@ deploy_and_wait() {
     if (( SECONDS >= deadline )); then
       echo "error: timed out after ${WAIT_SECONDS}s waiting for ${app_slug} to converge on ${target_sha} (${summary})" >&2
       echo "$status_json" >&2
+      echo "$RESUME_HINT" >&2
       exit 1
     fi
 

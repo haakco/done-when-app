@@ -604,7 +604,7 @@ async function handleApiRequest(
         ...(body.path === undefined ? {} : { path: body.path }),
         kind: body.kind,
         body: body.body,
-        revision: body.revision,
+        revision: (prev?.revision ?? 0) + 1,
         createdAt: prev?.createdAt ?? nowIso,
         updatedAt: nowIso,
       };
@@ -628,7 +628,7 @@ async function handleApiRequest(
       const saved: RunRollCallDto = {
         runId,
         data: body.data,
-        revision: body.revision,
+        revision: (stored.rollCall?.revision ?? 0) + 1,
         updatedAt: nowIso,
       };
       stored.rollCall = saved;

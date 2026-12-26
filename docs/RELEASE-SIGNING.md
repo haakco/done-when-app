@@ -3,26 +3,22 @@
 All downloadable Done When clients ship from one GitHub Actions workflow:
 [`.github/workflows/client-release.yml`](../.github/workflows/client-release.yml).
 
-## Why one workflow ships CLI + desktop + Swift together
+## Why one workflow ships CLI + desktop together
 
 Custd `app-delivery` serves **one** latest verified `app_client_releases` manifest per host
 (max **64 files**, **512 MiB** total). Publishing desktop installers in a separate release from the
 CLI would overwrite the manifest and hide the CLI binaries from
 `https://done-when.custd.dev/downloads`.
 
-Tag pushes (`v*`, `client-v*`, `cli-v*`) therefore publish a single combined manifest:
+Tag pushes (`v*`, `client-v*`) therefore publish a single combined manifest:
 
 | Path in manifest | Artifacts |
 | --- | --- |
 | `linux/x86_64/` | CLI `.tar.gz`, desktop `.deb` and `.AppImage` |
 | `linux/arm64/` | CLI `.tar.gz` |
-| `darwin/arm64/` | CLI `.tar.gz`, desktop `.dmg`, Swift `MeetingHUD.app` `.zip` (when `apps/macos` exists) |
+| `darwin/arm64/` | CLI `.tar.gz`, desktop `.dmg` |
 | `darwin/x86_64/` | CLI `.tar.gz` |
 | `windows/x86_64/` | CLI `.zip`, desktop `.msi` and `-setup.exe` |
-
-> **Note:** On `cli-v*` tags only the 5 CLI targets run and publish (desktop and Swift are skipped).
-> Avoid `cli-v*` once desktop installers are live unless you intend to replace `/downloads` with a
-> CLI-only manifest.
 
 ## Required GitHub Actions secrets
 
@@ -49,12 +45,7 @@ The `prepare` job fails closed before any build runs on a tag push if required s
   - `APPLE_API_KEY=${{ secrets.APPLE_API_KEY_ID }}`
   - `APPLE_API_ISSUER=${{ secrets.APPLE_API_ISSUER }}`
   - `APPLE_API_KEY_PATH=$RUNNER_TEMP/AuthKey_<KEY_ID>.p8`
-- **Swift macOS job** (`apps/macos/Scripts/bundle.sh`): consumes `MACOS_SIGN_IDENTITY`,
-  `APPLE_API_KEY_PATH`, `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` directly for hardened-runtime
-  signing, `notarytool submit --wait`, and `stapler staple`.
-  - Temporary keychains, `.p12` files, and `.p8` files are removed in `if: always()` cleanup steps.
-  - Because `bundle.sh` runs `swift build` for the host architecture on `macos-15`, the archive is
-    `darwin-arm64.zip` (not universal).
+- Temporary keychains, `.p12` files, and `.p8` files are removed in `if: always()` cleanup steps.
 
 ### Windows signing inside `client-release.yml`
 
@@ -72,10 +63,7 @@ Signed `v*` and `client-v*` releases also code-sign the standalone CLI binaries 
 - **Windows** (`done-when.exe`): signed with `signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /sha1 <thumbprint>` and verified with `signtool verify /pa /v` before zipping.
 - **macOS** (`done-when`, both `aarch64-apple-darwin` and `x86_64-apple-darwin`): signed with `codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY"` and verified with `codesign --verify --strict` before tarring.
 
-On `cli-v*` tags, CLI signing runs when the corresponding Apple (`APPLE_CERTIFICATE`,
-`APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`) or Windows (`WINDOWS_CERTIFICATE`,
-`WINDOWS_CERTIFICATE_PASSWORD`) secrets are configured, and is skipped otherwise so CLI-only
-releases remain usable before certificates exist. Temporary keychains, `.p12`/`.pfx` files, and the
+Temporary keychains, `.p12`/`.pfx` files, and the
 imported Windows CLI certificate are removed in `if: always()` cleanup steps.
 
 ## Running builds
@@ -84,13 +72,10 @@ imported Windows CLI certificate are removed in `if: always()` cleanup steps.
 
 ```bash
 gh workflow run client-release.yml -f version=0.4.0-rc.1
-# Skip Swift macOS app if testing only CLI + Tauri desktop:
-gh workflow run client-release.yml -f version=0.4.0-rc.1 -f include_macos_swift=false
 ```
 
 Downloads are available on the workflow run summary as GitHub Actions artifacts (`cli-*`,
-`desktop-ubuntu-latest`, `desktop-macos-15`, `desktop-windows-latest`, `macos-swift`). The Swift
-archive is ad-hoc signed and suffixed `-darwin-unsigned.zip`.
+`desktop-ubuntu-latest`, `desktop-macos-15`, `desktop-windows-latest`).
 
 ### Signed release published to `/downloads`
 
@@ -102,10 +87,3 @@ git push origin v0.4.0
 `client-v0.4.0` behaves identically to `v0.4.0`. Ensure the workspace version in `Cargo.toml`
 matches the tag; the CLI smoke test asserts `done-when --version` equals the stripped tag version
 on tag pushes.
-
-### CLI-only release
-
-```bash
-git tag cli-v0.4.0
-git push origin cli-v0.4.0
-```

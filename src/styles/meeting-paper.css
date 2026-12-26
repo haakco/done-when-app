@@ -537,13 +537,6 @@
   }
 }
 
-/* F65: Hide keyboard-only hints on touch/coarse-pointer screens. */
-@media (hover: none), (pointer: coarse) {
-  .hud-kbd-only {
-    display: none;
-  }
-}
-
 /* F99: App-shell unsent meeting changes notice. */
 .meeting-outbox-banner {
   background: var(--color-surface);

@@ -1,22 +1,15 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { type ChangeEvent, type SubmitEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { type ChangeEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router";
-import { ActionsListModal } from "../components/desktop/ActionsListModal";
+import { DesktopLibraryBar } from "../components/desktop/DesktopLibraryBar";
 import {
-  buildActionsInventory,
   createDesktopBridge,
-  exactPatternForSpec,
   isTauriDesktop,
-  type ActionInventoryItem,
-  type ActionInventorySource,
-  type ActionRuleStore,
   type DesktopBridge,
   type DesktopLocalLibrary,
-  type DesktopSessionInfo,
 } from "../components/desktop/desktop-bridge";
 import { QuickCreateMeetingForm } from "../components/hud/QuickCreateMeetingForm";
 import { WithMeetingClient } from "../components/hud/use-meeting-session-client";
-import { createClientId } from "../components/hud/hud-helpers";
 import {
   MeetingHudApiClient,
   getOrMintOwnerToken,
@@ -213,24 +206,7 @@ function MeetingLibraryPageContent({
   const [importStatus, setImportStatus] = useState<string | null>(null);
   const [tokenError, setTokenError] = useState<string | null>(null);
 
-  const [desktopSession, setDesktopSession] = useState<DesktopSessionInfo | null>(null);
   const [desktopLocalLibrary, setDesktopLocalLibrary] = useState<DesktopLocalLibrary | null>(null);
-  const [desktopBusy, setDesktopBusy] = useState(false);
-  const [desktopSyncBusy, setDesktopSyncBusy] = useState(false);
-  const [desktopStatus, setDesktopStatus] = useState<string | null>(null);
-  const [desktopError, setDesktopError] = useState<string | null>(null);
-  const [hostFormOpen, setHostFormOpen] = useState(false);
-  const [hostDraft, setHostDraft] = useState("");
-  const [workspaceFormOpen, setWorkspaceFormOpen] = useState(false);
-  const [workspacePath, setWorkspacePath] = useState("");
-  const [actionsOpen, setActionsOpen] = useState(false);
-  const [onlyWillAsk, setOnlyWillAsk] = useState(false);
-  const [actionStore, setActionStore] = useState<ActionRuleStore>({
-    allowEverything: false,
-    rules: [],
-  });
-  const [actionSources, setActionSources] = useState<readonly ActionInventorySource[]>([]);
-
   const refreshDesktopLocalLibrary = useCallback(async (): Promise<void> => {
     if (!desktopBridge?.getLocalLibrary) return;
     try {
@@ -241,23 +217,17 @@ function MeetingLibraryPageContent({
     }
   }, [desktopBridge]);
 
+  const reloadLibrary = useCallback(async (): Promise<void> => {
+    await Promise.all([
+      refreshDesktopLocalLibrary(),
+      queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() }),
+      queryClient.invalidateQueries({ queryKey: meetingQueryKeys.types() }),
+    ]);
+  }, [queryClient, refreshDesktopLocalLibrary]);
+
   useEffect(() => {
     if (!desktopBridge) return undefined;
     let active = true;
-    void desktopBridge
-      .getDesktopSession()
-      .then((session) => {
-        if (!active) return;
-        setDesktopSession(session);
-        setHostDraft(session.host);
-        setDesktopError(null);
-      })
-      .catch((err: unknown) => {
-        if (!active) return;
-        setDesktopError(
-          err instanceof Error ? err.message : "Could not load desktop session.",
-        );
-      });
     if (desktopBridge.getLocalLibrary) {
       void desktopBridge
         .getLocalLibrary()
@@ -380,217 +350,7 @@ function MeetingLibraryPageContent({
     return map;
   }, [library?.types]);
 
-  const inventory = useMemo(
-    () => buildActionsInventory(actionSources, actionStore, onlyWillAsk),
-    [actionSources, actionStore, onlyWillAsk],
-  );
-
-  async function handleDesktopAuthToggle(): Promise<void> {
-    if (!desktopBridge || !desktopSession || desktopBusy) return;
-    setDesktopBusy(true);
-    setDesktopError(null);
-    try {
-      const next = desktopSession.signedIn
-        ? await desktopBridge.desktopSignOut()
-        : await desktopBridge.desktopSignIn();
-      setDesktopSession(next);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() }),
-        queryClient.invalidateQueries({ queryKey: meetingQueryKeys.types() }),
-      ]);
-    } catch (err) {
-      setDesktopError(
-        err instanceof Error
-          ? err.message
-          : desktopSession.signedIn
-            ? "Could not sign out."
-            : "Could not sign in.",
-      );
-    } finally {
-      setDesktopBusy(false);
-    }
-  }
-
-  async function handleDesktopSyncNow(): Promise<void> {
-    if (!desktopBridge?.syncLocalNow || desktopSyncBusy) return;
-    setDesktopSyncBusy(true);
-    setDesktopError(null);
-    setDesktopStatus(null);
-    try {
-      const report = await desktopBridge.syncLocalNow();
-      if (report.lastError) {
-        setDesktopError(report.lastError);
-      } else if (!report.online) {
-        setDesktopStatus(
-          `Offline — ${report.remaining} local ${report.remaining === 1 ? "change" : "changes"} pending.`,
-        );
-      } else {
-        setDesktopStatus(
-          report.flushed > 0
-            ? `Synced ${report.flushed} ${report.flushed === 1 ? "change" : "changes"}.`
-            : "Up to date.",
-        );
-      }
-      await Promise.all([
-        refreshDesktopLocalLibrary(),
-        queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() }),
-        queryClient.invalidateQueries({ queryKey: meetingQueryKeys.types() }),
-      ]);
-    } catch (err) {
-      setDesktopError(
-        err instanceof Error ? err.message : "Could not sync local changes.",
-      );
-    } finally {
-      setDesktopSyncBusy(false);
-    }
-  }
-
-  async function handleDesktopSwitchHost(event: SubmitEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    if (!desktopBridge?.setDesktopHost || desktopBusy) return;
-    const trimmed = hostDraft.trim();
-    if (!trimmed) {
-      setDesktopError("Enter a host URL.");
-      return;
-    }
-    setDesktopBusy(true);
-    setDesktopError(null);
-    setDesktopStatus(null);
-    try {
-      const next = await desktopBridge.setDesktopHost(trimmed);
-      setDesktopSession(next);
-      setHostDraft(next.host);
-      setHostFormOpen(false);
-      setDesktopStatus(`Switched host to ${next.host}.`);
-      await Promise.all([
-        refreshDesktopLocalLibrary(),
-        queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() }),
-        queryClient.invalidateQueries({ queryKey: meetingQueryKeys.types() }),
-      ]);
-    } catch (err) {
-      setDesktopError(
-        err instanceof Error ? err.message : "Could not switch desktop host.",
-      );
-    } finally {
-      setDesktopBusy(false);
-    }
-  }
-
-  async function handleDesktopImportWorkspace(event: SubmitEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    if (!desktopBridge || desktopBusy) return;
-    const trimmed = workspacePath.trim();
-    if (!trimmed) {
-      setDesktopError("Enter a workspace folder path.");
-      return;
-    }
-    setDesktopBusy(true);
-    setDesktopError(null);
-    setDesktopStatus(null);
-    try {
-      const report = await desktopBridge.importMeetingHudFolder(trimmed);
-      const typesCount = report.typesImported ?? 0;
-      const runsCount = report.runsImported ?? 0;
-      setWorkspaceFormOpen(false);
-      setWorkspacePath("");
-      setDesktopStatus(
-        `Imported ${typesCount} ${typesCount === 1 ? "type" : "types"} and ${runsCount} ${runsCount === 1 ? "run" : "runs"}.`,
-      );
-      await Promise.all([
-        refreshDesktopLocalLibrary(),
-        queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() }),
-        queryClient.invalidateQueries({ queryKey: meetingQueryKeys.types() }),
-      ]);
-    } catch (err) {
-      setDesktopError(
-        err instanceof Error ? err.message : "Could not import workspace folder.",
-      );
-    } finally {
-      setDesktopBusy(false);
-    }
-  }
-
-  async function handleOpenActions(): Promise<void> {
-    if (!desktopBridge) return;
-    setDesktopError(null);
-    setActionsOpen(true);
-    try {
-      const store = await desktopBridge.getActionStore();
-      setActionStore(store);
-      const types = library?.types ?? [];
-      const fetched = await Promise.allSettled(
-        types.map((t) => client.getMeetingType(t.id)),
-      );
-      const sources: ActionInventorySource[] = [];
-      for (const res of fetched) {
-        if (res.status !== "fulfilled") continue;
-        const parsed = parseMeetingYaml(res.value.type.yamlContent);
-        if (!parsed.ok) continue;
-        sources.push({
-          typeId: res.value.type.id,
-          typeTitle: res.value.type.title,
-          sections: parsed.template.sections,
-        });
-      }
-      setActionSources(sources);
-    } catch (err) {
-      setDesktopError(
-        err instanceof Error ? err.message : "Could not load desktop actions.",
-      );
-    }
-  }
-
-  function saveRuleForItems(
-    items: readonly ActionInventoryItem[],
-    effect: "allow" | "deny",
-  ): void {
-    if (!desktopBridge || items.length === 0) return;
-    void (async () => {
-      try {
-        let latest = actionStore;
-        for (const item of items) {
-          latest = await desktopBridge.saveActionRule({
-            id: createClientId(),
-            effect,
-            pattern: exactPatternForSpec(item.spec),
-          });
-        }
-        setActionStore(latest);
-      } catch (err) {
-        setDesktopError(
-          err instanceof Error ? err.message : "Could not save action rule.",
-        );
-      }
-    })();
-  }
-
-  function handleDeleteRule(ruleId: string): void {
-    if (!desktopBridge) return;
-    void desktopBridge
-      .deleteActionRule(ruleId)
-      .then((next) => {
-        setActionStore(next);
-      })
-      .catch((err: unknown) => {
-        setDesktopError(
-          err instanceof Error ? err.message : "Could not delete action rule.",
-        );
-      });
-  }
-
-  function handleSetAllowEverything(enabled: boolean): void {
-    if (!desktopBridge) return;
-    void desktopBridge
-      .setAllowEverything(enabled)
-      .then((next) => {
-        setActionStore(next);
-      })
-      .catch((err: unknown) => {
-        setDesktopError(
-          err instanceof Error ? err.message : "Could not update action setting.",
-        );
-      });
-  }
+  const typeIds = useMemo(() => (library?.types ?? []).map((item) => item.id), [library?.types]);
 
   const titleFor = (templateId: string): string => typeTitles.get(templateId) ?? "Meeting";
   const currentRun = library?.current;
@@ -599,169 +359,13 @@ function MeetingLibraryPageContent({
   return (
     <div className="meeting-paper">
       {desktopBridge ? (
-        <div className="desktop-library-bar" role="region" aria-label="Desktop session">
-          <div className="desktop-library-meta">
-            <span>{desktopSession ? desktopSession.host : "Connecting…"}</span>
-            {desktopSession ? (
-              <span
-                className={
-                  desktopSession.signedIn
-                    ? "desktop-badge desktop-badge--allowed"
-                    : "desktop-badge desktop-badge--ask"
-                }
-              >
-                {desktopSession.signedIn ? "Signed in" : "Signed out"}
-              </span>
-            ) : null}
-            {desktopLocalLibrary && desktopLocalLibrary.pendingOutboxCount > 0 ? (
-              <span className="desktop-badge desktop-badge--ask">
-                {desktopLocalLibrary.pendingOutboxCount} pending local
-              </span>
-            ) : null}
-          </div>
-          <div className="desktop-btn-row">
-            {desktopSession ? (
-              <button
-                type="button"
-                className="desktop-btn desktop-btn--primary"
-                disabled={
-                  desktopBusy ||
-                  (!desktopSession.signedIn && !desktopSession.authAvailable)
-                }
-                onClick={() => {
-                  void handleDesktopAuthToggle();
-                }}
-              >
-                {desktopBusy
-                  ? "Working…"
-                  : desktopSession.signedIn
-                    ? "Sign out"
-                    : "Sign in"}
-              </button>
-            ) : null}
-            {desktopBridge.syncLocalNow ? (
-              <button
-                type="button"
-                className="desktop-btn"
-                disabled={desktopSyncBusy}
-                onClick={() => {
-                  void handleDesktopSyncNow();
-                }}
-              >
-                {desktopSyncBusy ? "Syncing…" : "Sync now"}
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="desktop-btn"
-              onClick={() => {
-                setWorkspaceFormOpen((prev) => !prev);
-                setHostFormOpen(false);
-              }}
-            >
-              Import workspace…
-            </button>
-            {desktopBridge.setDesktopHost ? (
-              <button
-                type="button"
-                className="desktop-btn"
-                onClick={() => {
-                  setHostFormOpen((prev) => !prev);
-                  setWorkspaceFormOpen(false);
-                }}
-              >
-                Switch host
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="desktop-btn"
-              onClick={() => {
-                void handleOpenActions();
-              }}
-            >
-              Actions…
-            </button>
-          </div>
-          {hostFormOpen && desktopBridge.setDesktopHost ? (
-            <form
-              className="desktop-btn-row"
-              onSubmit={(e) => {
-                void handleDesktopSwitchHost(e);
-              }}
-            >
-              <label htmlFor="desktop-host-input" className="visually-hidden">
-                Server host URL
-              </label>
-              <input
-                id="desktop-host-input"
-                type="url"
-                className="desktop-input"
-                placeholder="https://done-when.custd.dev"
-                value={hostDraft}
-                onChange={(e) => {
-                  setHostDraft(e.target.value);
-                }}
-              />
-              <button type="submit" className="desktop-btn desktop-btn--primary" disabled={desktopBusy}>
-                Save host
-              </button>
-              <button
-                type="button"
-                className="desktop-btn"
-                onClick={() => {
-                  setHostFormOpen(false);
-                }}
-              >
-                Cancel
-              </button>
-            </form>
-          ) : null}
-          {workspaceFormOpen ? (
-            <form
-              className="desktop-btn-row"
-              onSubmit={(e) => {
-                void handleDesktopImportWorkspace(e);
-              }}
-            >
-              <label htmlFor="desktop-workspace-input" className="visually-hidden">
-                Workspace folder path
-              </label>
-              <input
-                id="desktop-workspace-input"
-                type="text"
-                className="desktop-input"
-                placeholder="/path/to/meeting-hud-folder"
-                value={workspacePath}
-                onChange={(e) => {
-                  setWorkspacePath(e.target.value);
-                }}
-              />
-              <button type="submit" className="desktop-btn desktop-btn--primary" disabled={desktopBusy}>
-                Import folder
-              </button>
-              <button
-                type="button"
-                className="desktop-btn"
-                onClick={() => {
-                  setWorkspaceFormOpen(false);
-                }}
-              >
-                Cancel
-              </button>
-            </form>
-          ) : null}
-          {desktopStatus ? (
-            <p className="desktop-muted" role="status">
-              {desktopStatus}
-            </p>
-          ) : null}
-          {desktopError ? (
-            <p className="desktop-library-error" role="alert">
-              {desktopError}
-            </p>
-          ) : null}
-        </div>
+        <DesktopLibraryBar
+          bridge={desktopBridge}
+          client={client}
+          typeIds={typeIds}
+          pendingCount={desktopLocalLibrary?.pendingOutboxCount ?? 0}
+          onLibraryChanged={reloadLibrary}
+        />
       ) : null}
 
       <header className="meeting-paper__header">
@@ -940,30 +544,6 @@ function MeetingLibraryPageContent({
           </div>
         </details>
       </section>
-
-      {desktopBridge ? (
-        <ActionsListModal
-          open={actionsOpen}
-          inventory={inventory}
-          store={actionStore}
-          onlyWillAsk={onlyWillAsk}
-          onToggleOnlyWillAsk={setOnlyWillAsk}
-          onAllowItem={(item) => {
-            saveRuleForItems([item], "allow");
-          }}
-          onBlockItem={(item) => {
-            saveRuleForItems([item], "deny");
-          }}
-          onBulkAllow={(items) => {
-            saveRuleForItems(items, "allow");
-          }}
-          onDeleteRule={handleDeleteRule}
-          onSetAllowEverything={handleSetAllowEverything}
-          onClose={() => {
-            setActionsOpen(false);
-          }}
-        />
-      ) : null}
     </div>
   );
 }

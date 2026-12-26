@@ -1,4 +1,4 @@
-import { APP_ITEM_ERROR_CODES, APP_MODEL_ERROR_CODES, AppItemError } from "@haakco/custd-sdk/browser";
+import { APP_ITEM_ERROR_CODES, AppItemError } from "@haakco/custd-sdk/browser";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DoneWhenItemsClient, LIVE_STATUSES } from "./items-client";
 
@@ -126,14 +126,11 @@ describe("DoneWhenItemsClient", () => {
     expect(requests[0]?.headers["x-custd-site-key"]).toBeUndefined();
   });
 
-  it("maps missing forecast/model runs to empty and pauses polling when the tab is hidden", async () => {
+  it("treats 204 as nothing yet and pauses polling when the tab is hidden", async () => {
     vi.useFakeTimers();
     const { fetchMock, requests } = createMockFetch((req) => {
       if (req.url === "/api/v1/app/models/latest") {
-        return new Response(
-          JSON.stringify({ status: 404, code: APP_MODEL_ERROR_CODES.runMissing }),
-          { status: 404, headers: { "content-type": "application/problem+json" } },
-        );
+        return new Response(null, { status: 204 });
       }
       return new Response(JSON.stringify({}), { status: 200 });
     });
@@ -156,6 +153,28 @@ describe("DoneWhenItemsClient", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(requests).toHaveLength(2);
 
+    unsubscribe();
+  });
+
+  it("stops reading an item once it is deleted", async () => {
+    vi.useFakeTimers();
+    let deleted = false;
+    const { fetchMock, requests } = createMockFetch((req) => {
+      if (req.method === "DELETE") {
+        deleted = true;
+        return new Response(null, { status: 204 });
+      }
+      return new Response("{}", { status: deleted ? 404 : 200 });
+    });
+    const client = new DoneWhenItemsClient({ baseUrl: "", fetch: fetchMock });
+    const watch = client.watchItem("owner-tok", { intervalMs: 1_000 });
+    const unsubscribe = watch.subscribe(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    await client.deleteItem("owner-tok");
+    watch.refresh();
+    window.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(requests.map((req) => req.method)).toEqual(["GET", "DELETE"]);
     unsubscribe();
   });
 

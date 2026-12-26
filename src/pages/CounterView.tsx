@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useId, useState } from "react";
 import { useLocation } from "react-router";
 import { AlertsPanel } from "../components/AlertsPanel";
+import { ConfirmPanel } from "../components/ConfirmPanel";
 import type { CreatedState } from "../components/CounterForm";
 import { Field } from "../components/Field";
 import { ItemFailed, Loading, ReadOnlyNotice, WriteError } from "../components/ItemStates";
@@ -390,7 +391,14 @@ function MeasurementHistoryList({
                     </td>
                     <td>
                       {confirmingId === row.observationUuid ? (
-                        <div className="button-row" role="alertdialog" aria-label={`Confirm delete measurement ${row.value}`}>
+                        <ConfirmPanel
+                          className="button-row"
+                          label={`Confirm delete measurement ${row.value}`}
+                          returnFocusId={`delete-${row.observationUuid}`}
+                          onCancel={() => {
+                            setConfirmingId(null);
+                          }}
+                        >
                           <button
                             type="button"
                             className="button button--danger"
@@ -411,9 +419,10 @@ function MeasurementHistoryList({
                           >
                             Cancel
                           </button>
-                        </div>
+                        </ConfirmPanel>
                       ) : (
                         <button
+                          id={`delete-${row.observationUuid}`}
                           type="button"
                           className="button button--quiet"
                           disabled={del.isPending}

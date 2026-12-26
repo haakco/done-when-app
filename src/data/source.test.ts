@@ -1,3 +1,4 @@
+import { AppItemError } from "@haakco/custd-sdk/browser";
 import { describe, expect, it } from "vitest";
 import { FakeCustd, type FakeCustdOptions } from "../../e2e/fake-custd";
 import { recentItems } from "../lib/device";
@@ -157,11 +158,17 @@ describe("Done When data over the Custd SDK", () => {
     expect(explainError(failure)).toMatch(/view-only link/);
   });
 
+  it("shows what the server says when it cannot email alerts", () => {
+    const detail = "Email alert delivery is not configured on this server.";
+    const code = "app_alert_channel_unavailable";
+    expect(explainError(new AppItemError(503, code, { status: 503, title: "Email alerts unavailable", code, detail }))).toBe(detail);
+  });
+
   it("asks a signed-in owner without a verified address to verify it before email alerts", async () => {
     const { data } = setUp({ signedInUsersHaveVerifiedEmail: false }, "user-1");
     const created = await data.createCounter(DRAFT, FORECAST);
     const failure = await data.subscribeEmail(created.ownerToken).catch((error: unknown) => error);
-    expect(explainError(failure)).toMatch(/^Verify your email address first/);
+    expect(explainError(failure)).toMatch(/^Email alerts need a verified email address/);
   });
 
   it("refuses a pasted value that is not a link before calling Custd", async () => {
