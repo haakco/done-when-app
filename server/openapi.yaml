@@ -301,7 +301,14 @@ paths:
           $ref: "#/components/responses/Conflict"
   /api/v1/meeting-runs/{id}/notes/{noteId}:
     put:
-      summary: Upsert a note when revision strictly exceeds the stored revision
+      summary: Save a note that was edited from the stored revision
+      description: >-
+        Notes are also accepted after the run is finished, so a device that was offline at the time keeps its notes.
+        Send `baseRevision`, the revision this client last received from the server (0 when it has never seen
+        one). When it is the stored revision the save is accepted, the server assigns the next revision, and
+        the client adopts the returned one; clients never count revisions themselves. When it is not, the
+        response is 409 with the current record. Resending content that is already stored returns 200 with the
+        stored record, so a retry after a lost response is safe. The first save of a record is always accepted.
       security:
         - bearerAuth: []
         - ownerLinkAuth: []
@@ -326,16 +333,20 @@ paths:
               schema:
                 $ref: "#/components/schemas/NoteResponse"
         "409":
-          description: Stale revision conflict (returns current note) or finished run rejected mutation
+          description: baseRevision is not the stored revision; returns the current note
           content:
             application/json:
               schema:
-                oneOf:
-                  - $ref: "#/components/schemas/NoteConflictResponse"
-                  - $ref: "#/components/schemas/ErrorResponse"
+                $ref: "#/components/schemas/NoteConflictResponse"
   /api/v1/meeting-runs/{id}/roll-call:
     put:
-      summary: Upsert roll call when revision strictly exceeds the stored revision
+      summary: Save a roll call that was edited from the stored revision
+      description: >-
+        Send `baseRevision`, the revision this client last received from the server (0 when it has never seen
+        one). When it is the stored revision the save is accepted, the server assigns the next revision, and
+        the client adopts the returned one; clients never count revisions themselves. When it is not, the
+        response is 409 with the current record. Resending content that is already stored returns 200 with the
+        stored record, so a retry after a lost response is safe. The first save of a record is always accepted.
       security:
         - bearerAuth: []
         - ownerLinkAuth: []
@@ -355,7 +366,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/RollCallResponse"
         "409":
-          description: Stale revision conflict (returns current roll call) or finished run rejected mutation
+          description: baseRevision is not the stored revision (returns current roll call) or finished run rejected mutation
           content:
             application/json:
               schema:
@@ -786,6 +797,12 @@ paths:
           $ref: "#/components/responses/AppProblemBadRequest"
         "403":
           $ref: "#/components/responses/AppProblemForbidden"
+        "409":
+          description: An observationUuid or idempotencyKey is already saved with a different time or value; nothing was stored
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/AppProblemResponse"
   /api/v1/app/item/measurements/{observationUuid}:
     delete:
       summary: Delete a single measurement observation from a counter item
@@ -808,6 +825,9 @@ paths:
   /api/v1/app/item/measurements/csv:
     post:
       summary: Bulk import measurements from two-column CSV text
+      description: >-
+        Each row is `observedAt,value`. Quote a number that contains commas, such as "1,200". A row with more
+        columns is rejected and reported. A first row is skipped as a header only when it contains no digits.
       tags: [App Measurements]
       security:
         - bearerAuth: []
@@ -1011,6 +1031,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AppForecastRun"
+        "204":
+          description: The item exists but has no forecast yet
         "304":
           description: Not modified
         "404":
@@ -1209,6 +1231,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AppModelRun"
+        "204":
+          description: The item exists but has no model run yet
         "304":
           description: Not modified
         "404":
@@ -1431,6 +1455,14 @@ paths:
           $ref: "#/components/responses/AppProblemUnauthorized"
         "403":
           $ref: "#/components/responses/AppProblemForbidden"
+        "422":
+          description: The account has no verified email address, or sign-in did not grant the email scope
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/AppProblemResponse"
+        "503":
+          $ref: "#/components/responses/AppProblemUnavailable"
     delete:
       summary: Unsubscribe the signed-in user from email alerts for an owned item
       tags: [App Alerts]
@@ -1899,12 +1931,13 @@ components:
     UpsertNoteRequest:
       type: object
       additionalProperties: false
-      required: [kind, body, revision]
+      required: [kind, body]
       properties:
         path: { type: string, nullable: true }
         kind: { type: string, enum: [item, meeting, spin-off] }
         body: { type: string }
-        revision: { type: integer, format: int64, minimum: 1 }
+        baseRevision: { type: integer, format: int64, minimum: 0, description: Revision this client last received; 0 when none existed }
+        revision: { type: integer, format: int64, minimum: 1, description: Used only when baseRevision is absent, which then counts as revision - 1 }
     NoteResponse:
       type: object
       required: [note, changeSeq, serverTime]
@@ -1924,10 +1957,11 @@ components:
     UpsertRollCallRequest:
       type: object
       additionalProperties: false
-      required: [data, revision]
+      required: [data]
       properties:
         data: { $ref: "#/components/schemas/RollCallData" }
-        revision: { type: integer, format: int64, minimum: 1 }
+        baseRevision: { type: integer, format: int64, minimum: 0, description: Revision this client last received; 0 when none existed }
+        revision: { type: integer, format: int64, minimum: 1, description: Used only when baseRevision is absent, which then counts as revision - 1 }
     RollCallResponse:
       type: object
       required: [rollCall, changeSeq, serverTime]
@@ -2619,7 +2653,7 @@ components:
             - forecast_moved_inside_target
         threshold: { type: number }
         modelOutput: { type: string }
-        staleDays: { type: integer }
+        staleDays: { type: integer, minimum: 1, maximum: 364 }
     AppAlertRule:
       allOf:
         - $ref: "#/components/schemas/AppAlertRuleSpec"

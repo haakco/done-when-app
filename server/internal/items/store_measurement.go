@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -49,7 +50,7 @@ func validateMeasurementNumber(v float64, field string) error {
 		return newProblem(400, CodeInvalid, "Invalid "+field, field+" must be a finite number.")
 	}
 	if math.Abs(v) > MaxMeasurementAbsValue {
-		return newProblem(400, CodeInvalid, "Invalid "+field, fmt.Sprintf("%s must be within [-1e12, 1e12].", field))
+		return newProblem(400, CodeInvalid, "Invalid "+field, fmt.Sprintf("%s must be within [-%.0e, %.0e].", field, MaxMeasurementAbsValue, MaxMeasurementAbsValue))
 	}
 	return nil
 }
@@ -598,12 +599,12 @@ func (s *Store) loadCounterProgress(ctx context.Context, proj measurementProject
 }
 
 type validatedObservationRow struct {
-	idx       int
-	seriesID  int64
-	obsUUID   string
-	idemp     *string
-	obsAt     time.Time
-	value     float64
+	idx      int
+	seriesID int64
+	obsUUID  string
+	idemp    *string
+	obsAt    time.Time
+	value    float64
 }
 
 // AddMeasurements validates every row before saving, inserts idempotently, and updates target completion when reached.
@@ -621,6 +622,9 @@ func (s *Store) AddMeasurements(ctx context.Context, itemID int64, rows []Measur
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockItemTx(ctx, tx, itemID); err != nil {
+		return MeasurementBulkResponseDTO{}, err
+	}
 	seriesMap, defaultSeriesID, err := loadSeriesIDMapTx(ctx, tx, proj.ID)
 	if err != nil {
 		return MeasurementBulkResponseDTO{}, err
@@ -629,17 +633,21 @@ func (s *Store) AddMeasurements(ctx context.Context, itemID int64, rows []Measur
 	if err != nil {
 		return MeasurementBulkResponseDTO{}, err
 	}
-	latestRunID := latestRunIDTx(ctx, tx, proj.ID)
-	resp, minVal, maxVal, hasAccepted, err := insertBatchObservationsTx(ctx, tx, itemID, proj.ID, latestRunID, validated, now)
+	latestRunID, err := latestRunIDTx(ctx, tx, proj.ID)
 	if err != nil {
 		return MeasurementBulkResponseDTO{}, err
 	}
-	if hasAccepted {
-		completedUUID, err := maybeCompleteTargetTx(ctx, tx, proj, latestRunID, minVal, maxVal, now)
+	resp, added, err := insertBatchObservationsTx(ctx, tx, itemID, proj.ID, latestRunID, validated, now)
+	if err != nil {
+		return MeasurementBulkResponseDTO{}, err
+	}
+	if len(added) > 0 {
+		resp.CompletedTargetUUID, err = completeReachedTargetTx(ctx, tx, itemID, proj.ID, latestRunID, added, now)
 		if err != nil {
 			return MeasurementBulkResponseDTO{}, err
 		}
-		resp.CompletedTargetUUID = completedUUID
+	}
+	if resp.Accepted > 0 {
 		if err := touchItemTx(ctx, tx, itemID, now); err != nil {
 			return MeasurementBulkResponseDTO{}, err
 		}
@@ -694,37 +702,38 @@ func validateBatchObservations(rows []MeasurementRowRequest, seriesMap map[strin
 	return out, nil
 }
 
-func latestRunIDTx(ctx context.Context, tx pgx.Tx, projectID int64) *int64 {
+func latestRunIDTx(ctx context.Context, tx pgx.Tx, projectID int64) (*int64, error) {
 	var runID int64
-	if err := tx.QueryRow(ctx, `SELECT id FROM dw_measurement_runs WHERE project_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1`, projectID).Scan(&runID); err == nil {
-		return &runID
+	err := tx.QueryRow(ctx, `SELECT id FROM dw_measurement_runs WHERE project_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1`, projectID).Scan(&runID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
 	}
-	return nil
+	if err != nil {
+		return nil, fmt.Errorf("load latest run: %w", err)
+	}
+	return &runID, nil
 }
 
+// insertBatchObservationsTx stores rows and returns the values that are new. Repeats are accepted but
+// not returned, so resending an old measurement never completes a later run.
 func insertBatchObservationsTx(
 	ctx context.Context, tx pgx.Tx, itemID, projID int64, runID *int64,
 	rows []validatedObservationRow, now time.Time,
-) (MeasurementBulkResponseDTO, float64, float64, bool, error) {
+) (MeasurementBulkResponseDTO, []float64, error) {
 	resp := MeasurementBulkResponseDTO{ImportID: uuid.NewString(), Results: make([]MeasurementResultDTO, 0, len(rows))}
-	var minVal, maxVal float64
-	hasAccepted := false
+	var added []float64
 	for _, row := range rows {
-		res, val, err := insertOneObservationTx(ctx, tx, itemID, projID, runID, row, now)
+		res, isNew, err := insertOneObservationTx(ctx, tx, itemID, projID, runID, row, now)
 		if err != nil {
-			return MeasurementBulkResponseDTO{}, 0, 0, false, err
+			return MeasurementBulkResponseDTO{}, nil, err
 		}
 		resp.Results = append(resp.Results, res)
 		resp.Accepted++
-		if !hasAccepted {
-			minVal, maxVal = val, val
-			hasAccepted = true
-		} else {
-			minVal = min(minVal, val)
-			maxVal = max(maxVal, val)
+		if isNew {
+			added = append(added, row.value)
 		}
 	}
-	return resp, minVal, maxVal, hasAccepted, nil
+	return resp, added, nil
 }
 
 func loadSeriesIDMapTx(ctx context.Context, tx pgx.Tx, projectID int64) (map[string]int64, int64, error) {
@@ -752,141 +761,243 @@ func loadSeriesIDMapTx(ctx context.Context, tx pgx.Tx, projectID int64) (map[str
 	return m, first, rows.Err()
 }
 
+// insertOneObservationTx stores row and reports whether it is new. A repeat of a saved row succeeds
+// without storing anything; reusing its key for different content is a conflict.
 func insertOneObservationTx(
 	ctx context.Context, tx pgx.Tx, itemID, projID int64, runID *int64,
 	row validatedObservationRow, now time.Time,
-) (MeasurementResultDTO, float64, error) {
-	var insertedUUID string
+) (MeasurementResultDTO, bool, error) {
+	var savedUUID string
 	err := tx.QueryRow(ctx, `
 		INSERT INTO dw_measurement_observations (uuid, item_id, project_id, series_id, run_id, idempotency_key, observed_at, value, created_at)
 		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT DO NOTHING
 		RETURNING uuid::text
-	`, row.obsUUID, itemID, projID, row.seriesID, runID, row.idemp, row.obsAt, row.value, now).Scan(&insertedUUID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		existingUUID, existingVal, ok := lookupExistingObservationTx(ctx, tx, projID, row.idemp, row.obsUUID)
-		if ok {
-			return MeasurementResultDTO{RowIndex: row.idx, Success: true, ObservationUUID: existingUUID}, existingVal, nil
-		}
-		return MeasurementResultDTO{}, 0, newProblem(409, CodeConflict, "Observation conflict", "Observation could not be persisted due to a conflicting key.")
+	`, row.obsUUID, itemID, projID, row.seriesID, runID, row.idemp, row.obsAt, row.value, now).Scan(&savedUUID)
+	if err == nil {
+		return MeasurementResultDTO{RowIndex: row.idx, Success: true, ObservationUUID: savedUUID}, true, nil
 	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return MeasurementResultDTO{}, false, fmt.Errorf("insert observation row %d: %w", row.idx, err)
+	}
+	var same bool
+	err = tx.QueryRow(ctx, `
+		SELECT uuid::text, series_id = $4 AND observed_at = $5 AND value = $6
+		FROM dw_measurement_observations
+		WHERE project_id = $1 AND (uuid = $2::uuid OR idempotency_key = $3)
+		ORDER BY (idempotency_key = $3) DESC NULLS LAST
+		LIMIT 1
+	`, projID, row.obsUUID, row.idemp, row.seriesID, row.obsAt, row.value).Scan(&savedUUID, &same)
 	if err != nil {
-		return MeasurementResultDTO{}, 0, fmt.Errorf("insert observation row %d: %w", row.idx, err)
+		return MeasurementResultDTO{}, false, fmt.Errorf("load saved observation for row %d: %w", row.idx, err)
 	}
-	return MeasurementResultDTO{RowIndex: row.idx, Success: true, ObservationUUID: insertedUUID}, row.value, nil
+	if !same {
+		return MeasurementResultDTO{}, false, newProblem(409, CodeConflict, "Observation conflict",
+			fmt.Sprintf("row %d: this observationUuid or idempotencyKey is already saved with a different time or value.", row.idx))
+	}
+	return MeasurementResultDTO{RowIndex: row.idx, Success: true, ObservationUUID: savedUUID}, false, nil
 }
 
-// DeleteMeasurement deletes a single observation belonging to itemID.
-func (s *Store) DeleteMeasurement(ctx context.Context, itemID int64, obsUUID string, now time.Time) error {
+// DeleteMeasurement deletes one observation belonging to itemID and returns when it was saved.
+// If it was the only value that reached the target, the current run becomes active again.
+func (s *Store) DeleteMeasurement(ctx context.Context, itemID int64, obsUUID string, now time.Time) (time.Time, error) {
 	if err := validateUUID(obsUUID, "observationUuid"); err != nil {
-		return err
+		return time.Time{}, err
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin delete measurement: %w", err)
+		return time.Time{}, fmt.Errorf("begin delete measurement: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	tag, err := tx.Exec(ctx, `
-		DELETE FROM dw_measurement_observations
-		WHERE item_id = $1 AND uuid = $2::uuid
-	`, itemID, obsUUID)
+	if err := lockItemTx(ctx, tx, itemID); err != nil {
+		return time.Time{}, err
+	}
+	var projectID int64
+	if err := tx.QueryRow(ctx, `
+		SELECT project_id FROM dw_measurement_observations WHERE item_id = $1 AND uuid = $2::uuid
+	`, itemID, obsUUID).Scan(&projectID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return time.Time{}, newProblem(404, CodeNotFound, "Not found", "Measurement not found for this item.")
+		}
+		return time.Time{}, fmt.Errorf("load measurement to delete: %w", err)
+	}
+	runID, err := latestRunIDTx(ctx, tx, projectID)
 	if err != nil {
-		return fmt.Errorf("delete measurement: %w", err)
+		return time.Time{}, err
 	}
-	if tag.RowsAffected() == 0 {
-		return newProblem(404, CodeNotFound, "Not found", "Measurement not found for this item.")
+	completion, err := loadCompletedTargetTx(ctx, tx, projectID, runID)
+	if err != nil {
+		return time.Time{}, err
 	}
-	if err := touchItemTx(ctx, tx, itemID, now); err != nil {
-		return err
+	var savedAt time.Time
+	var value float64
+	var inCurrentRun bool
+	if err := tx.QueryRow(ctx, `
+		DELETE FROM dw_measurement_observations
+		WHERE project_id = $1 AND uuid = $2::uuid
+		RETURNING created_at, value, ($3::bigint IS NULL OR run_id IS NULL OR run_id = $3)
+	`, projectID, obsUUID, runID).Scan(&savedAt, &value, &inCurrentRun); err != nil {
+		return time.Time{}, fmt.Errorf("delete measurement: %w", err)
 	}
-	return tx.Commit(ctx)
-}
-
-func lookupExistingObservationTx(ctx context.Context, tx pgx.Tx, projectID int64, idemp *string, obsUUID string) (string, float64, bool) {
-	var existingUUID string
-	var existingVal float64
-	if idemp != nil {
-		err := tx.QueryRow(ctx, `
-			SELECT uuid::text, value FROM dw_measurement_observations
-			WHERE project_id = $1 AND idempotency_key = $2
-		`, projectID, *idemp).Scan(&existingUUID, &existingVal)
-		if err == nil {
-			return existingUUID, existingVal, true
+	if completion != nil && inCurrentRun && reachesTarget(completion.direction, value, completion.targetValue) {
+		if err := reopenUnlessStillReachedTx(ctx, tx, itemID, projectID, runID, *completion, now); err != nil {
+			return time.Time{}, err
 		}
 	}
-	err := tx.QueryRow(ctx, `
-		SELECT uuid::text, value FROM dw_measurement_observations
-		WHERE project_id = $1 AND uuid = $2::uuid
-	`, projectID, obsUUID).Scan(&existingUUID, &existingVal)
-	if err == nil {
-		return existingUUID, existingVal, true
+	if err := touchItemTx(ctx, tx, itemID, now); err != nil {
+		return time.Time{}, err
 	}
-	return "", 0, false
+	if err := tx.Commit(ctx); err != nil {
+		return time.Time{}, fmt.Errorf("commit delete measurement: %w", err)
+	}
+	return savedAt, nil
 }
 
-func maybeCompleteTargetTx(ctx context.Context, tx pgx.Tx, proj measurementProjectRow, runID *int64, minVal, maxVal float64, now time.Time) (string, error) {
-	var targetID int64
+type completedTarget struct {
+	targetValue float64
+	direction   string
+}
+
+// loadCompletedTargetTx returns the project's target when it is completed, or nil.
+func loadCompletedTargetTx(ctx context.Context, tx pgx.Tx, projectID int64, runID *int64) (*completedTarget, error) {
+	var out completedTarget
+	err := tx.QueryRow(ctx, `
+		SELECT t.target_value
+		FROM dw_measurement_targets t
+		JOIN dw_measurement_projects p ON p.id = t.project_id
+		WHERE t.project_id = $1 AND t.state = 'completed' AND p.status = 'completed'
+		ORDER BY t.id ASC LIMIT 1
+	`, projectID).Scan(&out.targetValue)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load completed target: %w", err)
+	}
+	out.direction, err = loadCompletionDirection(ctx, tx, projectID, runID, out.targetValue)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func reopenUnlessStillReachedTx(ctx context.Context, tx pgx.Tx, itemID, projectID int64, runID *int64, done completedTarget, now time.Time) error {
+	var stillReached bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM dw_measurement_observations
+			WHERE project_id = $1 AND ($2::bigint IS NULL OR run_id = $2 OR run_id IS NULL)
+			  AND CASE WHEN $4 THEN value <= $3 ELSE value >= $3 END
+		)
+	`, projectID, runID, done.targetValue, done.direction == forecast.DirectionDecrease).Scan(&stillReached); err != nil {
+		return fmt.Errorf("check remaining measurements: %w", err)
+	}
+	if stillReached {
+		return nil
+	}
+	return setCompletionTx(ctx, tx, itemID, "active", nil, now)
+}
+
+// setCompletionTx moves the project, its targets and its current run to status together.
+func setCompletionTx(ctx context.Context, tx pgx.Tx, itemID int64, status string, completedAt *time.Time, now time.Time) error {
+	tag, err := tx.Exec(ctx, `
+		UPDATE dw_measurement_projects SET status = $2, completed_at = $3, updated_at = $4 WHERE item_id = $1
+	`, itemID, status, completedAt, now)
+	if err != nil {
+		return fmt.Errorf("update project status: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return newProblem(400, CodeWrongKind, "Wrong item kind", "This item is not a measurement project.")
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE dw_measurement_runs SET status = $2, updated_at = $3
+		WHERE id = (SELECT id FROM dw_measurement_runs WHERE item_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1)
+	`, itemID, status, now); err != nil {
+		return fmt.Errorf("update run status: %w", err)
+	}
+	if status == "canceled" {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE dw_measurement_targets SET state = $2, completed_at = $3, updated_at = $4 WHERE item_id = $1
+	`, itemID, status, completedAt, now); err != nil {
+		return fmt.Errorf("update target state: %w", err)
+	}
+	if status == "active" {
+		return resetTargetReachedAlertsTx(ctx, tx, itemID, now)
+	}
+	_, err = evaluateAlertsTx(ctx, tx, itemID, AlertEvent{TargetReached: true}, now)
+	return err
+}
+
+// completeReachedTargetTx completes the active target when any of values reaches it, and returns its UUID.
+func completeReachedTargetTx(ctx context.Context, tx pgx.Tx, itemID, projectID int64, runID *int64, values []float64, now time.Time) (string, error) {
 	var targetUUID string
 	var targetVal float64
 	err := tx.QueryRow(ctx, `
-		SELECT id, uuid::text, target_value
+		SELECT uuid::text, target_value
 		FROM dw_measurement_targets
 		WHERE project_id = $1 AND state = 'active'
 		ORDER BY id ASC LIMIT 1
-	`, proj.ID).Scan(&targetID, &targetUUID, &targetVal)
+	`, projectID).Scan(&targetUUID, &targetVal)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
 	if err != nil {
 		return "", fmt.Errorf("load active target: %w", err)
 	}
-
-	direction := resolveCompletionDirectionTx(ctx, tx, proj, runID, targetVal)
-	reached := false
-	if direction == forecast.DirectionDecrease {
-		reached = minVal <= targetVal
-	} else {
-		reached = maxVal >= targetVal
+	direction, err := loadCompletionDirection(ctx, tx, projectID, runID, targetVal)
+	if err != nil {
+		return "", err
 	}
-	if !reached {
+	if !slices.ContainsFunc(values, func(v float64) bool { return reachesTarget(direction, v, targetVal) }) {
 		return "", nil
 	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE dw_measurement_targets
-		SET state = 'completed', completed_at = $2, updated_at = $2
-		WHERE id = $1
-	`, targetID, now); err != nil {
-		return "", fmt.Errorf("complete target: %w", err)
-	}
-	_, _ = tx.Exec(ctx, `UPDATE dw_measurement_projects SET status = 'completed', completed_at = $2, updated_at = $2 WHERE id = $1`, proj.ID, now)
-	if runID != nil {
-		_, _ = tx.Exec(ctx, `UPDATE dw_measurement_runs SET status = 'completed', updated_at = $2 WHERE id = $1`, *runID, now)
-	}
-	return targetUUID, nil
+	return targetUUID, setCompletionTx(ctx, tx, itemID, "completed", &now, now)
 }
 
-func resolveCompletionDirectionTx(ctx context.Context, tx pgx.Tx, proj measurementProjectRow, runID *int64, targetVal float64) string {
-	var seriesDir string
-	_ = tx.QueryRow(ctx, `
-		SELECT completion_direction FROM dw_measurement_series
-		WHERE project_id = $1 ORDER BY id ASC LIMIT 1
-	`, proj.ID).Scan(&seriesDir)
-	if seriesDir == forecast.DirectionDecrease || proj.Kind == forecast.KindRunwayForecast {
-		return forecast.DirectionDecrease
+// rowQuerier is the single-row read shared by the pool and a transaction.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// loadCompletionDirection reports whether the project's current run counts up or down to targetVal.
+// A declared decrease always wins. Otherwise the current run's start value decides, then the
+// project's, and only a run with no recorded start falls back to its first measurement.
+func loadCompletionDirection(ctx context.Context, q rowQuerier, projectID int64, runID *int64, targetVal float64) (string, error) {
+	var kind, declared string
+	var startVal, firstVal *float64
+	err := q.QueryRow(ctx, `
+		SELECT p.kind,
+		       COALESCE((SELECT completion_direction FROM dw_measurement_series WHERE project_id = p.id ORDER BY id ASC LIMIT 1), ''),
+		       COALESCE((SELECT start_value FROM dw_measurement_runs WHERE id = $2), p.start_value),
+		       (SELECT value FROM dw_measurement_observations
+		        WHERE project_id = p.id AND ($2::bigint IS NULL OR run_id = $2 OR run_id IS NULL)
+		        ORDER BY observed_at ASC, id ASC LIMIT 1)
+		FROM dw_measurement_projects p WHERE p.id = $1
+	`, projectID, runID).Scan(&kind, &declared, &startVal, &firstVal)
+	if err != nil {
+		return "", fmt.Errorf("load completion direction: %w", err)
 	}
-	if proj.StartValue != nil && targetVal < *proj.StartValue {
-		return forecast.DirectionDecrease
+	if declared == forecast.DirectionDecrease || kind == forecast.KindRunwayForecast {
+		return forecast.DirectionDecrease, nil
 	}
-	var firstVal float64
-	if err := tx.QueryRow(ctx, `
-		SELECT value FROM dw_measurement_observations
-		WHERE project_id = $1 AND ($2::bigint IS NULL OR run_id = $2 OR run_id IS NULL)
-		ORDER BY observed_at ASC, id ASC LIMIT 1
-	`, proj.ID, runID).Scan(&firstVal); err == nil && targetVal < firstVal {
-		return forecast.DirectionDecrease
+	from := startVal
+	if from == nil {
+		from = firstVal
 	}
-	return forecast.DirectionIncrease
+	if from != nil && targetVal < *from {
+		return forecast.DirectionDecrease, nil
+	}
+	return forecast.DirectionIncrease, nil
+}
+
+func reachesTarget(direction string, value, target float64) bool {
+	if direction == forecast.DirectionDecrease {
+		return value <= target
+	}
+	return value >= target
 }
 
 // ListMeasurements pages recorded observations oldest first using a stable (observed_at, uuid) cursor.
@@ -1033,6 +1144,9 @@ func (s *Store) CreateRun(ctx context.Context, itemID int64, req CreateRunReques
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockItemTx(ctx, tx, itemID); err != nil {
+		return ItemRunDTO{}, err
+	}
 	var out ItemRunDTO
 	var createdAt time.Time
 	err = tx.QueryRow(ctx, `
@@ -1142,8 +1256,17 @@ func (s *Store) CreateEstimate(ctx context.Context, itemID int64, req CreateEsti
 		}
 		estAt = t
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ProjectEstimateDTO{}, fmt.Errorf("begin create estimate: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockItemTx(ctx, tx, itemID); err != nil {
+		return ProjectEstimateDTO{}, err
+	}
 	var out ProjectEstimateDTO
-	err = s.pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO dw_measurement_estimates (uuid, item_id, project_id, estimated_at, low_date, high_date, note, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING uuid::text
@@ -1155,7 +1278,16 @@ func (s *Store) CreateEstimate(ctx context.Context, itemID int64, req CreateEsti
 	out.LowDate = low.UTC().Format(time.RFC3339Nano)
 	out.HighDate = high.UTC().Format(time.RFC3339Nano)
 	out.Note = req.Note
-	_ = s.touchItem(ctx, itemID, now)
+	freshAgeDays := 0
+	if _, err := evaluateAlertsTx(ctx, tx, itemID, AlertEvent{EstimateAgeDays: &freshAgeDays}, now); err != nil {
+		return ProjectEstimateDTO{}, err
+	}
+	if err := touchItemTx(ctx, tx, itemID, now); err != nil {
+		return ProjectEstimateDTO{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ProjectEstimateDTO{}, fmt.Errorf("commit estimate: %w", err)
+	}
 	return out, nil
 }
 
@@ -1167,24 +1299,11 @@ func (s *Store) SetProjectStatus(ctx context.Context, itemID int64, status strin
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	tag, err := tx.Exec(ctx, `
-		UPDATE dw_measurement_projects
-		SET status = $2, completed_at = $3, updated_at = $4
-		WHERE item_id = $1
-	`, itemID, status, completedAt, now)
-	if err != nil {
-		return fmt.Errorf("update project status: %w", err)
+	if err := lockItemTx(ctx, tx, itemID); err != nil {
+		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return newProblem(400, CodeWrongKind, "Wrong item kind", "This item is not a measurement project.")
-	}
-	if status == "active" {
-		_, _ = tx.Exec(ctx, `UPDATE dw_measurement_targets SET state = 'active', completed_at = NULL, updated_at = $2 WHERE item_id = $1`, itemID, now)
-		if err := resetTargetReachedAlertsTx(ctx, tx, itemID, now); err != nil {
-			return err
-		}
-	} else if status == "completed" {
-		_, _ = tx.Exec(ctx, `UPDATE dw_measurement_targets SET state = 'completed', completed_at = $2, updated_at = $2 WHERE item_id = $1`, itemID, completedAt)
+	if err := setCompletionTx(ctx, tx, itemID, status, completedAt, now); err != nil {
+		return err
 	}
 	if err := touchItemTx(ctx, tx, itemID, now); err != nil {
 		return err
@@ -1201,10 +1320,6 @@ func (s *Store) LoadForecastInput(ctx context.Context, itemID int64, req RunFore
 		return ForecastInput{}, 0, newProblem(400, CodeInvalid, "Invalid sampleCount", fmt.Sprintf("sampleCount must be between 1 and %d.", forecast.MaxSimulations))
 	}
 	proj, err := s.loadMeasurementProject(ctx, itemID)
-	if err != nil {
-		return ForecastInput{}, 0, err
-	}
-	series, err := s.loadSeries(ctx, proj.ID)
 	if err != nil {
 		return ForecastInput{}, 0, err
 	}
@@ -1260,11 +1375,12 @@ func (s *Store) LoadForecastInput(ctx context.Context, itemID int64, req RunFore
 		Method: method, Seed: seed, SampleCount: samples, ForecastFrom: from,
 		Observations: obs, PriorRuns: priorRuns, PooledRuns: pooledRuns, Now: now,
 	}
-	if len(series) > 0 {
-		in.CompletionDirection = series[0].CompletionDirection
-	}
 	if target != nil {
 		in.TargetValue = target.TargetValue
+	}
+	in.CompletionDirection, err = loadCompletionDirection(ctx, s.pool, proj.ID, activeRunID, in.TargetValue)
+	if err != nil {
+		return ForecastInput{}, 0, err
 	}
 	if proj.DeliveryTargetDate != nil {
 		dt := proj.DeliveryTargetDate.UTC()
@@ -1273,10 +1389,6 @@ func (s *Store) LoadForecastInput(ctx context.Context, itemID int64, req RunFore
 		if t, err := parseTimeRFC3339(target.TargetDate); err == nil {
 			in.TargetDate = &t
 		}
-	}
-	if in.CompletionDirection != forecast.DirectionDecrease &&
-		(proj.Kind == forecast.KindRunwayForecast || (len(obs) > 0 && in.TargetValue < obs[0].Value)) {
-		in.CompletionDirection = forecast.DirectionDecrease
 	}
 	return in, proj.ID, nil
 }
@@ -1354,8 +1466,8 @@ func parseOptionalForecastFrom(raw string) (*time.Time, error) {
 	return &t, nil
 }
 
-// SaveForecastRun persists a computed forecast run and returns the stored DTO.
-func (s *Store) SaveForecastRun(ctx context.Context, itemID, projectID int64, run ForecastRunDTO, forecastFrom *time.Time, now time.Time) (ForecastRunDTO, error) {
+// SaveForecastRun persists a computed forecast run with the alerts ev triggers, and returns the stored DTO.
+func (s *Store) SaveForecastRun(ctx context.Context, itemID, projectID int64, run ForecastRunDTO, forecastFrom *time.Time, ev AlertEvent, now time.Time) (ForecastRunDTO, error) {
 	if run.ForecastRunUUID == "" {
 		run.ForecastRunUUID = uuid.NewString()
 	}
@@ -1376,12 +1488,20 @@ func (s *Store) SaveForecastRun(ctx context.Context, itemID, projectID int64, ru
 	if genAt.IsZero() {
 		genAt = now
 	}
-	var runID *int64
-	if activeRun, err := s.loadActiveRun(ctx, projectID); err == nil && activeRun != nil {
-		id := activeRun.ID
-		runID = &id
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ForecastRunDTO{}, fmt.Errorf("begin save forecast run: %w", err)
 	}
-	_, err = s.pool.Exec(ctx, `
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockItemTx(ctx, tx, itemID); err != nil {
+		return ForecastRunDTO{}, err
+	}
+	runID, err := latestRunIDTx(ctx, tx, projectID)
+	if err != nil {
+		return ForecastRunDTO{}, err
+	}
+	_, err = tx.Exec(ctx, `
 		INSERT INTO dw_measurement_forecast_runs (
 			uuid, item_id, project_id, run_id, status, method, seed, sample_count,
 			input_count, forecast_from, generated_at, result_json, created_at
@@ -1391,13 +1511,22 @@ func (s *Store) SaveForecastRun(ctx context.Context, itemID, projectID int64, ru
 	if err != nil {
 		return ForecastRunDTO{}, fmt.Errorf("insert forecast run: %w", err)
 	}
-	_ = s.touchItem(ctx, itemID, now)
+	if _, err := evaluateAlertsTx(ctx, tx, itemID, ev, now); err != nil {
+		return ForecastRunDTO{}, err
+	}
+	if err := touchItemTx(ctx, tx, itemID, now); err != nil {
+		return ForecastRunDTO{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ForecastRunDTO{}, fmt.Errorf("commit forecast run: %w", err)
+	}
 	return run, nil
 }
 
 // GetLatestForecastRun returns the newest stored forecast run for the item's active measurement run,
 // ordered by creation time (created_at DESC, id DESC) so backdated observations never get stuck behind older runs.
-func (s *Store) GetLatestForecastRun(ctx context.Context, itemID int64) (ForecastRunDTO, error) {
+// found is false when the item has no forecast yet.
+func (s *Store) GetLatestForecastRun(ctx context.Context, itemID int64) (run ForecastRunDTO, found bool, err error) {
 	var activeRunID *int64
 	if proj, err := s.loadMeasurementProject(ctx, itemID); err == nil {
 		if activeRun, err := s.loadActiveRun(ctx, proj.ID); err == nil && activeRun != nil {
@@ -1406,44 +1535,37 @@ func (s *Store) GetLatestForecastRun(ctx context.Context, itemID int64) (Forecas
 		}
 	}
 	var raw []byte
-	err := s.pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		SELECT result_json FROM dw_measurement_forecast_runs
 		WHERE item_id = $1 AND ($2::bigint IS NULL OR run_id = $2 OR run_id IS NULL)
 		ORDER BY created_at DESC, id DESC LIMIT 1
 	`, itemID, activeRunID).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ForecastRunDTO{}, newProblem(404, CodeForecastMissing, "No forecast yet", "Run a forecast first.")
+		return ForecastRunDTO{}, false, nil
 	}
 	if err != nil {
-		return ForecastRunDTO{}, fmt.Errorf("get latest forecast: %w", err)
+		return ForecastRunDTO{}, false, fmt.Errorf("get latest forecast: %w", err)
 	}
 	var out ForecastRunDTO
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return ForecastRunDTO{}, fmt.Errorf("decode forecast run: %w", err)
+		return ForecastRunDTO{}, false, fmt.Errorf("decode forecast run: %w", err)
 	}
-	return out, nil
+	return out, true, nil
 }
 
-// DeleteCurrentRunForecasts clears stored forecast runs for the active run when a forecaster cannot recompute them.
-func (s *Store) DeleteCurrentRunForecasts(ctx context.Context, itemID int64) error {
-	proj, err := s.loadMeasurementProject(ctx, itemID)
-	if err != nil {
-		return err
-	}
-	activeRun, err := s.loadActiveRun(ctx, proj.ID)
-	if err != nil {
-		return err
-	}
-	var runFilter *int64
-	if activeRun != nil {
-		id := activeRun.ID
-		runFilter = &id
-	}
-	_, err = s.pool.Exec(ctx, `
+// DeleteForecastsSince removes the current run's stored forecasts made at or after since.
+func (s *Store) DeleteForecastsSince(ctx context.Context, itemID int64, since time.Time) error {
+	_, err := s.pool.Exec(ctx, `
 		DELETE FROM dw_measurement_forecast_runs
-		WHERE item_id = $1 AND ($2::bigint IS NULL OR run_id = $2 OR run_id IS NULL)
-	`, itemID, runFilter)
-	return err
+		WHERE item_id = $1 AND created_at >= $2
+		  AND (run_id IS NULL OR run_id = (
+			SELECT id FROM dw_measurement_runs WHERE item_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1
+		  ))
+	`, itemID, since)
+	if err != nil {
+		return fmt.Errorf("delete outdated forecasts: %w", err)
+	}
+	return nil
 }
 
 // GetForecastRunByUUID returns a specific stored forecast run belonging to itemID.
@@ -1457,7 +1579,7 @@ func (s *Store) GetForecastRunByUUID(ctx context.Context, itemID int64, runUUID 
 		WHERE item_id = $1 AND uuid = $2::uuid
 	`, itemID, runUUID).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ForecastRunDTO{}, newProblem(404, CodeForecastMissing, "Forecast not found", "No matching forecast run for this item.")
+		return ForecastRunDTO{}, newProblem(404, CodeNotFound, "Forecast not found", "No matching forecast run for this item.")
 	}
 	if err != nil {
 		return ForecastRunDTO{}, fmt.Errorf("get forecast by uuid: %w", err)

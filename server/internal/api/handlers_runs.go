@@ -133,12 +133,13 @@ func (s *Server) handleUpsertNote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	note, changeSeq, err := s.svc.UpsertNote(r.Context(), owner, service.UpsertNoteInput{
-		RunID:    r.PathValue("id"),
-		NoteID:   r.PathValue("noteId"),
-		Path:     req.Path,
-		Kind:     req.Kind,
-		Body:     req.Body,
-		Revision: req.Revision,
+		RunID:        r.PathValue("id"),
+		NoteID:       r.PathValue("noteId"),
+		Path:         req.Path,
+		Kind:         req.Kind,
+		Body:         req.Body,
+		BaseRevision: req.BaseRevision,
+		Revision:     req.Revision,
 	})
 	if err != nil {
 		s.writeDomainError(w, err)
@@ -161,9 +162,10 @@ func (s *Server) handleUpsertRollCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rc, changeSeq, err := s.svc.UpsertRollCall(r.Context(), owner, service.UpsertRollCallInput{
-		RunID:    r.PathValue("id"),
-		Data:     req.Data,
-		Revision: req.Revision,
+		RunID:        r.PathValue("id"),
+		Data:         req.Data,
+		BaseRevision: req.BaseRevision,
+		Revision:     req.Revision,
 	})
 	if err != nil {
 		s.writeDomainError(w, err)

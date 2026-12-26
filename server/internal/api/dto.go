@@ -132,10 +132,12 @@ type AppendEventsResponse struct {
 
 // UpsertNoteRequest is the body for PUT /api/v1/meeting-runs/{id}/notes/{noteId}.
 type UpsertNoteRequest struct {
-	Path     *string `json:"path,omitempty"`
-	Kind     string  `json:"kind"`
-	Body     string  `json:"body"`
-	Revision int64   `json:"revision"`
+	Path *string `json:"path,omitempty"`
+	Kind string  `json:"kind"`
+	Body string  `json:"body"`
+	// BaseRevision is the revision the client last received; the server assigns the next one.
+	BaseRevision *int64 `json:"baseRevision,omitempty"`
+	Revision     int64  `json:"revision,omitempty"`
 }
 
 // NoteResponse returns the authoritative stored note and run changeSeq.
@@ -145,7 +147,7 @@ type NoteResponse struct {
 	ServerTime time.Time     `json:"serverTime"`
 }
 
-// NoteConflictResponse is returned with 409 Conflict when a note save has a stale revision.
+// NoteConflictResponse is returned with 409 Conflict when a note save was not based on the stored revision.
 type NoteConflictResponse struct {
 	Error      string        `json:"error"`
 	Message    string        `json:"message"`
@@ -156,8 +158,10 @@ type NoteConflictResponse struct {
 
 // UpsertRollCallRequest is the body for PUT /api/v1/meeting-runs/{id}/roll-call.
 type UpsertRollCallRequest struct {
-	Data     model.RollCallData `json:"data"`
-	Revision int64              `json:"revision"`
+	Data model.RollCallData `json:"data"`
+	// BaseRevision is the revision the client last received; the server assigns the next one.
+	BaseRevision *int64 `json:"baseRevision,omitempty"`
+	Revision     int64  `json:"revision,omitempty"`
 }
 
 // RollCallResponse returns the authoritative stored roll call and run changeSeq.
@@ -167,7 +171,7 @@ type RollCallResponse struct {
 	ServerTime time.Time         `json:"serverTime"`
 }
 
-// RollCallConflictResponse is returned with 409 Conflict when a roll call save has a stale revision.
+// RollCallConflictResponse is returned with 409 Conflict when a roll call save was not based on the stored revision.
 type RollCallConflictResponse struct {
 	Error      string            `json:"error"`
 	Message    string            `json:"message"`

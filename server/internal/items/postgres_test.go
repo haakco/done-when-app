@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/haakco/done-when-app/server/internal/items"
+	"github.com/haakco/done-when-app/server/internal/testdb"
 	"github.com/haakco/done-when-app/server/migrations"
 )
 
@@ -73,17 +73,9 @@ type testEnv struct {
 
 func setupTestEnv(t *testing.T) *testEnv {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect test postgres: %v", err)
-	}
-	t.Cleanup(pool.Close)
+	pool := testdb.NewSchemaPool(t)
 	if _, err := migrations.Apply(ctx, pool, time.Now().UTC()); err != nil {
 		t.Fatalf("apply migrations: %v", err)
 	}
@@ -99,9 +91,9 @@ func setupTestEnv(t *testing.T) *testEnv {
 		VerifyAccount: func(_ context.Context, tok string) (items.AccountIdentity, error) {
 			switch tok {
 			case "acct-a":
-				return items.AccountIdentity{PrincipalID: "user-a", Email: "a@example.com", EmailVerified: true}, nil
+				return items.AccountIdentity{PrincipalID: "user-a"}, nil
 			case "acct-b":
-				return items.AccountIdentity{PrincipalID: "user-b", Email: "b@example.com", EmailVerified: true}, nil
+				return items.AccountIdentity{PrincipalID: "user-b"}, nil
 			default:
 				return items.AccountIdentity{}, items.ErrUserRefused
 			}

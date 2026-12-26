@@ -218,14 +218,31 @@ func validatePlanUpdateGraph(parts []PlanUpdatePartRequest) error {
 }
 
 func (s *Store) verifyPlanPartAccessForUpdate(ctx context.Context, access AccessContext, parts []PlanUpdatePartRequest, now time.Time) (map[string]*int64, error) {
+	saved, err := s.loadSavedPlanPartLinks(ctx, access.ItemID)
+	if err != nil {
+		return nil, err
+	}
 	resolved := make(map[string]*int64, len(parts))
 	for _, part := range parts {
+		savedLink, alreadyInPlan := saved[part.ItemUUID]
+		if alreadyInPlan && part.LinkToken == "" {
+			resolved[part.ItemUUID] = savedLink
+			continue
+		}
 		target, err := s.GetItemByUUID(ctx, part.ItemUUID, now)
+		if alreadyInPlan && isNotFoundProblem(err) {
+			resolved[part.ItemUUID] = savedLink
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
 		if part.LinkToken != "" {
 			link, linkedItem, err := s.GetLinkByTokenHash(ctx, HashToken(part.LinkToken), now)
+			if alreadyInPlan && isNotFoundProblem(err) {
+				resolved[part.ItemUUID] = savedLink
+				continue
+			}
 			if err != nil {
 				return nil, newProblem(403, CodeLinkRefused, "Access refused", "Invalid link token for plan part.")
 			}
@@ -241,6 +258,30 @@ func (s *Store) verifyPlanPartAccessForUpdate(ctx context.Context, access Access
 		}
 	}
 	return resolved, nil
+}
+
+// loadSavedPlanPartLinks maps each part already in the plan to the link it was added with. Such a part
+// stays editable with that same access, or as a missing part, after its item expires or its link is
+// revoked; the forecast checks access again on every read.
+func (s *Store) loadSavedPlanPartLinks(ctx context.Context, planItemID int64) (map[string]*int64, error) {
+	p, err := s.loadPlanRow(ctx, planItemID)
+	if err != nil {
+		return nil, err
+	}
+	records, err := s.loadPlanPartRecords(ctx, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	links := make(map[string]*int64, len(records))
+	for _, rec := range records {
+		links[rec.ItemUUID] = rec.LinkID
+	}
+	return links, nil
+}
+
+func isNotFoundProblem(err error) bool {
+	var prob *ProblemError
+	return errors.As(err, &prob) && prob.Status == 404
 }
 
 func callerOwnsTarget(access AccessContext, target ItemRecord) bool {
@@ -319,28 +360,57 @@ func insertPlanPartTx(ctx context.Context, tx pgx.Tx, itemID, planID int64, part
 	return nil
 }
 
-// ComputeAndStorePlanForecast verifies part access, runs real forecast.RunPlanForecast,
-// and stores a new forecast run only when inputs changed (returning cached otherwise).
-func (s *Store) ComputeAndStorePlanForecast(ctx context.Context, access AccessContext, now time.Time) (PlanForecastDTO, error) {
+type planForecastInputs struct {
+	plan    planRow
+	parts   []forecast.PlanPart
+	hash    string
+	prev    storedPlanForecast
+	hasPrev bool
+}
+
+// current reports whether the newest stored forecast was made from these same inputs.
+func (in planForecastInputs) current() bool {
+	return in.hasPrev && in.prev.Revision == in.plan.Revision && in.prev.InputHash == in.hash
+}
+
+func (s *Store) loadPlanForecastInputs(ctx context.Context, access AccessContext, now time.Time) (planForecastInputs, error) {
 	p, err := s.loadPlanRow(ctx, access.ItemID)
 	if err != nil {
-		return PlanForecastDTO{}, err
+		return planForecastInputs{}, err
 	}
 	records, err := s.loadPlanPartRecords(ctx, p.ID)
 	if err != nil {
-		return PlanForecastDTO{}, err
+		return planForecastInputs{}, err
 	}
-
 	parts, hashBuilder, err := s.buildForecastPlanParts(ctx, access, p, records, now)
+	if err != nil {
+		return planForecastInputs{}, err
+	}
+	in := planForecastInputs{plan: p, parts: parts, hash: hashBuilder()}
+	in.prev, in.hasPrev = s.loadLatestStoredPlanForecast(ctx, p.ID)
+	return in, nil
+}
+
+// CachedPlanForecast returns the stored plan forecast when its inputs have not changed.
+func (s *Store) CachedPlanForecast(ctx context.Context, access AccessContext, now time.Time) (PlanForecastDTO, bool, error) {
+	in, err := s.loadPlanForecastInputs(ctx, access, now)
+	if err != nil || !in.current() {
+		return PlanForecastDTO{}, false, err
+	}
+	return in.prev.PlanForecastDTO, true, nil
+}
+
+// ComputeAndStorePlanForecast verifies part access, runs real forecast.RunPlanForecast,
+// and stores a new forecast run only when inputs changed (returning cached otherwise).
+func (s *Store) ComputeAndStorePlanForecast(ctx context.Context, access AccessContext, now time.Time) (PlanForecastDTO, error) {
+	in, err := s.loadPlanForecastInputs(ctx, access, now)
 	if err != nil {
 		return PlanForecastDTO{}, err
 	}
-	inputHash := hashBuilder()
-
-	prev, hasPrev := s.loadLatestStoredPlanForecast(ctx, p.ID)
-	if hasPrev && prev.Revision == p.Revision && prev.InputHash == inputHash {
-		return prev.PlanForecastDTO, nil
+	if in.current() {
+		return in.prev.PlanForecastDTO, nil
 	}
+	p := in.plan
 
 	horizon := now.UTC().AddDate(0, 0, forecast.MaxHorizonDays)
 	if p.Deadline != nil && p.Deadline.After(horizon) {
@@ -352,18 +422,18 @@ func (s *Store) ComputeAndStorePlanForecast(ctx context.Context, access AccessCo
 		Deadline:    p.Deadline,
 		Seed:        p.Revision,
 		Simulations: forecast.DefaultSimulations,
-		Parts:       parts,
+		Parts:       in.parts,
 	})
 	if err != nil {
 		return PlanForecastDTO{}, translateForecastErr(err)
 	}
 
 	prevMedian := ""
-	if hasPrev {
-		prevMedian = prev.Median
+	if in.hasPrev {
+		prevMedian = in.prev.Median
 	}
 	out := buildPlanForecastDTO(p.Revision, res, prevMedian)
-	raw, err := json.Marshal(storedPlanForecast{PlanForecastDTO: out, InputHash: inputHash})
+	raw, err := json.Marshal(storedPlanForecast{PlanForecastDTO: out, InputHash: in.hash})
 	if err != nil {
 		return PlanForecastDTO{}, fmt.Errorf("marshal plan forecast: %w", err)
 	}
@@ -381,13 +451,15 @@ func (s *Store) buildForecastPlanParts(
 ) ([]forecast.PlanPart, func() string, error) {
 	parts := make([]forecast.PlanPart, 0, len(records))
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "rev=%d|deadline=%s|", p.Revision, formatTimePtr(p.Deadline))
+	// Remaining time shrinks as days pass, so a stored forecast is good for its UTC day at most and
+	// never outlives the deadline it reports a chance for.
+	deadlinePassed := p.Deadline != nil && !p.Deadline.After(now)
+	_, _ = fmt.Fprintf(h, "day=%s|rev=%d|deadline=%s:%t|", now.UTC().Format(time.DateOnly), p.Revision, formatTimePtr(p.Deadline), deadlinePassed)
 
 	for _, rec := range records {
 		target, err := s.GetItemByUUID(ctx, rec.ItemUUID, now)
 		if err != nil {
-			var prob *ProblemError
-			if errors.As(err, &prob) && prob.Status == 404 {
+			if isNotFoundProblem(err) {
 				// Expired or deleted plan part: report as missing instead of failing the whole plan with 404.
 				parts = append(parts, forecast.PlanPart{
 					UUID:          rec.ItemUUID,
@@ -457,7 +529,11 @@ func (s *Store) resolveMeasurementPlanPart(ctx context.Context, part forecast.Pl
 		return part, "done=" + doneAt.Format(time.RFC3339Nano), nil
 	}
 
-	if run, err := s.GetLatestForecastRun(ctx, itemID); err == nil {
+	run, found, err := s.GetLatestForecastRun(ctx, itemID)
+	if err != nil {
+		return forecast.PlanPart{}, "", err
+	}
+	if found {
 		// Never treat an active/reopened project as completed solely from an older forecast run.
 		neverFrac := extractNeverFraction(run)
 		dur, hasDur := durationRangeFromForecastRun(run, now)

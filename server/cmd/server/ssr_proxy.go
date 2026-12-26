@@ -10,8 +10,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"os"
-	"path/filepath"
+	"path"
 	"strings"
 	"time"
 
@@ -22,6 +21,7 @@ const (
 	defaultSSRDialTimeout           = 2 * time.Second
 	defaultSSRResponseHeaderTimeout = 4 * time.Second
 	defaultSSRRequestTimeout        = 10 * time.Second
+	defaultSSRClientWriteTimeout    = 30 * time.Second
 	defaultSSRRetryAfterSeconds     = "5"
 )
 
@@ -55,8 +55,11 @@ const fallbackUnavailableHTML = `<!doctype html>
 type ssrProxyOptions struct {
 	DialTimeout           time.Duration
 	ResponseHeaderTimeout time.Duration
-	RequestTimeout        time.Duration
-	StaticFallbackDir     string
+	// RequestTimeout bounds the wait for response headers, and then each wait for more body. It does
+	// not bound the whole transfer, so a slow connection can still finish a large asset.
+	RequestTimeout time.Duration
+	// ClientWriteTimeout bounds each write to the visitor in place of the server-wide WriteTimeout.
+	ClientWriteTimeout time.Duration
 }
 
 func (o ssrProxyOptions) withDefaults() ssrProxyOptions {
@@ -69,7 +72,9 @@ func (o ssrProxyOptions) withDefaults() ssrProxyOptions {
 	if o.RequestTimeout <= 0 {
 		o.RequestTimeout = defaultSSRRequestTimeout
 	}
-	o.StaticFallbackDir = strings.TrimSpace(o.StaticFallbackDir)
+	if o.ClientWriteTimeout <= 0 {
+		o.ClientWriteTimeout = defaultSSRClientWriteTimeout
+	}
 	return o
 }
 
@@ -131,10 +136,19 @@ func buildSSRProxyHandlerWithOptions(rawUpstream string, logger *slog.Logger, ra
 			if resp.StatusCode == http.StatusOK && resp.Request != nil && !isFallbackNoIndexPath(resp.Request.URL.Path) {
 				resp.Header.Del("X-Robots-Tag")
 			}
+			if resp.Request != nil && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
+				applyFramingProtection(resp.Header, resp.Request.URL.Path)
+			}
 			if resp.Body != nil && resp.Request != nil {
 				reqCtx := resp.Request.Context()
+				stall, _ := reqCtx.Value(ssrStallTimerKey{}).(*time.Timer)
+				if stall != nil {
+					stall.Stop()
+				}
 				resp.Body = &abortTrackingReadCloser{
 					ReadCloser: resp.Body,
+					stall:      stall,
+					maxWait:    opts.RequestTimeout,
 					onError: func() {
 						markRequestAborted(reqCtx)
 					},
@@ -151,23 +165,54 @@ func buildSSRProxyHandlerWithOptions(rawUpstream string, logger *slog.Logger, ra
 					"err", proxyErr,
 				)
 			}
-			writeSSRFallbackResponse(w, r, opts.StaticFallbackDir)
+			writeSSRFallbackResponse(w, r)
 		},
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqCtx, cancel := context.WithTimeout(r.Context(), opts.RequestTimeout)
+		reqCtx, cancel := context.WithCancel(r.Context())
 		defer cancel()
-		proxy.ServeHTTP(w, r.WithContext(reqCtx))
+		stall := time.AfterFunc(opts.RequestTimeout, cancel)
+		defer stall.Stop()
+		reqCtx = context.WithValue(reqCtx, ssrStallTimerKey{}, stall)
+		proxy.ServeHTTP(&progressWriter{ResponseWriter: w, timeout: opts.ClientWriteTimeout}, r.WithContext(reqCtx))
 	}), nil
+}
+
+// ssrStallTimerKey carries the timer that cancels a proxied request when the upstream stops answering.
+type ssrStallTimerKey struct{}
+
+// progressWriter renews the write deadline before every write, so a download lasts as long as the
+// visitor keeps reading it.
+type progressWriter struct {
+	http.ResponseWriter
+	timeout time.Duration
+}
+
+func (p *progressWriter) Unwrap() http.ResponseWriter {
+	return p.ResponseWriter
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	err := http.NewResponseController(p.ResponseWriter).SetWriteDeadline(time.Now().Add(p.timeout))
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return 0, fmt.Errorf("extend write deadline: %w", err)
+	}
+	return p.ResponseWriter.Write(b)
 }
 
 type abortTrackingReadCloser struct {
 	io.ReadCloser
 	onError func()
+	stall   *time.Timer
+	maxWait time.Duration
 }
 
 func (a *abortTrackingReadCloser) Read(p []byte) (int, error) {
+	if a.stall != nil {
+		a.stall.Reset(a.maxWait)
+		defer a.stall.Stop()
+	}
 	n, err := a.ReadCloser.Read(p)
 	if err != nil && !errors.Is(err, io.EOF) {
 		if a.onError != nil {
@@ -178,31 +223,21 @@ func (a *abortTrackingReadCloser) Read(p []byte) (int, error) {
 }
 
 func isSSRFallbackStatus(code int) bool {
-	return code == http.StatusBadGateway ||
+	return code == http.StatusInternalServerError ||
+		code == http.StatusBadGateway ||
 		code == http.StatusServiceUnavailable ||
 		code == http.StatusGatewayTimeout
 }
 
-func writeSSRFallbackResponse(w http.ResponseWriter, r *http.Request, staticDir string) {
+func writeSSRFallbackResponse(w http.ResponseWriter, r *http.Request) {
 	applyFallbackSecurityHeaders(w.Header(), r.URL.Path)
 
 	if r.URL.Path == "/robots.txt" {
-		body := readStaticFallbackRobots(staticDir)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "public, max-age=60")
 		w.WriteHeader(http.StatusOK)
 		if r.Method != http.MethodHead {
-			_, _ = w.Write(body)
-		}
-		return
-	}
-
-	if shell, ok := readStaticFallbackHTML(staticDir); ok {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		if r.Method != http.MethodHead {
-			_, _ = w.Write(shell)
+			_, _ = io.WriteString(w, fallbackRobotsTxt)
 		}
 		return
 	}
@@ -216,53 +251,31 @@ func writeSSRFallbackResponse(w http.ResponseWriter, r *http.Request, staticDir 
 	}
 }
 
-func readStaticFallbackHTML(staticDir string) ([]byte, bool) {
-	var candidates []string
-	if staticDir != "" {
-		candidates = []string{
-			filepath.Join(staticDir, "client", "index.html"),
-			filepath.Join(staticDir, "app.html"),
-			filepath.Join(staticDir, "index.html"),
-		}
-	} else {
-		candidates = []string{
-			filepath.Join("dist", "client", "index.html"),
-		}
-	}
-	for _, candidate := range candidates {
-		data, err := os.ReadFile(candidate)
-		if err == nil && len(data) > 0 {
-			return data, true
-		}
-	}
-	return nil, false
-}
-
-func readStaticFallbackRobots(staticDir string) []byte {
-	if staticDir != "" {
-		for _, candidate := range []string{
-			filepath.Join(staticDir, "robots.txt"),
-			filepath.Join(staticDir, "client", "robots.txt"),
-		} {
-			if data, err := os.ReadFile(candidate); err == nil && len(data) > 0 {
-				return data
-			}
-		}
-	}
-	return []byte(fallbackRobotsTxt)
-}
-
 func applyFallbackSecurityHeaders(h http.Header, reqPath string) {
 	h.Set("X-Content-Type-Options", "nosniff")
-	if !strings.HasPrefix(reqPath, "/embed/model/") {
-		h.Set("X-Frame-Options", "DENY")
-	}
+	applyFramingProtection(h, reqPath)
 	if isFallbackNoIndexPath(reqPath) {
 		h.Set("X-Robots-Tag", "noindex")
 	}
 	if isFallbackNoReferrerPath(reqPath) {
 		h.Set("Referrer-Policy", "no-referrer")
 	}
+}
+
+// applyFramingProtection stops other sites from showing a page in a frame, except the model embed.
+func applyFramingProtection(h http.Header, reqPath string) {
+	if isEmbeddablePath(reqPath) {
+		return
+	}
+	h.Set("X-Frame-Options", "DENY")
+	h.Add("Content-Security-Policy", "frame-ancestors 'none'")
+}
+
+// isEmbeddablePath matches only /embed/model/<token>. The path is cleaned first because the renderer
+// resolves dot segments, so /embed/model/../../mine is really /mine.
+func isEmbeddablePath(reqPath string) bool {
+	token, ok := strings.CutPrefix(path.Clean(reqPath), "/embed/model/")
+	return ok && !strings.ContainsAny(token, `/\`)
 }
 
 func isFallbackNoIndexPath(reqPath string) bool {

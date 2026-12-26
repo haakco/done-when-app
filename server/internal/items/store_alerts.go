@@ -117,7 +117,7 @@ func (s *Store) AddAlertRule(ctx context.Context, itemID int64, spec AlertRuleSp
 		return AlertRuleDTO{}, newProblem(422, CodeAlertLimit, "Rule limit reached", "Remove a rule before adding another.")
 	}
 	if spec.Type == AlertRuleEstimateStale && spec.StaleDays != nil {
-		requiredExpiry := min(MaxIdleExpirySeconds, (*spec.StaleDays+1)*86400)
+		requiredExpiry := (*spec.StaleDays + 1) * 86400
 		if _, err := tx.Exec(ctx, `
 			UPDATE dw_items
 			SET idle_expiry_seconds = GREATEST(idle_expiry_seconds, $2),
@@ -173,8 +173,8 @@ func validateAlertRuleSpec(spec AlertRuleSpecDTO) error {
 			return newProblem(400, CodeAlertRuleInvalid, "Invalid rule", "finite threshold and modelOutput are required.")
 		}
 	case AlertRuleEstimateStale:
-		if spec.StaleDays == nil || *spec.StaleDays < 1 || *spec.StaleDays > 365 {
-			return newProblem(400, CodeAlertRuleInvalid, "Invalid rule", "staleDays must be between 1 and 365.")
+		if spec.StaleDays == nil || *spec.StaleDays < 1 || *spec.StaleDays > MaxStaleDays {
+			return newProblem(400, CodeAlertRuleInvalid, "Invalid rule", fmt.Sprintf("staleDays must be between 1 and %d, because an item expires after at most 365 days without activity.", MaxStaleDays))
 		}
 	case AlertRuleTargetReached, AlertRuleForecastMovedInsideTarget:
 	default:
@@ -252,11 +252,8 @@ func (s *Store) DeleteAlertWebhook(ctx context.Context, itemID int64, webhookUUI
 	return nil
 }
 
-// UpsertAlertSubscription adds or returns the signed-in caller's email alert subscription.
-func (s *Store) UpsertAlertSubscription(ctx context.Context, itemID int64, account AccountIdentity, now time.Time) (AlertSubscriptionDTO, error) {
-	if !account.EmailVerified || account.Email == "" {
-		return AlertSubscriptionDTO{}, newProblem(422, CodeAlertNoVerifiedMail, "Verified email required", "Verify your email address first.")
-	}
+// UpsertAlertSubscription adds principalID's email alert subscription or refreshes its address.
+func (s *Store) UpsertAlertSubscription(ctx context.Context, itemID int64, principalID, verifiedEmail string, now time.Time) (AlertSubscriptionDTO, error) {
 	var dto AlertSubscriptionDTO
 	var createdAt time.Time
 	err := s.pool.QueryRow(ctx, `
@@ -264,7 +261,7 @@ func (s *Store) UpsertAlertSubscription(ctx context.Context, itemID int64, accou
 		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (item_id, principal_id) DO UPDATE SET email = EXCLUDED.email
 		RETURNING uuid::text, created_at
-	`, uuid.NewString(), itemID, account.PrincipalID, account.Email, now).Scan(&dto.SubscriptionUUID, &createdAt)
+	`, uuid.NewString(), itemID, principalID, verifiedEmail, now).Scan(&dto.SubscriptionUUID, &createdAt)
 	if err != nil {
 		return AlertSubscriptionDTO{}, fmt.Errorf("upsert subscription: %w", err)
 	}
@@ -328,57 +325,90 @@ type AlertEvent struct {
 	EstimateAgeDays     *int
 }
 
-// EvaluateAlerts checks itemID's alert rules against ev, bumps crossings on rising edges,
-// records pending delivery rows, and returns the delivery jobs ready for dispatch.
-func (s *Store) EvaluateAlerts(ctx context.Context, itemID int64, ev AlertEvent, now time.Time) ([]AlertDeliveryJob, error) {
+// EvaluateAlerts evaluates itemID's alert rules against ev in its own transaction.
+func (s *Store) EvaluateAlerts(ctx context.Context, itemID int64, ev AlertEvent, now time.Time) (int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("begin evaluate alerts: %w", err)
+		return 0, fmt.Errorf("begin evaluate alerts: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var itemUUID string
-	if err := tx.QueryRow(ctx, `SELECT uuid::text FROM dw_items WHERE id = $1`, itemID).Scan(&itemUUID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("load item uuid for alerts: %w", err)
-	}
-	rules, err := loadAlertRulesForEvalTx(ctx, tx, itemID)
+	recorded, err := evaluateAlertsTx(ctx, tx, itemID, ev, now)
 	if err != nil {
-		return nil, err
-	}
-	var jobs []AlertDeliveryJob
-	for _, r := range rules {
-		ruleJobs, err := applyAlertRuleEvalTx(ctx, tx, itemID, itemUUID, r, ev, now)
-		if err != nil {
-			return nil, err
-		}
-		jobs = append(jobs, ruleJobs...)
+		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit evaluate alerts: %w", err)
+		return 0, fmt.Errorf("commit evaluate alerts: %w", err)
 	}
-	return jobs, nil
+	return recorded, nil
 }
 
-// UpdateAlertDeliveryOutcome records the result of dispatching a delivery row.
-func (s *Store) UpdateAlertDeliveryOutcome(ctx context.Context, deliveryUUID, outcome string, statusCode int, errorClass string, now time.Time) error {
-	var codePtr *int
-	if statusCode > 0 {
-		codePtr = &statusCode
+// evaluateAlertsTx checks itemID's alert rules against ev, bumps crossings on rising edges, and
+// records one pending delivery per destination. Running inside the triggering change's transaction
+// means the change and its alerts are saved together or not at all. It returns the deliveries recorded.
+func evaluateAlertsTx(ctx context.Context, tx pgx.Tx, itemID int64, ev AlertEvent, now time.Time) (int, error) {
+	rules, err := loadAlertRulesForEvalTx(ctx, tx, itemID)
+	if err != nil {
+		return 0, err
 	}
-	var errPtr *string
-	if errorClass != "" {
-		errPtr = &errorClass
+	total := 0
+	for _, r := range rules {
+		recorded, err := applyAlertRuleEvalTx(ctx, tx, itemID, r, ev, now)
+		if err != nil {
+			return 0, err
+		}
+		total += recorded
 	}
+	return total, nil
+}
+
+// ClaimDueAlertDelivery takes the oldest due delivery and leases it to the caller, skipping rows
+// other workers hold. ok is false when nothing is due.
+func (s *Store) ClaimDueAlertDelivery(ctx context.Context, now time.Time, lease time.Duration) (AlertDeliveryJob, bool, error) {
+	var job AlertDeliveryJob
+	err := s.pool.QueryRow(ctx, `
+		WITH due AS (
+			SELECT id FROM dw_item_alert_deliveries
+			WHERE outcome = 'pending' AND due_at <= $1
+			ORDER BY due_at, id
+			LIMIT 1
+			FOR UPDATE SKIP LOCKED
+		), claimed AS (
+			UPDATE dw_item_alert_deliveries d
+			SET attempts = d.attempts + 1, due_at = $2, updated_at = $1
+			FROM due WHERE d.id = due.id
+			RETURNING d.*
+		)
+		SELECT c.attempts, c.uuid::text, i.uuid::text, r.uuid::text, c.rule_type, c.crossing, c.channel,
+		       COALESCE(w.endpoint, ''), COALESCE(w.signing_secret, ''), COALESCE(sub.email, ''), c.created_at
+		FROM claimed c
+		JOIN dw_items i ON i.id = c.item_id
+		JOIN dw_item_alert_rules r ON r.id = c.rule_id
+		LEFT JOIN dw_item_alert_webhooks w ON w.id = c.webhook_id
+		LEFT JOIN dw_item_alert_subscriptions sub ON sub.id = c.subscription_id
+	`, now, now.Add(lease)).Scan(
+		&job.Attempt, &job.DeliveryUUID, &job.ItemUUID, &job.RuleUUID, &job.RuleType, &job.Crossing, &job.Channel,
+		&job.Endpoint, &job.SigningSecret, &job.RecipientEmail, &job.OccurredAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return AlertDeliveryJob{}, false, nil
+	}
+	if err != nil {
+		return AlertDeliveryJob{}, false, fmt.Errorf("claim alert delivery: %w", err)
+	}
+	return job, true, nil
+}
+
+// FinishAlertDelivery records the result of job's attempt. A pending outcome is retried at dueAt.
+// It changes nothing when another worker has claimed the delivery since.
+func (s *Store) FinishAlertDelivery(ctx context.Context, job AlertDeliveryJob, outcome string, res AlertDispatchResult, dueAt, now time.Time) error {
 	_, err := s.pool.Exec(ctx, `
 		UPDATE dw_item_alert_deliveries
-		SET outcome = $2, attempts = attempts + 1, last_status_code = $3, last_error_class = $4, updated_at = $5
-		WHERE uuid = $1::uuid
-	`, deliveryUUID, outcome, codePtr, errPtr, now)
+		SET outcome = $3, last_status_code = NULLIF($4, 0), last_error_class = NULLIF($5, ''), due_at = $6, updated_at = $7
+		WHERE uuid = $1::uuid AND attempts = $2 AND outcome = 'pending'
+	`, job.DeliveryUUID, job.Attempt, outcome, res.StatusCode, res.ErrorClass, dueAt, now)
 	if err != nil {
-		return fmt.Errorf("update alert delivery outcome: %w", err)
+		return fmt.Errorf("finish alert delivery: %w", err)
 	}
 	return nil
 }
@@ -412,7 +442,6 @@ func (s *Store) ListStaleEstimateCandidates(ctx context.Context, now time.Time) 
 
 type alertRuleEvalState struct {
 	id           int64
-	uuid         string
 	ruleType     string
 	threshold    *float64
 	modelOutput  *string
@@ -423,8 +452,8 @@ type alertRuleEvalState struct {
 
 func loadAlertRulesForEvalTx(ctx context.Context, tx pgx.Tx, itemID int64) ([]alertRuleEvalState, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT id, uuid::text, rule_type, threshold, model_output, stale_days, condition_met, crossings
-		FROM dw_item_alert_rules WHERE item_id = $1 FOR UPDATE
+		SELECT id, rule_type, threshold, model_output, stale_days, condition_met, crossings
+		FROM dw_item_alert_rules WHERE item_id = $1 ORDER BY id FOR UPDATE
 	`, itemID)
 	if err != nil {
 		return nil, fmt.Errorf("load rules for eval: %w", err)
@@ -433,7 +462,7 @@ func loadAlertRulesForEvalTx(ctx context.Context, tx pgx.Tx, itemID int64) ([]al
 	var rules []alertRuleEvalState
 	for rows.Next() {
 		var r alertRuleEvalState
-		if err := rows.Scan(&r.id, &r.uuid, &r.ruleType, &r.threshold, &r.modelOutput, &r.staleDays, &r.conditionMet, &r.crossings); err != nil {
+		if err := rows.Scan(&r.id, &r.ruleType, &r.threshold, &r.modelOutput, &r.staleDays, &r.conditionMet, &r.crossings); err != nil {
 			return nil, err
 		}
 		rules = append(rules, r)
@@ -441,10 +470,10 @@ func loadAlertRulesForEvalTx(ctx context.Context, tx pgx.Tx, itemID int64) ([]al
 	return rules, rows.Err()
 }
 
-func applyAlertRuleEvalTx(ctx context.Context, tx pgx.Tx, itemID int64, itemUUID string, r alertRuleEvalState, ev AlertEvent, now time.Time) ([]AlertDeliveryJob, error) {
+func applyAlertRuleEvalTx(ctx context.Context, tx pgx.Tx, itemID int64, r alertRuleEvalState, ev AlertEvent, now time.Time) (int, error) {
 	met, evaluated := evaluateOneRule(r.ruleType, r.threshold, r.modelOutput, r.staleDays, ev)
 	if !evaluated || met == r.conditionMet {
-		return nil, nil
+		return 0, nil
 	}
 	newCrossings := r.crossings
 	if met {
@@ -453,12 +482,12 @@ func applyAlertRuleEvalTx(ctx context.Context, tx pgx.Tx, itemID int64, itemUUID
 	if _, err := tx.Exec(ctx, `
 		UPDATE dw_item_alert_rules SET condition_met = $2, crossings = $3, updated_at = $4 WHERE id = $1
 	`, r.id, met, newCrossings, now); err != nil {
-		return nil, err
+		return 0, fmt.Errorf("update alert rule state: %w", err)
 	}
 	if !met {
-		return nil, nil
+		return 0, nil
 	}
-	return recordDeliveriesTx(ctx, tx, itemID, itemUUID, r.id, r.uuid, r.ruleType, newCrossings, now)
+	return recordDeliveriesTx(ctx, tx, itemID, r, newCrossings, now)
 }
 
 func evaluateOneRule(ruleType string, threshold *float64, modelOutput *string, staleDays *int, ev AlertEvent) (bool, bool) {
@@ -520,101 +549,23 @@ func extractModelP95(quantities json.RawMessage, outputName string) (float64, bo
 	return 0, false
 }
 
-func recordDeliveriesTx(ctx context.Context, tx pgx.Tx, itemID int64, itemUUID string, ruleID int64, ruleUUID, ruleType string, crossing int, now time.Time) ([]AlertDeliveryJob, error) {
-	whJobs, err := insertWebhookDeliveriesTx(ctx, tx, itemID, itemUUID, ruleID, ruleUUID, ruleType, crossing, now)
+func recordDeliveriesTx(ctx context.Context, tx pgx.Tx, itemID int64, r alertRuleEvalState, crossing int, now time.Time) (int, error) {
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO dw_item_alert_deliveries (
+			uuid, item_id, rule_id, rule_type, crossing, channel, webhook_id, subscription_id,
+			outcome, attempts, due_at, created_at, updated_at
+		)
+		SELECT gen_random_uuid(), $1, $2, $3, $4, dest.channel, dest.webhook_id, dest.subscription_id,
+		       'pending', 0, $5, $5, $5
+		FROM (
+			SELECT kind AS channel, id AS webhook_id, NULL::bigint AS subscription_id
+			FROM dw_item_alert_webhooks WHERE item_id = $1
+			UNION ALL
+			SELECT 'email', NULL, id FROM dw_item_alert_subscriptions WHERE item_id = $1
+		) dest
+	`, itemID, r.id, r.ruleType, crossing, now)
 	if err != nil {
-		return nil, err
+		return 0, fmt.Errorf("record alert deliveries: %w", err)
 	}
-	emailJobs, err := insertEmailDeliveriesTx(ctx, tx, itemID, itemUUID, ruleID, ruleUUID, ruleType, crossing, now)
-	if err != nil {
-		return nil, err
-	}
-	return append(whJobs, emailJobs...), nil
-}
-
-func insertWebhookDeliveriesTx(ctx context.Context, tx pgx.Tx, itemID int64, itemUUID string, ruleID int64, ruleUUID, ruleType string, crossing int, now time.Time) ([]AlertDeliveryJob, error) {
-	type whRef struct {
-		id       int64
-		kind     string
-		endpoint string
-		secret   string
-	}
-	whRows, err := tx.Query(ctx, `SELECT id, kind, endpoint, signing_secret FROM dw_item_alert_webhooks WHERE item_id = $1`, itemID)
-	if err != nil {
-		return nil, err
-	}
-	var whs []whRef
-	for whRows.Next() {
-		var w whRef
-		if err := whRows.Scan(&w.id, &w.kind, &w.endpoint, &w.secret); err != nil {
-			whRows.Close()
-			return nil, err
-		}
-		whs = append(whs, w)
-	}
-	whRows.Close()
-	jobs := make([]AlertDeliveryJob, 0, len(whs))
-	for _, w := range whs {
-		channel := AlertChannelWebhook
-		if w.kind == AlertDestSlack {
-			channel = AlertChannelSlack
-		}
-		delivUUID := uuid.NewString()
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO dw_item_alert_deliveries (uuid, item_id, rule_id, rule_type, crossing, channel, webhook_id, outcome, attempts, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', 0, $8, $8)
-		`, delivUUID, itemID, ruleID, ruleType, crossing, channel, w.id, now); err != nil {
-			return nil, err
-		}
-		jobs = append(jobs, AlertDeliveryJob{
-			DeliveryUUID:  delivUUID,
-			ItemUUID:      itemUUID,
-			RuleUUID:      ruleUUID,
-			RuleType:      ruleType,
-			Crossing:      crossing,
-			Channel:       channel,
-			Endpoint:      w.endpoint,
-			SigningSecret: w.secret,
-			OccurredAt:    now,
-		})
-	}
-	return jobs, nil
-}
-
-func insertEmailDeliveriesTx(ctx context.Context, tx pgx.Tx, itemID int64, itemUUID string, ruleID int64, ruleUUID, ruleType string, crossing int, now time.Time) ([]AlertDeliveryJob, error) {
-	rows, err := tx.Query(ctx, `SELECT email FROM dw_item_alert_subscriptions WHERE item_id = $1`, itemID)
-	if err != nil {
-		return nil, err
-	}
-	var emails []string
-	for rows.Next() {
-		var email string
-		if err := rows.Scan(&email); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		emails = append(emails, email)
-	}
-	rows.Close()
-	jobs := make([]AlertDeliveryJob, 0, len(emails))
-	for _, email := range emails {
-		delivUUID := uuid.NewString()
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO dw_item_alert_deliveries (uuid, item_id, rule_id, rule_type, crossing, channel, webhook_id, outcome, attempts, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, 'email', NULL, 'pending', 0, $6, $6)
-		`, delivUUID, itemID, ruleID, ruleType, crossing, now); err != nil {
-			return nil, err
-		}
-		jobs = append(jobs, AlertDeliveryJob{
-			DeliveryUUID:   delivUUID,
-			ItemUUID:       itemUUID,
-			RuleUUID:       ruleUUID,
-			RuleType:       ruleType,
-			Crossing:       crossing,
-			Channel:        AlertChannelEmail,
-			RecipientEmail: email,
-			OccurredAt:     now,
-		})
-	}
-	return jobs, nil
+	return int(tag.RowsAffected()), nil
 }

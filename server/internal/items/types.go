@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/haakco/done-when-app/server/internal/forecast"
 )
 
 // Item kinds stored in dw_items.kind.
@@ -67,12 +69,10 @@ const (
 	CodeCollectionFull      = "app_item_collection_full"
 	CodeNotCollectable      = "app_item_not_collectable"
 	CodeInvalid             = "app_item_invalid"
-	CodeForecastMissing     = "app_forecast_missing"
 	CodeClaimed             = "app_item_claimed"
 	CodeUserRefused         = "app_user_refused"
 	CodeUserCheckUnavail    = "app_user_check_unavailable"
 	CodeSignInRequired      = "app_sign_in_required"
-	CodeModelRunMissing     = "app_model_run_missing"
 	CodeModelRunInvalid     = "uncertainty_model_run_invalid"
 	CodeAlertNotFound       = "app_alert_not_found"
 	CodeAlertLimit          = "app_alert_limit"
@@ -88,6 +88,7 @@ const (
 	DefaultIdleExpirySeconds = 7 * 24 * 60 * 60
 	MinIdleExpirySeconds     = 60
 	MaxIdleExpirySeconds     = 365 * 24 * 60 * 60
+	MaxStaleDays             = MaxIdleExpirySeconds/86400 - 1 // An idle item must outlive its stale alert by a day.
 	MaxMeasurementsPerBatch  = 1000
 	MaxForecastObservations  = 10000
 	DefaultRetainRunsPerItem = 50
@@ -99,7 +100,7 @@ const (
 	MaxAlertDeliveriesList   = 100
 	DefaultPageLimit         = 200
 	MaxPageLimit             = 1000
-	MaxMeasurementAbsValue   = 1e12
+	MaxMeasurementAbsValue   = forecast.MaxAbsValue
 )
 
 // UserTokenHeader carries the signed-in user's access token beside a link token.
@@ -131,15 +132,18 @@ var (
 	ErrUserUnavailable = errors.New("items: user verifier unavailable")
 )
 
-// AccountIdentity describes a signed-in user principal.
+// AccountIdentity describes a signed-in user principal and the access token that proved it.
 type AccountIdentity struct {
-	PrincipalID   string
-	Email         string
-	EmailVerified bool
+	PrincipalID string
+	AccessToken string
 }
 
 // AccountVerifier validates an account access token.
 type AccountVerifier func(ctx context.Context, token string) (AccountIdentity, error)
+
+// VerifiedEmailLookup returns the verified email address of a signed-in account, or "" when it has none.
+// It returns ErrUserRefused or ErrUserUnavailable when the identity provider cannot answer.
+type VerifiedEmailLookup func(ctx context.Context, account AccountIdentity) (string, error)
 
 // ContextAccountExtractor reads an already-authenticated account from request context.
 type ContextAccountExtractor func(ctx context.Context) (AccountIdentity, bool)

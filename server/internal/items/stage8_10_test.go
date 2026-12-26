@@ -2,17 +2,12 @@ package items_test
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -23,7 +18,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/haakco/done-when-app/server/internal/auth"
 	"github.com/haakco/done-when-app/server/internal/items"
 )
 
@@ -52,6 +46,10 @@ func TestF48_WebhookSSRFDefenseUnit(t *testing.T) {
 			"https://[::ffff:127.0.0.1]/hook",
 			"https://[::ffff:169.254.169.254]/hook",
 			"https://[::ffff:10.0.0.1]/hook",
+			"https://[64:ff9b::7f00:1]/hook",
+			"https://[64:ff9b:1::a9fe:a9fe]/hook",
+			"https://[2002:7f00:1::1]/hook",
+			"https://[2001::1]/hook",
 			"https://user:pass@93.184.216.34/hook",
 		}
 		for _, raw := range blocked {
@@ -362,8 +360,8 @@ func TestF55_SecondCounterRunIsolatesHistoryResetsCompletionAndPoolsPace(t *test
 		t.Fatalf("expected target state reset to active on run 2, got %q", readAfterRun2.MeasurementProject.Target.State)
 	}
 	// Latest forecast for brand-new Run 2 must NOT return stale Run 1 completed forecast!
-	if latest := doReq(t, h, http.MethodGet, "/api/v1/app/forecast/latest", nil, auth); latest.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 for latest forecast on empty run 2, got %d %s", latest.Code, latest.Body.String())
+	if latest := doReq(t, h, http.MethodGet, "/api/v1/app/forecast/latest", nil, auth); latest.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for latest forecast on empty run 2, got %d %s", latest.Code, latest.Body.String())
 	}
 
 	// Add Run 2 measurements after 55-day gap: Mar 1..3 -> 0, 5, 10 (5/day).
@@ -425,7 +423,7 @@ func TestF56_PlanForecastOverdueUnfinishedAndNeverFraction(t *testing.T) {
 	h := items.NewHandler(svc, items.HandlerConfig{
 		VerifyAccount: func(_ context.Context, tok string) (items.AccountIdentity, error) {
 			if tok == "acct-a" {
-				return items.AccountIdentity{PrincipalID: "user-a", Email: "a@example.com", EmailVerified: true}, nil
+				return items.AccountIdentity{PrincipalID: "user-a"}, nil
 			}
 			return items.AccountIdentity{}, items.ErrUserRefused
 		},
@@ -777,7 +775,7 @@ func TestF60_ExpiredPlanPartReportedMissingAndCacheClockInvariant(t *testing.T) 
 	h := items.NewHandler(svc, items.HandlerConfig{
 		VerifyAccount: func(_ context.Context, tok string) (items.AccountIdentity, error) {
 			if tok == "acct-a" {
-				return items.AccountIdentity{PrincipalID: "user-a", Email: "a@example.com", EmailVerified: true}, nil
+				return items.AccountIdentity{PrincipalID: "user-a"}, nil
 			}
 			return items.AccountIdentity{}, items.ErrUserRefused
 		},
@@ -899,10 +897,10 @@ func TestF61_LatestForecastOrderExtremeValuesAndDeleteMeasurement(t *testing.T) 
 
 	// 3. Extreme measurement value returns 400 (never 500!).
 	extRec := doReq(t, h, http.MethodPost, "/api/v1/app/item/measurements", items.MeasurementBulkRequest{
-		Rows: []items.MeasurementRowRequest{{ObservedAt: "2026-12-05T00:00:00Z", Value: 1e15}},
+		Rows: []items.MeasurementRowRequest{{ObservedAt: "2026-12-05T00:00:00Z", Value: 1.1e15}},
 	}, authOwner)
 	if extRec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for extreme value 1e15, got %d %s", extRec.Code, extRec.Body.String())
+		t.Fatalf("expected 400 for extreme value 1.1e15, got %d %s", extRec.Code, extRec.Body.String())
 	}
 
 	// 4. Delete measurement: share link gets 403, owner gets 204 and latest forecast refreshes!
@@ -924,44 +922,38 @@ func TestF61_LatestForecastOrderExtremeValuesAndDeleteMeasurement(t *testing.T) 
 func TestF62_AsyncAlertWorkerAndTargetReachedReopenComplete(t *testing.T) {
 	env := setupTestEnv(t)
 	var hits atomic.Int32
-	slowWebhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		time.Sleep(350 * time.Millisecond)
+	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer slowWebhook.Close()
+	defer webhook.Close()
 
 	env.store.AllowInsecureWebhooksForTest(true)
-	dispatcher := items.NewHTTPAlertDispatcherForTest(slowWebhook.Client(), nil, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	dispatcher := items.NewHTTPAlertDispatcherForTest(webhook.Client(), nil, slog.New(slog.NewJSONHandler(io.Discard, nil)))
 	svc := items.NewService(env.store, fakeForecaster{}, fakeModelCalc{}, env.svc.Now)
 	svc.SetAlertDispatcher(dispatcher)
-	t.Cleanup(func() {
-		_ = svc.DrainAlerts(context.Background())
-	})
 	h := items.NewHandler(svc, items.HandlerConfig{})
 
 	c := createCounter(t, h, "Async Alerts Counter", 10, 3600*24*30, "")
 	auth := map[string]string{"Authorization": "Bearer " + c.OwnerToken}
-	if r := doReq(t, h, http.MethodPost, "/api/v1/app/item/alerts/webhooks", items.CreateWebhookRequest{Endpoint: slowWebhook.URL}, auth); r.Code != http.StatusCreated {
+	if r := doReq(t, h, http.MethodPost, "/api/v1/app/item/alerts/webhooks", items.CreateWebhookRequest{Endpoint: webhook.URL}, auth); r.Code != http.StatusCreated {
 		t.Fatalf("add webhook: %d %s", r.Code, r.Body.String())
 	}
 	if r := doReq(t, h, http.MethodPost, "/api/v1/app/item/alerts/rules", items.AlertRuleSpecDTO{Type: items.AlertRuleTargetReached}, auth); r.Code != http.StatusCreated {
 		t.Fatalf("add rule: %d %s", r.Code, r.Body.String())
 	}
 
-	// Saving measurement reaching target MUST return quickly (async worker, not blocked 350ms!).
-	start := time.Now()
+	// The save records the delivery; sending happens outside the request.
 	if r := doReq(t, h, http.MethodPost, "/api/v1/app/item/measurements", items.MeasurementBulkRequest{
 		Rows: []items.MeasurementRowRequest{{ObservedAt: "2026-12-20T00:00:00Z", Value: 10}},
 	}, auth); r.Code != http.StatusOK {
 		t.Fatalf("reach target: %d %s", r.Code, r.Body.String())
 	}
-	elapsed := time.Since(start)
-	if elapsed >= 250*time.Millisecond {
-		t.Fatalf("HTTP save blocked on webhook delivery (%v >= 250ms)", elapsed)
+	if hits.Load() != 0 {
+		t.Fatal("webhook was called inside the HTTP save")
 	}
 
-	if err := svc.DrainAlerts(t.Context()); err != nil {
+	if _, err := svc.DeliverDueAlerts(t.Context()); err != nil {
 		t.Fatalf("drain alerts 1: %v", err)
 	}
 	if hits.Load() != 1 {
@@ -977,7 +969,7 @@ func TestF62_AsyncAlertWorkerAndTargetReachedReopenComplete(t *testing.T) {
 	}, auth); r.Code != http.StatusOK {
 		t.Fatalf("complete: %d %s", r.Code, r.Body.String())
 	}
-	if err := svc.DrainAlerts(t.Context()); err != nil {
+	if _, err := svc.DeliverDueAlerts(t.Context()); err != nil {
 		t.Fatalf("drain alerts 2: %v", err)
 	}
 	if hits.Load() != 2 {
@@ -991,149 +983,20 @@ func TestF62_AsyncAlertWorkerAndTargetReachedReopenComplete(t *testing.T) {
 	}
 }
 
-func TestF63_VerifiedEmailExtractedFromRealSignedJWT(t *testing.T) {
-	env := setupTestEnv(t)
-
-	// Generate a real RSA keypair and serve its JWKS from httptest.NewServer.
-	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("generate rsa key: %v", err)
-	}
-	kid := "test-key-1"
-	jwksBody, _ := json.Marshal(map[string]any{
-		"keys": []map[string]any{{
-			"kty": "RSA",
-			"alg": "RS256",
-			"use": "sig",
-			"kid": kid,
-			"n":   base64.RawURLEncoding.EncodeToString(privKey.PublicKey.N.Bytes()),
-			"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(privKey.PublicKey.E)).Bytes()),
-		}},
-	})
-	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(jwksBody)
-	}))
-	defer jwksSrv.Close()
-
-	issuer := "https://auth.test.local"
-	verifier, err := auth.NewMultiAudienceVerifier(auth.VerifierConfig{
-		Issuer:        issuer,
-		EnvironmentID: "env-1",
-		Audiences:     []string{"app"},
-		JWKSURL:       jwksSrv.URL,
-		HTTPClient:    jwksSrv.Client(),
-	})
-	if err != nil {
-		t.Fatalf("build verifier: %v", err)
-	}
-
-	// Wire VerifyAccount IDENTICALLY to cmd/server/items_adapters.go (only PrincipalID returned!).
-	var emailSent atomic.Int32
-	svc := items.NewService(env.store, fakeForecaster{}, fakeModelCalc{}, env.svc.Now)
-	svc.SetAlertDispatcher(items.NewHTTPAlertDispatcher(nil, func(_ context.Context, _ items.AlertDeliveryJob) error {
-		emailSent.Add(1)
-		return nil
-	}, slog.New(slog.NewJSONHandler(io.Discard, nil))))
-
-	h := items.NewHandler(svc, items.HandlerConfig{
-		VerifyAccount: func(ctx context.Context, token string) (items.AccountIdentity, error) {
-			owner, _, err := verifier.Verify(ctx, token)
-			if err != nil {
-				return items.AccountIdentity{}, items.ErrUserRefused
-			}
-			return items.AccountIdentity{PrincipalID: owner.ID}, nil
-		},
-	})
-
-	signJWT := func(claims map[string]any) string {
-		hdr, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": kid})
-		pl, _ := json.Marshal(claims)
-		signingInput := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pl)
-		sum := sha256.Sum256([]byte(signingInput))
-		sig, err := rsa.SignPKCS1v15(rand.Reader, privKey, 0x05 /* crypto.SHA256 */, sum[:])
-		if err != nil {
-			t.Fatalf("sign jwt: %v", err)
-		}
-		return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
-	}
-
-	nowSec := time.Now().UTC().Unix()
-	makeCustdClaims := func(sub string, topEmail string, topVerified bool, extEmail string, extVerified bool) map[string]any {
-		ext := map[string]any{
-			"environment_id":           "env-1",
-			"organisation_id":          "org-1",
-			"principal_kind":           "application",
-			"application_principal_id": sub,
-			"token_purpose":            "application_access",
-			"groups":                   []string{"custd-group-env-1-app"},
-		}
-		if extEmail != "" {
-			ext["email"] = extEmail
-			ext["email_verified"] = extVerified
-		}
-		claims := map[string]any{
-			"iss": issuer,
-			"sub": sub,
-			"aud": "app",
-			"iat": nowSec - 10,
-			"exp": nowSec + 300,
-			"ext": ext,
-		}
-		if topEmail != "" {
-			claims["email"] = topEmail
-			claims["email_verified"] = topVerified
-		}
-		return claims
-	}
-
-	verifiedTopTok := signJWT(makeCustdClaims("user-verified-top", "alice@example.com", true, "", false))
-	verifiedExtTok := signJWT(makeCustdClaims("user-verified-ext", "", false, "carol@example.com", true))
-	unverifiedTok := signJWT(makeCustdClaims("user-unverified", "bob@example.com", false, "", false))
-
-	c := createCounter(t, h, "Email Alert Counter", 10, 3600, "")
-
-	// Verified email in top-level JWT claims -> 201 Created!
-	subOK := doReq(t, h, http.MethodPost, "/api/v1/app/item/alerts/subscription", nil, map[string]string{
-		"Authorization":       "Bearer " + c.OwnerToken,
-		items.UserTokenHeader: verifiedTopTok,
-	})
-	if subOK.Code != http.StatusCreated {
-		t.Fatalf("expected 201 subscribing with verified top-level JWT email, got %d %s", subOK.Code, subOK.Body.String())
-	}
-
-	// Verified email in Custd Hydra nested ext claims -> 201 Created!
-	subExtOK := doReq(t, h, http.MethodPost, "/api/v1/app/item/alerts/subscription", nil, map[string]string{
-		"Authorization":       "Bearer " + c.OwnerToken,
-		items.UserTokenHeader: verifiedExtTok,
-	})
-	if subExtOK.Code != http.StatusCreated {
-		t.Fatalf("expected 201 subscribing with verified ext JWT email, got %d %s", subExtOK.Code, subExtOK.Body.String())
-	}
-
-	// Unverified email JWT -> 422 app_alert_no_verified_email!
-	subUnverified := doReq(t, h, http.MethodPost, "/api/v1/app/item/alerts/subscription", nil, map[string]string{
-		"Authorization":       "Bearer " + c.OwnerToken,
-		items.UserTokenHeader: unverifiedTok,
-	})
-	if subUnverified.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("expected 422 for unverified email JWT, got %d %s", subUnverified.Code, subUnverified.Body.String())
-	}
-
-	// Tampered signature JWT -> 401!
-	tampered := verifiedTopTok[:len(verifiedTopTok)-4] + "AAAA"
-	subTampered := doReq(t, h, http.MethodPost, "/api/v1/app/item/alerts/subscription", nil, map[string]string{
-		"Authorization":       "Bearer " + c.OwnerToken,
-		items.UserTokenHeader: tampered,
-	})
-	if subTampered.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for tampered JWT, got %d %s", subTampered.Code, subTampered.Body.String())
-	}
-}
-
 func TestF64_EstimateStaleRuleVsIdleExpiry(t *testing.T) {
 	env := setupTestEnv(t)
 	h := env.handler
+
+	// An item lives at most 365 days without activity, so 364 is the last day a rule can still fire.
+	for days, want := range map[int]int{items.MaxStaleDays: http.StatusCreated, items.MaxStaleDays + 1: http.StatusBadRequest} {
+		c := createCounter(t, h, "Longest stale rule", 10, 7*24*60*60, "")
+		r := doReq(t, h, http.MethodPost, "/api/v1/app/item/alerts/rules", items.AlertRuleSpecDTO{
+			Type: items.AlertRuleEstimateStale, StaleDays: &days,
+		}, map[string]string{"Authorization": "Bearer " + c.OwnerToken})
+		if r.Code != want || (want == http.StatusBadRequest && !strings.Contains(r.Body.String(), "between 1 and 364")) {
+			t.Fatalf("%d-day rule = %d %s, want %d", days, r.Code, r.Body.String(), want)
+		}
+	}
 
 	// Create counter with default 7-day idle expiry.
 	sevenDays := 7 * 24 * 60 * 60

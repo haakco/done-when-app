@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -18,7 +19,7 @@ type querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// NoteConflictError reports that a note write used a stale revision (<= stored revision)
+// NoteConflictError reports that a note write was not based on the stored revision
 // and carries the authoritative current note.
 type NoteConflictError struct {
 	Current   model.RunNote
@@ -33,7 +34,7 @@ func (e *NoteConflictError) Unwrap() error {
 	return model.ErrConflict
 }
 
-// RollCallConflictError reports that a roll-call write used a stale revision (<= stored revision)
+// RollCallConflictError reports that a roll-call write was not based on the stored revision
 // and carries the authoritative current roll call.
 type RollCallConflictError struct {
 	Current   model.RunRollCall
@@ -214,8 +215,10 @@ func loadEventByID(ctx context.Context, tx pgx.Tx, id string) (model.TimingEvent
 	return ev, nil
 }
 
-// UpsertNote saves a note only when params.Revision strictly exceeds the stored revision.
-// Stale revisions return *NoteConflictError with the authoritative current note.
+// UpsertNote saves a note when params.BaseRevision is the stored revision, and assigns the next one.
+// Resending what is already stored returns the stored note; any other base returns *NoteConflictError
+// with the authoritative current note. A finished run still accepts notes, so a device that was
+// offline when someone else finished does not lose what it wrote.
 func (s *Store) UpsertNote(ctx context.Context, owner model.Owner, params service.UpsertNoteParams) (model.RunNote, int64, error) {
 	if err := s.prepareLinkOwnerWrite(ctx, owner); err != nil {
 		return model.RunNote{}, 0, err
@@ -229,7 +232,7 @@ func (s *Store) UpsertNote(ctx context.Context, owner model.Owner, params servic
 	if err := lockActiveLinkOwnerForWriteTx(ctx, tx, owner); err != nil {
 		return model.RunNote{}, 0, err
 	}
-	changeSeq, err := lockOpenRun(ctx, tx, owner, params.RunID)
+	changeSeq, _, err := lockRun(ctx, tx, owner, params.RunID)
 	if err != nil {
 		return model.RunNote{}, 0, err
 	}
@@ -254,42 +257,22 @@ func (s *Store) UpsertNote(ctx context.Context, owner model.Owner, params servic
 }
 
 func upsertNoteTx(ctx context.Context, tx pgx.Tx, params service.UpsertNoteParams) (model.RunNote, bool, error) {
-	var existing model.RunNote
-	err := tx.QueryRow(ctx, `
-		SELECT id, run_id, path, kind, body, revision, created_at, updated_at
-		FROM meeting_run_notes
-		WHERE run_id = $1 AND id = $2
-		FOR UPDATE`,
-		params.RunID, params.ID,
-	).Scan(&existing.ID, &existing.RunID, &existing.Path, &existing.Kind, &existing.Body, &existing.Revision, &existing.CreatedAt, &existing.UpdatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return insertNoteTx(ctx, tx, params)
-	}
+	existing, found, err := loadNoteForUpdate(ctx, tx, params.RunID, params.ID)
 	if err != nil {
-		return model.RunNote{}, false, fmt.Errorf("store: lock note: %w", err)
+		return model.RunNote{}, false, err
 	}
-	if params.Revision <= existing.Revision {
-		return existing, false, &NoteConflictError{Current: existing}
+	if found {
+		if sameNoteContent(existing, params) {
+			return existing, false, nil
+		}
+		if params.BaseRevision != existing.Revision {
+			return existing, false, &NoteConflictError{Current: existing}
+		}
 	}
-	var updated model.RunNote
-	err = tx.QueryRow(ctx, `
-		UPDATE meeting_run_notes
-		SET path = $3, kind = $4, body = $5, revision = $6, updated_at = $7
-		WHERE run_id = $1 AND id = $2
-		RETURNING id, run_id, path, kind, body, revision, created_at, updated_at`,
-		params.RunID, params.ID, params.Path, params.Kind, params.Body, params.Revision, params.Now,
-	).Scan(&updated.ID, &updated.RunID, &updated.Path, &updated.Kind, &updated.Body, &updated.Revision, &updated.CreatedAt, &updated.UpdatedAt)
-	if err != nil {
-		return model.RunNote{}, false, fmt.Errorf("store: update note: %w", err)
-	}
-	return updated, true, nil
-}
-
-func insertNoteTx(ctx context.Context, tx pgx.Tx, params service.UpsertNoteParams) (model.RunNote, bool, error) {
 	var note model.RunNote
-	err := tx.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO meeting_run_notes (id, run_id, path, kind, body, revision, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
 		ON CONFLICT (run_id, id)
 		DO UPDATE SET
 			path = EXCLUDED.path,
@@ -297,31 +280,42 @@ func insertNoteTx(ctx context.Context, tx pgx.Tx, params service.UpsertNoteParam
 			body = EXCLUDED.body,
 			revision = EXCLUDED.revision,
 			updated_at = EXCLUDED.updated_at
-		WHERE EXCLUDED.revision > meeting_run_notes.revision
 		RETURNING id, run_id, path, kind, body, revision, created_at, updated_at`,
-		params.ID, params.RunID, params.Path, params.Kind, params.Body, params.Revision, params.Now, params.Now,
+		params.ID, params.RunID, params.Path, params.Kind, params.Body, existing.Revision+1, params.Now,
 	).Scan(&note.ID, &note.RunID, &note.Path, &note.Kind, &note.Body, &note.Revision, &note.CreatedAt, &note.UpdatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		var existing model.RunNote
-		loadErr := tx.QueryRow(ctx, `
-			SELECT id, run_id, path, kind, body, revision, created_at, updated_at
-			FROM meeting_run_notes
-			WHERE run_id = $1 AND id = $2`,
-			params.RunID, params.ID,
-		).Scan(&existing.ID, &existing.RunID, &existing.Path, &existing.Kind, &existing.Body, &existing.Revision, &existing.CreatedAt, &existing.UpdatedAt)
-		if loadErr != nil {
-			return model.RunNote{}, false, fmt.Errorf("store: reload conflicting note: %w", loadErr)
-		}
-		return existing, false, &NoteConflictError{Current: existing}
-	}
 	if err != nil {
-		return model.RunNote{}, false, fmt.Errorf("store: insert note: %w", err)
+		return model.RunNote{}, false, fmt.Errorf("store: save note: %w", err)
 	}
 	return note, true, nil
 }
 
-// UpsertRollCall saves roll call data only when params.Revision strictly exceeds the stored revision.
-// Stale revisions return *RollCallConflictError with the authoritative current roll call.
+func loadNoteForUpdate(ctx context.Context, tx pgx.Tx, runID, noteID string) (model.RunNote, bool, error) {
+	var note model.RunNote
+	err := tx.QueryRow(ctx, `
+		SELECT id, run_id, path, kind, body, revision, created_at, updated_at
+		FROM meeting_run_notes
+		WHERE run_id = $1 AND id = $2
+		FOR UPDATE`,
+		runID, noteID,
+	).Scan(&note.ID, &note.RunID, &note.Path, &note.Kind, &note.Body, &note.Revision, &note.CreatedAt, &note.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.RunNote{}, false, nil
+	}
+	if err != nil {
+		return model.RunNote{}, false, fmt.Errorf("store: lock note: %w", err)
+	}
+	return note, true, nil
+}
+
+func sameNoteContent(existing model.RunNote, params service.UpsertNoteParams) bool {
+	samePath := existing.Path == params.Path ||
+		(existing.Path != nil && params.Path != nil && *existing.Path == *params.Path)
+	return samePath && existing.Kind == params.Kind && existing.Body == params.Body
+}
+
+// UpsertRollCall saves roll call data when params.BaseRevision is the stored revision, and assigns the
+// next one. Resending what is already stored returns the stored roll call; any other base returns
+// *RollCallConflictError with the authoritative current roll call.
 func (s *Store) UpsertRollCall(ctx context.Context, owner model.Owner, params service.UpsertRollCallParams) (model.RunRollCall, int64, error) {
 	if err := s.prepareLinkOwnerWrite(ctx, owner); err != nil {
 		return model.RunRollCall{}, 0, err
@@ -364,9 +358,15 @@ func upsertRollCallTx(ctx context.Context, tx pgx.Tx, params service.UpsertRollC
 	if err != nil {
 		return model.RunRollCall{}, false, err
 	}
-	if found && params.Revision <= existing.Revision {
-		return existing, false, &RollCallConflictError{Current: existing}
+	if found {
+		if sameRollCall(existing.Data, params.Data) {
+			return existing, false, nil
+		}
+		if params.BaseRevision != existing.Revision {
+			return existing, false, &RollCallConflictError{Current: existing}
+		}
 	}
+	nextRevision := existing.Revision + 1
 	raw, err := json.Marshal(params.Data)
 	if err != nil {
 		return model.RunRollCall{}, false, fmt.Errorf("store: marshal roll call: %w", err)
@@ -376,7 +376,7 @@ func upsertRollCallTx(ctx context.Context, tx pgx.Tx, params service.UpsertRollC
 		VALUES ($1, $2, $3, $4)
 		ON CONFLICT (run_id)
 		DO UPDATE SET data = EXCLUDED.data, revision = EXCLUDED.revision, updated_at = EXCLUDED.updated_at`,
-		params.RunID, raw, params.Revision, params.Now,
+		params.RunID, raw, nextRevision, params.Now,
 	)
 	if err != nil {
 		return model.RunRollCall{}, false, fmt.Errorf("store: upsert roll call: %w", err)
@@ -384,9 +384,13 @@ func upsertRollCallTx(ctx context.Context, tx pgx.Tx, params service.UpsertRollC
 	return model.RunRollCall{
 		RunID:     params.RunID,
 		Data:      params.Data,
-		Revision:  params.Revision,
+		Revision:  nextRevision,
 		UpdatedAt: params.Now,
 	}, true, nil
+}
+
+func sameRollCall(a, b model.RollCallData) bool {
+	return slices.Equal(a.Original, b.Original) && slices.Equal(a.Present, b.Present) && slices.Equal(a.Additional, b.Additional)
 }
 
 func loadRollCallForUpdate(ctx context.Context, tx pgx.Tx, runID string) (model.RunRollCall, bool, error) {

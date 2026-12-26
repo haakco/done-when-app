@@ -454,6 +454,9 @@ func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind strin
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockItemTx(ctx, tx, itemID); err != nil {
+		return err
+	}
 	if req.IdleExpirySeconds != nil {
 		var maxStaleDays int
 		if err := tx.QueryRow(ctx, `
@@ -464,11 +467,7 @@ func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind strin
 			return fmt.Errorf("check stale alert window: %w", err)
 		}
 		if maxStaleDays > 0 {
-			minExpiry := min(MaxIdleExpirySeconds, maxStaleDays*86400+1)
-			if maxStaleDays >= 365 {
-				minExpiry = MaxIdleExpirySeconds
-			}
-			if *req.IdleExpirySeconds < minExpiry {
+			if *req.IdleExpirySeconds <= maxStaleDays*86400 {
 				return newProblem(400, CodeInvalid, "Invalid idleExpirySeconds",
 					fmt.Sprintf("idleExpirySeconds cannot be shorter than the %d-day estimate_stale alert window.", maxStaleDays))
 			}
@@ -711,6 +710,20 @@ func (s *Store) touchItem(ctx context.Context, itemID int64, now time.Time) erro
 		WHERE id = $1
 	`, itemID, now)
 	return err
+}
+
+// lockItemTx serializes changes to one item. Taking it before any child row keeps the lock order the
+// same everywhere, so concurrent saves queue instead of deadlocking.
+func lockItemTx(ctx context.Context, tx pgx.Tx, itemID int64) error {
+	var id int64
+	err := tx.QueryRow(ctx, `SELECT id FROM dw_items WHERE id = $1 FOR NO KEY UPDATE`, itemID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return newProblem(404, CodeNotFound, "Not found", "This item is not available or has expired.")
+	}
+	if err != nil {
+		return fmt.Errorf("lock item: %w", err)
+	}
+	return nil
 }
 
 func touchItemTx(ctx context.Context, tx pgx.Tx, itemID int64, now time.Time) error {

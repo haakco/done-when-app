@@ -124,6 +124,8 @@ func TestUnifiedMiddlewareNeverLogsShareTokens(t *testing.T) {
 		{http.MethodGet, "/meet/share/secret-meet-tok-444444444444", "secret-meet-tok-444444444444"},
 		{http.MethodGet, "/c/secret-counter-tok-555555555555", "secret-counter-tok-555555555555"},
 		{http.MethodGet, "/edit/secret-edit-tok-666666666666", "secret-edit-tok-666666666666"},
+		{http.MethodGet, "/API/v1/share/secret-case-tok-888888888888", "secret-case-tok-888888888888"},
+		{http.MethodGet, "/C/secret-case-tok-999999999999", "secret-case-tok-999999999999"},
 	}
 	for _, tc := range secrets {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
