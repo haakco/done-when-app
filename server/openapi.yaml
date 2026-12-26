@@ -749,6 +749,10 @@ paths:
   /api/v1/app/item/measurements:
     get:
       summary: List paginated measurements for a counter item
+      description: >-
+        Oldest first. Pass `nextCursor` as `after` until it is absent to reach every row; deleting rows between pages
+        is safe. Without `run` the pages cover the current run and rows without a run. Read earlier runs one at a time
+        with `run`, using the ids from `/api/v1/app/item/runs`.
       tags: [App Measurements]
       security:
         - bearerAuth: []
@@ -797,6 +801,8 @@ paths:
   /api/v1/app/item/measurements/{observationUuid}:
     delete:
       summary: Delete a single measurement observation from a counter item
+      description: >-
+        Reopens a completed counter whose remaining readings no longer reach the target.
       tags: [App Measurements]
       security:
         - bearerAuth: []
@@ -816,6 +822,8 @@ paths:
   /api/v1/app/item/measurements/csv:
     post:
       summary: Bulk import measurements from two-column CSV text
+      description: >-
+        Quote a value that contains a comma, such as `"1,200"`. A row with anything after the second column is rejected.
       tags: [App Measurements]
       security:
         - bearerAuth: []
@@ -910,6 +918,12 @@ paths:
           $ref: "#/components/responses/AppProblemBadRequest"
         "403":
           $ref: "#/components/responses/AppProblemForbidden"
+        "422":
+          description: The item already keeps the maximum of 1000 estimates
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/AppProblemResponse"
   /api/v1/app/item/complete:
     post:
       summary: Mark a measurement project or counter completed at a timestamp

@@ -486,9 +486,7 @@ func (w *alertWorker) enqueue(jobs []AlertDeliveryJob, now time.Time, batchWG *s
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
-		for _, job := range jobs {
-			w.markDropped(job, now, "worker_closed")
-		}
+		w.logPostponed(len(jobs), "worker_closed")
 		return
 	}
 	w.ensureStartedLocked()
@@ -507,7 +505,7 @@ func (w *alertWorker) enqueue(jobs []AlertDeliveryJob, now time.Time, batchWG *s
 			if batchWG != nil {
 				batchWG.Done()
 			}
-			w.markDropped(job, now, "queue_full")
+			w.logPostponed(1, "queue_full")
 		}
 	}
 }
@@ -587,15 +585,9 @@ func (w *alertWorker) processOne(item alertQueueItem) {
 	}
 }
 
-func (w *alertWorker) markDropped(job AlertDeliveryJob, now time.Time, reason string) {
-	w.svc.logger.Warn("alert_delivery_dropped",
-		"delivery_uuid", job.DeliveryUUID,
-		"item_uuid", job.ItemUUID,
-		"reason", reason,
-	)
-	updateCtx, cancel := context.WithTimeout(context.Background(), defaultAlertDispatchTimeout)
-	defer cancel()
-	_ = w.svc.store.UpdateAlertDeliveryOutcome(updateCtx, job.DeliveryUUID, AlertOutcomeFailed, 0, reason, now)
+// logPostponed records deliveries that stay pending until the maintenance job claims them.
+func (w *alertWorker) logPostponed(count int, reason string) {
+	w.svc.logger.Warn("alert_delivery_postponed", "count", count, "reason", reason)
 }
 
 func isRetryableAlertFailure(res AlertDispatchResult) bool {

@@ -109,6 +109,9 @@ func (s *Store) AddAlertRule(ctx context.Context, itemID int64, spec AlertRuleSp
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockItemTx(ctx, tx, itemID); err != nil {
+		return AlertRuleDTO{}, err
+	}
 	var count int
 	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM dw_item_alert_rules WHERE item_id = $1`, itemID).Scan(&count); err != nil {
 		return AlertRuleDTO{}, fmt.Errorf("count alert rules: %w", err)
@@ -331,12 +334,19 @@ type AlertEvent struct {
 // EvaluateAlerts checks itemID's alert rules against ev, bumps crossings on rising edges,
 // records pending delivery rows, and returns the delivery jobs ready for dispatch.
 func (s *Store) EvaluateAlerts(ctx context.Context, itemID int64, ev AlertEvent, now time.Time) ([]AlertDeliveryJob, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin evaluate alerts: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	var jobs []AlertDeliveryJob
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		if err := lockItemTx(ctx, tx, itemID); err != nil {
+			return err
+		}
+		var err error
+		jobs, err = evaluateAlertsTx(ctx, tx, itemID, ev, now)
+		return err
+	})
+	return jobs, err
+}
 
+func evaluateAlertsTx(ctx context.Context, tx pgx.Tx, itemID int64, ev AlertEvent, now time.Time) ([]AlertDeliveryJob, error) {
 	var itemUUID string
 	if err := tx.QueryRow(ctx, `SELECT uuid::text FROM dw_items WHERE id = $1`, itemID).Scan(&itemUUID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -356,8 +366,58 @@ func (s *Store) EvaluateAlerts(ctx context.Context, itemID int64, ev AlertEvent,
 		}
 		jobs = append(jobs, ruleJobs...)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit evaluate alerts: %w", err)
+	return jobs, nil
+}
+
+const (
+	// pendingAlertLease is longer than a full queue needs to drain, so a delivery still in flight is not sent twice.
+	pendingAlertLease = 10 * time.Minute
+	// pendingAlertMaxAge stops an old alert from arriving long after it mattered.
+	pendingAlertMaxAge = 24 * time.Hour
+	pendingAlertBatch  = 100
+)
+
+// ClaimPendingDeliveries returns deliveries that a stopped process or a full queue left unsent. Claiming renews
+// their lease, so two servers never send the same one. Those too old or without a recipient are closed as failed.
+func (s *Store) ClaimPendingDeliveries(ctx context.Context, now time.Time) ([]AlertDeliveryJob, error) {
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE dw_item_alert_deliveries
+		SET outcome = 'failed', last_error_class = 'not_sent', updated_at = $1
+		WHERE outcome = 'pending' AND updated_at < $2
+		  AND (created_at < $3 OR (channel = 'email' AND subscription_id IS NULL))
+	`, now, now.Add(-pendingAlertLease), now.Add(-pendingAlertMaxAge)); err != nil {
+		return nil, fmt.Errorf("close undeliverable alerts: %w", err)
+	}
+	rows, err := s.pool.Query(ctx, `
+		WITH claimed AS (
+			UPDATE dw_item_alert_deliveries SET updated_at = $1
+			WHERE id IN (
+				SELECT id FROM dw_item_alert_deliveries
+				WHERE outcome = 'pending' AND updated_at < $2
+				ORDER BY updated_at ASC LIMIT $3
+				FOR UPDATE SKIP LOCKED
+			)
+			RETURNING *
+		)
+		SELECT d.uuid::text, i.uuid::text, r.uuid::text, d.rule_type, d.crossing, d.channel,
+		       COALESCE(w.endpoint, ''), COALESCE(w.signing_secret, ''), COALESCE(sub.email, ''), d.created_at
+		FROM claimed d
+		JOIN dw_items i ON i.id = d.item_id
+		JOIN dw_item_alert_rules r ON r.id = d.rule_id
+		LEFT JOIN dw_item_alert_webhooks w ON w.id = d.webhook_id
+		LEFT JOIN dw_item_alert_subscriptions sub ON sub.id = d.subscription_id
+	`, now, now.Add(-pendingAlertLease), pendingAlertBatch)
+	if err != nil {
+		return nil, fmt.Errorf("claim pending alerts: %w", err)
+	}
+	jobs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (AlertDeliveryJob, error) {
+		var j AlertDeliveryJob
+		err := row.Scan(&j.DeliveryUUID, &j.ItemUUID, &j.RuleUUID, &j.RuleType, &j.Crossing, &j.Channel,
+			&j.Endpoint, &j.SigningSecret, &j.RecipientEmail, &j.OccurredAt)
+		return j, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("scan pending alerts: %w", err)
 	}
 	return jobs, nil
 }
@@ -582,27 +642,25 @@ func insertWebhookDeliveriesTx(ctx context.Context, tx pgx.Tx, itemID int64, ite
 }
 
 func insertEmailDeliveriesTx(ctx context.Context, tx pgx.Tx, itemID int64, itemUUID string, ruleID int64, ruleUUID, ruleType string, crossing int, now time.Time) ([]AlertDeliveryJob, error) {
-	rows, err := tx.Query(ctx, `SELECT email FROM dw_item_alert_subscriptions WHERE item_id = $1`, itemID)
+	rows, err := tx.Query(ctx, `SELECT id, email FROM dw_item_alert_subscriptions WHERE item_id = $1`, itemID)
 	if err != nil {
 		return nil, err
 	}
-	var emails []string
-	for rows.Next() {
-		var email string
-		if err := rows.Scan(&email); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		emails = append(emails, email)
+	type subscriber struct {
+		ID    int64
+		Email string
 	}
-	rows.Close()
-	jobs := make([]AlertDeliveryJob, 0, len(emails))
-	for _, email := range emails {
+	subscribers, err := pgx.CollectRows(rows, pgx.RowToStructByPos[subscriber])
+	if err != nil {
+		return nil, fmt.Errorf("load alert subscribers: %w", err)
+	}
+	jobs := make([]AlertDeliveryJob, 0, len(subscribers))
+	for _, sub := range subscribers {
 		delivUUID := uuid.NewString()
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO dw_item_alert_deliveries (uuid, item_id, rule_id, rule_type, crossing, channel, webhook_id, outcome, attempts, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, 'email', NULL, 'pending', 0, $6, $6)
-		`, delivUUID, itemID, ruleID, ruleType, crossing, now); err != nil {
+			INSERT INTO dw_item_alert_deliveries (uuid, item_id, rule_id, rule_type, crossing, channel, webhook_id, subscription_id, outcome, attempts, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, 'email', NULL, $6, 'pending', 0, $7, $7)
+		`, delivUUID, itemID, ruleID, ruleType, crossing, sub.ID, now); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, AlertDeliveryJob{
@@ -612,7 +670,7 @@ func insertEmailDeliveriesTx(ctx context.Context, tx pgx.Tx, itemID int64, itemU
 			RuleType:       ruleType,
 			Crossing:       crossing,
 			Channel:        AlertChannelEmail,
-			RecipientEmail: email,
+			RecipientEmail: sub.Email,
 			OccurredAt:     now,
 		})
 	}

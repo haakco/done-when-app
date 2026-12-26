@@ -450,14 +450,23 @@ func (s *Store) ListOwnedItems(ctx context.Context, principalID string, now time
 	return out, rows.Err()
 }
 
-// UpdateItemSettings updates top-level name and/or idleExpirySeconds and optional project settings.
-func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind string, req UpdateSettingsRequest, now time.Time) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin update settings: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
+// UpdateItemSettings updates top-level name and/or idleExpirySeconds and optional project settings,
+// and returns the alerts to send when the change completed the project.
+func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind string, req UpdateSettingsRequest, now time.Time) ([]AlertDeliveryJob, error) {
+	var jobs []AlertDeliveryJob
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		if err := lockItemTx(ctx, tx, itemID); err != nil {
+			return err
+		}
+		var err error
+		jobs, err = updateItemSettingsTx(ctx, tx, itemID, kind, req, now)
+		return err
+	})
+	return jobs, err
+}
 
+func updateItemSettingsTx(ctx context.Context, tx pgx.Tx, itemID int64, kind string, req UpdateSettingsRequest, now time.Time) ([]AlertDeliveryJob, error) {
+	var jobs []AlertDeliveryJob
 	if req.IdleExpirySeconds != nil {
 		var maxStaleDays int
 		if err := tx.QueryRow(ctx, `
@@ -465,7 +474,7 @@ func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind strin
 			FROM dw_item_alert_rules
 			WHERE item_id = $1 AND rule_type = $2
 		`, itemID, AlertRuleEstimateStale).Scan(&maxStaleDays); err != nil {
-			return fmt.Errorf("check stale alert window: %w", err)
+			return nil, fmt.Errorf("check stale alert window: %w", err)
 		}
 		if maxStaleDays > 0 {
 			minExpiry := min(MaxIdleExpirySeconds, maxStaleDays*86400+1)
@@ -473,13 +482,13 @@ func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind strin
 				minExpiry = MaxIdleExpirySeconds
 			}
 			if *req.IdleExpirySeconds < minExpiry {
-				return newProblem(400, CodeInvalid, "Invalid idleExpirySeconds",
+				return nil, newProblem(400, CodeInvalid, "Invalid idleExpirySeconds",
 					fmt.Sprintf("idleExpirySeconds cannot be shorter than the %d-day estimate_stale alert window.", maxStaleDays))
 			}
 		}
 	}
 	if req.Name != nil || req.IdleExpirySeconds != nil {
-		_, err = tx.Exec(ctx, `
+		_, err := tx.Exec(ctx, `
 			UPDATE dw_items
 			SET name = COALESCE($2, name),
 			    idle_expiry_seconds = COALESCE($3, idle_expiry_seconds),
@@ -489,31 +498,32 @@ func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind strin
 			WHERE id = $1
 		`, itemID, req.Name, req.IdleExpirySeconds, now)
 		if err != nil {
-			return fmt.Errorf("update dw_items settings: %w", err)
+			return nil, fmt.Errorf("update dw_items settings: %w", err)
 		}
 		if kind == KindPlan && req.Name != nil {
 			if _, err := tx.Exec(ctx, `UPDATE dw_plans SET name = $2, updated_at = $3 WHERE item_id = $1`, itemID, *req.Name, now); err != nil {
-				return fmt.Errorf("update dw_plans name: %w", err)
+				return nil, fmt.Errorf("update dw_plans name: %w", err)
 			}
 		}
 		if kind == KindUncertaintyModel && req.Name != nil {
 			if _, err := tx.Exec(ctx, `UPDATE dw_uncertainty_models SET name = $2, updated_at = $3 WHERE item_id = $1`, itemID, *req.Name, now); err != nil {
-				return fmt.Errorf("update dw_uncertainty_models name: %w", err)
+				return nil, fmt.Errorf("update dw_uncertainty_models name: %w", err)
 			}
 		}
 	}
 	if req.Project != nil {
 		if kind != KindMeasurementProject {
-			return newProblem(400, CodeWrongKind, "Wrong item kind", "Project settings apply only to measurement projects.")
+			return nil, newProblem(400, CodeWrongKind, "Wrong item kind", "Project settings apply only to measurement projects.")
 		}
-		if err := updateMeasurementProjectTx(ctx, tx, itemID, req.Project, now); err != nil {
-			return err
+		var err error
+		if jobs, err = updateMeasurementProjectTx(ctx, tx, itemID, req.Project, now); err != nil {
+			return nil, err
 		}
 	}
 	if err := touchItemTx(ctx, tx, itemID, now); err != nil {
-		return err
+		return nil, err
 	}
-	return tx.Commit(ctx)
+	return jobs, nil
 }
 
 // AddCollectionEntry appends a link reference to a link_collection item.
@@ -724,7 +734,7 @@ func (s *Store) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
 
 // lockItemTx locks the item row. Every multi-table write takes it first so that writers never deadlock.
 func lockItemTx(ctx context.Context, tx pgx.Tx, itemID int64) error {
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM dw_items WHERE id = $1 FOR UPDATE`, itemID); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM dw_items WHERE id = $1 FOR NO KEY UPDATE`, itemID); err != nil {
 		return fmt.Errorf("lock item: %w", err)
 	}
 	return nil

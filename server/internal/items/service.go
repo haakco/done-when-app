@@ -32,6 +32,7 @@ const (
 	defaultModelCalcPerKeyMax = 2
 	defaultModelCalcTimeout   = 5 * time.Second
 	defaultRetryAfterSeconds  = 2
+	afterCommitTimeout        = 15 * time.Second
 )
 
 // Service enforces Done When item access control, validation, forecasting, model runs, and alerts.
@@ -400,9 +401,11 @@ func (s *Service) UpdateSettings(ctx context.Context, access AccessContext, req 
 		}
 	}
 	now := s.Now()
-	if err := s.store.UpdateItemSettings(ctx, access.ItemID, access.Kind, req, now); err != nil {
+	jobs, err := s.store.UpdateItemSettings(ctx, access.ItemID, access.Kind, req, now)
+	if err != nil {
 		return ItemReadDTO{}, err
 	}
+	s.dispatchAlerts(jobs, now)
 	if access.Kind == KindMeasurementProject && req.Project != nil && req.Project.DeliveryTargetDate != nil && s.forecaster != nil {
 		s.recomputeLatestForecastIfPresent(ctx, access)
 	}
@@ -410,7 +413,11 @@ func (s *Service) UpdateSettings(ctx context.Context, access AccessContext, req 
 	return read, err
 }
 
+// recomputeLatestForecastIfPresent replaces the stored forecast after its inputs changed. The change is already
+// saved, so it finishes even if the client left, and a forecast that cannot be replaced is removed as stale.
 func (s *Service) recomputeLatestForecastIfPresent(ctx context.Context, access AccessContext) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), afterCommitTimeout)
+	defer cancel()
 	prev, err := s.store.GetLatestForecastRun(ctx, access.ItemID)
 	if err != nil {
 		return
@@ -426,7 +433,10 @@ func (s *Service) recomputeLatestForecastIfPresent(ctx context.Context, access A
 		req.SampleCount = &samples
 	}
 	if _, err := s.RunForecast(ctx, access, req); err != nil {
-		s.logger.Warn("forecast_recompute_after_date_change_failed", "item_uuid", access.ItemUUID, "err", err)
+		s.logger.Warn("forecast_recompute_failed", "item_uuid", access.ItemUUID, "err", err)
+		if err := s.store.DeleteCurrentRunForecasts(ctx, access.ItemID); err != nil {
+			s.logger.Error("stale_forecast_removal_failed", "item_uuid", access.ItemUUID, "err", err)
+		}
 	}
 }
 
@@ -452,17 +462,19 @@ func (s *Service) DeleteMeasurement(ctx context.Context, access AccessContext, o
 // CompleteProject marks a measurement project completed and evaluates target_reached alerts.
 func (s *Service) CompleteProject(ctx context.Context, access AccessContext, completedAt time.Time) (ItemReadDTO, error) {
 	now := s.Now()
-	if err := s.store.SetProjectStatus(ctx, access.ItemID, "completed", &completedAt, now); err != nil {
+	jobs, err := s.store.SetProjectStatus(ctx, access.ItemID, projectCompleted, completedAt, now)
+	if err != nil {
 		return ItemReadDTO{}, err
 	}
-	s.evaluateAndDispatchAlerts(ctx, access.ItemID, AlertEvent{TargetReached: true}, now)
+	s.dispatchAlerts(jobs, now)
 	read, _, err := s.ReadItem(ctx, access)
 	return read, err
 }
 
 // CancelProject marks a measurement project canceled.
 func (s *Service) CancelProject(ctx context.Context, access AccessContext) (ItemReadDTO, error) {
-	if err := s.store.SetProjectStatus(ctx, access.ItemID, "canceled", nil, s.Now()); err != nil {
+	now := s.Now()
+	if _, err := s.store.SetProjectStatus(ctx, access.ItemID, projectCanceled, now, now); err != nil {
 		return ItemReadDTO{}, err
 	}
 	read, _, err := s.ReadItem(ctx, access)
@@ -471,7 +483,8 @@ func (s *Service) CancelProject(ctx context.Context, access AccessContext) (Item
 
 // ReopenProject reopens a measurement project and resets target_reached alert trigger state.
 func (s *Service) ReopenProject(ctx context.Context, access AccessContext) (ItemReadDTO, error) {
-	if err := s.store.SetProjectStatus(ctx, access.ItemID, "active", nil, s.Now()); err != nil {
+	now := s.Now()
+	if _, err := s.store.SetProjectStatus(ctx, access.ItemID, projectActive, now, now); err != nil {
 		return ItemReadDTO{}, err
 	}
 	read, _, err := s.ReadItem(ctx, access)
@@ -537,16 +550,14 @@ func (s *Service) AddCollectionEntry(ctx context.Context, access AccessContext, 
 	return s.store.AddCollectionEntry(ctx, access.ItemID, targetLink.ID, now)
 }
 
-// AddMeasurements inserts rows and evaluates target_reached alerts.
+// AddMeasurements inserts rows and sends the alerts of a target they reach.
 func (s *Service) AddMeasurements(ctx context.Context, access AccessContext, rows []MeasurementRowRequest) (MeasurementBulkResponseDTO, error) {
 	now := s.Now()
-	resp, err := s.store.AddMeasurements(ctx, access.ItemID, rows, now)
+	resp, jobs, err := s.store.AddMeasurements(ctx, access.ItemID, rows, now)
 	if err != nil {
 		return MeasurementBulkResponseDTO{}, err
 	}
-	if resp.CompletedTargetUUID != "" {
-		s.evaluateAndDispatchAlerts(ctx, access.ItemID, AlertEvent{TargetReached: true}, now)
-	}
+	s.dispatchAlerts(jobs, now)
 	return resp, nil
 }
 
@@ -588,6 +599,16 @@ func (s *Service) AddMeasurementsCSV(ctx context.Context, access AccessContext, 
 				Status:   400,
 				Title:    "Invalid CSV row",
 				Detail:   fmt.Sprintf("row %d: expected at least 2 columns (observedAt,value)", rowIdx),
+			})
+			continue
+		}
+		if !isEmptyCSVRecord(rec[2:]) {
+			rejectedResults = append(rejectedResults, MeasurementResultDTO{
+				RowIndex: rowIdx,
+				Success:  false,
+				Status:   400,
+				Title:    "Invalid CSV row",
+				Detail:   fmt.Sprintf("row %d: expected 2 columns (observedAt,value); quote a value that contains a comma", rowIdx),
 			})
 			continue
 		}
@@ -974,16 +995,35 @@ func (s *Service) EvaluateStaleEstimateAlerts(ctx context.Context, now time.Time
 	return triggered, nil
 }
 
+// evaluateAndDispatchAlerts runs after the event itself is saved, so it finishes even if the client left.
 func (s *Service) evaluateAndDispatchAlerts(ctx context.Context, itemID int64, ev AlertEvent, now time.Time) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), afterCommitTimeout)
+	defer cancel()
 	jobs, err := s.store.EvaluateAlerts(ctx, itemID, ev, now)
 	if err != nil {
 		s.logger.Error("evaluate_alerts_failed", "item_id", itemID, "err", err)
 		return
 	}
-	if len(jobs) == 0 || s.getAlertDispatcher() == nil {
-		return
+	s.dispatchAlerts(jobs, now)
+}
+
+func (s *Service) dispatchAlerts(jobs []AlertDeliveryJob, now time.Time) {
+	if len(jobs) > 0 && s.getAlertDispatcher() != nil {
+		s.alertWorker.enqueue(jobs, now, nil)
 	}
-	s.alertWorker.enqueue(jobs, now, nil)
+}
+
+// RequeuePendingAlerts sends deliveries that a restart or a full queue left pending and returns how many it took.
+func (s *Service) RequeuePendingAlerts(ctx context.Context, now time.Time) (int, error) {
+	if s.getAlertDispatcher() == nil {
+		return 0, nil
+	}
+	jobs, err := s.store.ClaimPendingDeliveries(ctx, now.UTC())
+	if err != nil {
+		return 0, err
+	}
+	s.dispatchAlerts(jobs, now.UTC())
+	return len(jobs), nil
 }
 
 // ExpireIdle deletes expired items and returns the count removed.

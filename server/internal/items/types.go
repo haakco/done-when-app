@@ -90,6 +90,7 @@ const (
 	MaxIdleExpirySeconds     = 365 * 24 * 60 * 60
 	MaxMeasurementsPerBatch  = 1000
 	MaxForecastObservations  = 10000
+	MaxEstimatesPerItem      = 1000
 	DefaultRetainRunsPerItem = 50
 	DefaultRunRetentionAge   = 90 * 24 * time.Hour
 	MaxCollectionEntries     = 100

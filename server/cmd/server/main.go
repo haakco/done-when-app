@@ -220,6 +220,11 @@ func runMaintenanceLoop(ctx context.Context, svc *items.Service, logger *slog.Lo
 			} else if triggered > 0 {
 				logger.Info("stale_estimate_alerts_triggered", "count", triggered)
 			}
+			if requeued, err := svc.RequeuePendingAlerts(ctx, utcNow); err != nil {
+				logger.Error("pending_alerts_requeue_failed", "err", err)
+			} else if requeued > 0 {
+				logger.Info("pending_alerts_requeued", "count", requeued)
+			}
 		}
 	}
 }
