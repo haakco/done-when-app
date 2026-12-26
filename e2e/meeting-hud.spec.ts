@@ -706,7 +706,7 @@ async function handleApiRequest(
   sendError(res, 404, "not_found", `Unhandled route: ${method} ${path}`);
 }
 
-async function seedOwnerContext(context: BrowserContext, ssrUrl: string): Promise<void> {
+async function configureDiscovery(context: BrowserContext, ssrUrl: string): Promise<void> {
   const discovery = new FakeCustd({ origin: ssrUrl }).discovery();
   await context.route("**/.well-known/custd.json", async (route) => {
     await route.fulfill({
@@ -715,6 +715,10 @@ async function seedOwnerContext(context: BrowserContext, ssrUrl: string): Promis
       body: JSON.stringify(discovery),
     });
   });
+}
+
+async function seedOwnerContext(context: BrowserContext, ssrUrl: string): Promise<void> {
+  await configureDiscovery(context, ssrUrl);
   await context.addCookies([
     {
       name: OWNER_COOKIE,
@@ -988,6 +992,33 @@ test.describe("Meeting HUD Milestones W1a–W6 (real SSR server)", () => {
   test.afterAll(async () => {
     await closeServer(ssrServer);
     await closeServer(apiServer);
+  });
+
+  test("every server-rendered page starts cleanly on a first visit", async ({ browser }) => {
+    const token = "a".repeat(43);
+    const routes = [
+      "/meet", "/mine", "/api", "/auth/callback",
+      "/new/counter", "/new/project", "/new/model", "/new/meeting", "/new/plan", "/new/dashboard",
+      `/meet/types/${STANDUP_TYPE_ID}`, `/meet/run/${FINISHED_RUN_ID}`, `/meet/summary/${FINISHED_RUN_ID}`,
+      `/meet/share/${FINISHED_SHARE_TOKEN}`,
+      `/c/${token}`, `/p/${token}`, `/m/${token}`, `/d/${token}`, `/plan/${token}`, `/edit/c#${token}`, `/embed/model/${token}`,
+    ];
+    const problems: string[] = [];
+    for (const route of routes) {
+      const context = await browser.newContext();
+      try {
+        await configureDiscovery(context, ssrUrl);
+        const page = await context.newPage();
+        const diag = attachDiagnosticListeners(page);
+        await page.goto(`${ssrUrl}${route}`, { waitUntil: "networkidle" });
+        // The browser itself logs a refused request; a first visit has no right to these items.
+        const errors = diag.consoleErrors.filter((text) => !text.startsWith("Failed to load resource"));
+        problems.push(...[...errors, ...diag.hydrationWarnings, ...diag.pageErrors].map((text) => `${route}: ${text}`));
+      } finally {
+        await context.close();
+      }
+    }
+    expect(problems).toEqual([]);
   });
 
   test("W1a: hybrid SSR responses, static prerender, 404, and clean hydration", async ({ browser }) => {

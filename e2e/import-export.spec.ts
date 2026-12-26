@@ -1,6 +1,5 @@
-import { readFile } from "node:fs/promises";
 import readXlsxFile from "read-excel-file/node";
-import { createCounter, expect, test } from "./fixtures";
+import { createCounter, downloadedBytes, expect, test } from "./fixtures";
 
 const CSV = "﻿Value;Time\r\n10;2026-11-01T00:00:00Z\r\nlots;2026-11-02T00:00:00Z\r\n30,5;2026-11-03 12:00\r\n";
 
@@ -22,8 +21,7 @@ test("import a CSV with a bad row into a counter, then download it as Excel and 
   await menu.click();
   const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Excel (.xlsx)" }).click()]);
   expect(download.suggestedFilename()).toMatch(/^steps-taken-\d{4}-\d{2}-\d{2}\.xlsx$/);
-  const path = await download.path();
-  const sheets = await readXlsxFile(path);
+  const sheets = await readXlsxFile(await downloadedBytes(download));
   expect(sheets.map((sheet) => sheet.sheet)).toEqual(["Measurements", "Forecast", "Summary"]);
   const measurements = sheets[0]?.data ?? [];
   expect(measurements[0]).toEqual(["Time", "Value"]);
@@ -31,7 +29,7 @@ test("import a CSV with a bad row into a counter, then download it as Excel and 
   expect(imported).toEqual(expect.arrayContaining([["2026-11-01T00:00:00.000Z", 10], ["2026-11-03T12:00:00.000Z", 30.5]]));
 
   // The downloaded workbook imports back as it is.
-  const xlsx = { name: "steps.xlsx", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", buffer: await readFile(path) };
+  const xlsx = { name: "steps.xlsx", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", buffer: await downloadedBytes(download) };
   await page.getByLabel("Or choose a file").setInputFiles(xlsx);
   await expect(page.getByRole("status").filter({ hasText: `${imported.length} of ${imported.length} measurements ready.` })).toBeVisible();
 });

@@ -1,5 +1,4 @@
-import { readFile } from "node:fs/promises";
-import { copyShareUrl, createCounter, expect, routeToFake, test } from "./fixtures";
+import { copyShareUrl, createCounter, downloadedBytes, expect, routeToFake, test } from "./fixtures";
 
 const HISTORY = ["timestamp,value", "2026-11-01T00:00:00Z,10", "2026-11-02T00:00:00Z,20", "2026-11-03T00:00:00Z,30"].join("\n");
 
@@ -220,7 +219,7 @@ test("an owner runs a model and shares the results with a viewer and dashboard",
     await viewerPage.getByRole("button", { name: "Run summary CSV" }).click();
     const summary = await summaryDownload;
     expect(summary.suggestedFilename()).toMatch(/run-summary.*\.csv$/);
-    const csv = await readFile(await summary.path(), "utf8");
+    const csv = (await downloadedBytes(summary)).toString("utf8");
     expect(csv).toContain("quantity,unit,mean,std_dev,p5,p25,p50,p75,p95,error");
     expect(csv).toContain("total,,22.5,");
     await viewerPage.getByRole("button", { name: "Copy embed link" }).click();

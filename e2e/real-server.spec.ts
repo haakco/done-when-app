@@ -113,6 +113,66 @@ test.describe("Real Go server + Postgres browser E2E", () => {
     }
   });
 
+  test("plan journey: link two parts, reload, edit again, and open the share view", async ({ browser }) => {
+    if (!target) throw new Error("Real server target not initialized");
+    const { appUrl } = target;
+    const runTag = randomUUID().slice(0, 8);
+    const parts = [`Draft ${runTag}`, `Publish ${runTag}`] as const;
+    const context = await browser.newContext();
+    const viewer = await browser.newContext();
+    try {
+      await prepareRealServerContext(context, appUrl);
+      await prepareRealServerContext(viewer, appUrl);
+      const page = await context.newPage();
+      const diag = attachRealServerDiagnostics(page);
+      for (const name of parts) {
+        await page.goto(`${appUrl}/new/counter`);
+        await page.getByLabel("What are you counting?").fill(name);
+        await page.getByRole("spinbutton", { name: "Target", exact: true }).fill("10");
+        await page.getByRole("button", { name: "Create counter" }).click();
+        await expect(page.getByRole("heading", { level: 1, name })).toBeVisible();
+      }
+      await page.goto(`${appUrl}/new/plan`);
+      await page.getByLabel("Plan name").fill(`Launch ${runTag}`);
+      await page.getByRole("button", { name: "Create plan" }).click();
+      for (const name of parts) await page.getByLabel("Add recent work").selectOption({ label: name });
+      await page.getByRole("group", { name: parts[1] }).getByLabel(`After ${parts[0]}`).check();
+      await page.getByRole("button", { name: "Save plan" }).click();
+      await expect(page.getByText("0 of 2 required parts complete")).toBeVisible();
+
+      await page.getByRole("button", { name: "Share view-only link", exact: true }).click();
+      await expect(page.getByText("View-only link copied.")).toBeVisible();
+      const shareUrl = await page.evaluate(() => navigator.clipboard.readText());
+
+      // Forget the names this browser remembers, so they can only come from the server.
+      const planUrl = page.url();
+      await page.evaluate(() => {
+        window.localStorage.clear();
+      });
+      await page.goto("about:blank");
+      await page.goto(planUrl);
+      const publish = page.getByRole("group", { name: parts[1] });
+      await expect(publish.getByLabel(`After ${parts[0]}`)).toBeChecked();
+      await publish.getByLabel("Required to finish the plan").uncheck();
+      await page.getByRole("button", { name: "Save plan" }).click();
+      await expect(page.getByText("0 of 1 required parts complete")).toBeVisible();
+
+      const viewerPage = await viewer.newPage();
+      const viewerDiag = attachRealServerDiagnostics(viewerPage);
+      await viewerPage.goto(shareUrl);
+      const shared = viewerPage.getByRole("region", { name: "Plan parts" });
+      for (const name of parts) await expect(shared.locator("summary", { hasText: name })).toBeVisible();
+      await expect(viewerPage.getByRole("button", { name: "Save plan" })).toHaveCount(0);
+
+      for (const { pageErrors, consoleErrors, serverErrors } of [diag, viewerDiag]) {
+        expect([...pageErrors, ...consoleErrors, ...serverErrors]).toEqual([]);
+      }
+    } finally {
+      await context.close();
+      await viewer.close();
+    }
+  });
+
   test("meeting journey: create type, start run, take notes, reload, finish, verify summary", async ({
     browser,
   }) => {
@@ -238,6 +298,8 @@ test.describe("Real Go server + Postgres browser E2E", () => {
       await expect(pageB.getByRole("heading", { level: 1, name: meetingTitle })).toBeVisible();
 
       // Device A goes offline and edits the active item's note while Device B edits and saves online
+      await expect(pageA.locator("textarea.hud-notes-textarea")).toBeVisible();
+      await expect(pageB.locator("textarea.hud-notes-textarea")).toBeVisible();
       await ctxA.setOffline(true);
       await pageA.locator("textarea.hud-notes-textarea").fill(deviceAText);
       await pageA.waitForTimeout(600);

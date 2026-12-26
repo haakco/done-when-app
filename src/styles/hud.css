@@ -1223,6 +1223,13 @@
   .hud-kbd-only {
     display: none;
   }
+
+  /* Smaller text makes iOS zoom the page in when the box is tapped. */
+  .hud-notes-textarea,
+  .hud-spinoff-input,
+  .hud-rating-input {
+    font-size: 16px;
+  }
 }
 
 .hud-sync-status[data-sync-status="not-saved"] {
