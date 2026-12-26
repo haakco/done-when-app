@@ -7,11 +7,11 @@ use done_when_desktop_logic::{
     ActionDecision, ActionEffect, ActionError, ActionPattern, ActionRule, ActionRuleStore,
     ActionSpec, DEFAULT_BACKGROUND_COLOR, DEFAULT_OPACITY, DesktopHostError, OverlayError,
     OverlaySettings, actions_inventory, authorize_action_execution, evaluate_action,
-    exact_pattern_for_spec, execute_command, is_restricted_command,
-    is_shell_interpreter, load_action_rule_store, load_overlay_settings, parse_rule_pattern,
-    reset_to_meeting_hud, restricted_interpreter_name, save_action_rule_store,
-    save_overlay_settings, set_allow_everything_checked, suggest_allow_pattern,
-    validate_action_spec, validate_summary_save_path,
+    exact_pattern_for_spec, execute_command, is_restricted_command, is_shell_interpreter,
+    load_action_rule_store, load_overlay_settings, parse_rule_pattern, reset_to_meeting_hud,
+    restricted_interpreter_name, save_action_rule_store, save_overlay_settings,
+    set_allow_everything_checked, suggest_allow_pattern, validate_action_spec,
+    validate_summary_save_path,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -364,7 +364,7 @@ fn empty_program_is_rejected() {
 #[test]
 fn shortcuts_return_unsupported_off_macos() {
     assert!(matches!(
-        execute_shortcut("Weekly Sync"),
+        done_when_desktop_logic::execute_shortcut("Weekly Sync"),
         Err(ActionError::UnsupportedPlatform { .. })
     ));
 }
