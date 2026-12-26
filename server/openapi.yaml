@@ -1148,6 +1148,8 @@ paths:
           $ref: "#/components/responses/AppProblemBadRequest"
         "403":
           $ref: "#/components/responses/AppProblemForbidden"
+        "409":
+          $ref: "#/components/responses/AppProblemConflict"
   /api/v1/app/item/model/copy:
     post:
       summary: Copy a readable uncertainty model (at latest or specified version) into a new owned item
@@ -2550,7 +2552,18 @@ components:
         quantities: {}
         counterLinks:
           type: array
+          maxItems: 100
           items: { type: string }
+          description: >-
+            Link tokens for bound inputs. Send only new or replacement links: the links of the previous version are
+            kept for every source that is still bound. An explicitly empty list removes all of them. Removing the
+            input that reads a source removes its link too.
+        expectedVersion:
+          type: integer
+          minimum: 0
+          description: >-
+            Latest version the editor saw, 0 for none. If another version was saved since, the answer is 409 with
+            code `conflict`. Omit it to save without this check.
         note: { type: string }
     AppModelCopyRequest:
       type: object

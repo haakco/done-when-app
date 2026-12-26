@@ -534,9 +534,9 @@ func TestF21_LiveBoundModelInputsResolveAndRefuseBadLinks(t *testing.T) {
 		t.Fatalf("expected bound rate ~10, got %v", *run.BoundInputs[0].Value)
 	}
 
-	// Unauthorized link (no counterLink token and model is unowned while counter is owned by acct-a) -> 403!
-	unauthVer := doReq(t, h, http.MethodPost, "/api/v1/app/item/model/versions", items.ModelVersionCreateRequest{
-		Quantities: boundQuantities,
+	// Links removed with an explicitly empty list (the model is unowned while counter is owned by acct-a) -> 403!
+	unauthVer := doReq(t, h, http.MethodPost, "/api/v1/app/item/model/versions", map[string]any{
+		"quantities": boundQuantities, "counterLinks": []string{},
 	}, modAuth)
 	if unauthVer.Code != http.StatusCreated {
 		t.Fatalf("add version without link: %d %s", unauthVer.Code, unauthVer.Body.String())

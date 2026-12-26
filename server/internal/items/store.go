@@ -496,6 +496,11 @@ func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind strin
 				return fmt.Errorf("update dw_plans name: %w", err)
 			}
 		}
+		if kind == KindUncertaintyModel && req.Name != nil {
+			if _, err := tx.Exec(ctx, `UPDATE dw_uncertainty_models SET name = $2, updated_at = $3 WHERE item_id = $1`, itemID, *req.Name, now); err != nil {
+				return fmt.Errorf("update dw_uncertainty_models name: %w", err)
+			}
+		}
 	}
 	if req.Project != nil {
 		if kind != KindMeasurementProject {

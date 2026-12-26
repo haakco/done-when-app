@@ -825,10 +825,11 @@ type CreateTargetRequest struct {
 
 // CreateModelRequest mirrors AppModelCreate.
 type CreateModelRequest struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	Quantities  json.RawMessage `json:"quantities,omitempty"`
-	Note        string          `json:"note,omitempty"`
+	Name          string          `json:"name"`
+	Description   string          `json:"description,omitempty"`
+	Quantities    json.RawMessage `json:"quantities,omitempty"`
+	Note          string          `json:"note,omitempty"`
+	copyLinksFrom int64           // version whose source links a copy keeps
 }
 
 // UpdateSettingsRequest mirrors AppItemSettingsRequest.
@@ -941,9 +942,12 @@ type PlanUpdateRequest struct {
 
 // ModelVersionCreateRequest mirrors AppModelVersionCreateRequest.
 type ModelVersionCreateRequest struct {
-	Quantities   json.RawMessage `json:"quantities"`
-	CounterLinks []string        `json:"counterLinks,omitempty"`
-	Note         string          `json:"note,omitempty"`
+	Quantities json.RawMessage `json:"quantities"`
+	// CounterLinks adds links to the ones kept from the previous version. An empty list drops them all.
+	CounterLinks []string `json:"counterLinks,omitempty"`
+	// ExpectedVersion is the latest version the editor saw, 0 for none. Omitted skips the check.
+	ExpectedVersion *int   `json:"expectedVersion,omitempty"`
+	Note            string `json:"note,omitempty"`
 }
 
 // ModelCopyRequest mirrors AppModelCopyRequest.

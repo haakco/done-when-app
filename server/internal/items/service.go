@@ -785,6 +785,10 @@ func (s *Service) CopyModel(ctx context.Context, access AccessContext, req Model
 	if name == "" {
 		name = "Copy of " + src.Name
 	}
+	relink, err := s.store.quantitiesToRelink(ctx, srcVersionID, access.Account, s.Now())
+	if err != nil {
+		return ItemCreatedDTO{}, err
+	}
 	created, err := s.CreateItem(ctx, CreateItemRequest{
 		Kind: KindUncertaintyModel,
 		UncertaintyModel: &CreateModelRequest{
@@ -792,22 +796,14 @@ func (s *Service) CopyModel(ctx context.Context, access AccessContext, req Model
 			Description: src.Description,
 			Quantities:  quantities,
 			Note:        note,
+
+			copyLinksFrom: srcVersionID,
 		},
 	}, access.Account)
 	if err != nil {
 		return ItemCreatedDTO{}, err
 	}
-	if srcVersionID > 0 {
-		now := s.Now()
-		dstItem, err := s.store.GetItemByUUID(ctx, created.Item.Item.ItemUUID, now)
-		if err == nil {
-			relink, err := s.store.copyModelBindingLinks(ctx, srcVersionID, dstItem.ID, access.Account, now)
-			if err != nil {
-				return ItemCreatedDTO{}, err
-			}
-			created.RelinkRequired = relink
-		}
-	}
+	created.RelinkRequired = relink
 	return created, nil
 }
 

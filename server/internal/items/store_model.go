@@ -54,7 +54,8 @@ func insertUncertaintyModelTx(ctx context.Context, tx pgx.Tx, itemID int64, req 
 		return fmt.Errorf("insert uncertainty model: %w", err)
 	}
 	if len(req.Quantities) > 0 && string(req.Quantities) != "null" {
-		if _, err := insertModelVersionTx(ctx, tx, itemID, modelID, 1, req.Note, req.Quantities, nil, now); err != nil {
+		links := modelLinkSource{inheritFrom: req.copyLinksFrom}
+		if _, err := insertModelVersionTx(ctx, tx, itemID, modelID, 1, req.Note, req.Quantities, links, now); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE dw_uncertainty_models SET latest_version = 1 WHERE id = $1`, modelID); err != nil {
@@ -66,7 +67,7 @@ func insertUncertaintyModelTx(ctx context.Context, tx pgx.Tx, itemID int64, req 
 
 func insertModelVersionTx(
 	ctx context.Context, tx pgx.Tx, itemID, modelID int64,
-	versionNumber int, note string, quantities json.RawMessage, counterLinks []string, now time.Time,
+	versionNumber int, note string, quantities json.RawMessage, links modelLinkSource, now time.Time,
 ) (ModelVersionDTO, error) {
 	parsed, err := validateModelQuantitiesJSON(quantities)
 	if err != nil {
@@ -82,7 +83,7 @@ func insertModelVersionTx(
 	if err != nil {
 		return ModelVersionDTO{}, fmt.Errorf("insert model version: %w", err)
 	}
-	if err := insertBindingsFromQuantitiesTx(ctx, tx, itemID, modelID, versionID, parsed, counterLinks, now); err != nil {
+	if err := insertBindingsFromQuantitiesTx(ctx, tx, itemID, modelID, versionID, parsed, links, now); err != nil {
 		return ModelVersionDTO{}, err
 	}
 	return ModelVersionDTO{
@@ -94,44 +95,39 @@ func insertModelVersionTx(
 	}, nil
 }
 
+// modelLinkSource says where a new version takes the links of its bound quantities from.
+type modelLinkSource struct {
+	inheritFrom int64    // version whose links are kept for sources that are still bound; 0 for none
+	tokens      []string // links given with this version, which win over inherited ones
+	access      *AccessContext
+}
+
 func insertBindingsFromQuantitiesTx(
 	ctx context.Context, tx pgx.Tx, itemID, modelID, versionID int64,
-	parsed []modelcalc.Quantity, counterLinks []string, now time.Time,
+	parsed []modelcalc.Quantity, links modelLinkSource, now time.Time,
 ) error {
-	linkMap := make(map[string]int64)
-	for _, tok := range counterLinks {
-		trimmed := strings.TrimSpace(tok)
-		if trimmed == "" {
-			continue
-		}
-		var lid int64
-		var itemUUID string
-		var projUUID, umUUID *string
-		err := tx.QueryRow(ctx, `
-			SELECT l.id, i.uuid::text, mp.uuid::text, um.uuid::text
-			FROM dw_item_links l
-			JOIN dw_items i ON i.id = l.item_id
-			LEFT JOIN dw_measurement_projects mp ON mp.item_id = i.id
-			LEFT JOIN dw_uncertainty_models um ON um.item_id = i.id
-			WHERE l.token_hash = $1 AND i.expires_at > $2
-		`, HashToken(trimmed), now).Scan(&lid, &itemUUID, &projUUID, &umUUID)
-		if err == nil {
-			linkMap[itemUUID] = lid
-			if projUUID != nil {
-				linkMap[*projUUID] = lid
-			}
-			if umUUID != nil {
-				linkMap[*umUUID] = lid
-			}
-		}
+	inherited, err := loadSourceLinksTx(ctx, tx, links.inheritFrom)
+	if err != nil {
+		return err
+	}
+	given, err := resolveSourceTokensTx(ctx, tx, links.tokens, now)
+	if err != nil {
+		return err
 	}
 	for _, q := range parsed {
 		if q.Kind != modelcalc.KindInput || q.Input == nil || q.Input.Shape != modelcalc.ShapeBound || q.Input.Source == nil {
 			continue
 		}
-		var sourceLinkID *int64
-		if lid, ok := linkMap[q.Input.Source.ProjectUUID]; ok {
-			sourceLinkID = &lid
+		source := strings.ToLower(q.Input.Source.ProjectUUID)
+		linkID, known := inherited[source]
+		if given[source] != 0 {
+			id := given[source]
+			linkID, known = &id, true
+		}
+		if !known && links.access != nil {
+			if err := refuseOwnersOtherItemTx(ctx, tx, *links.access, source); err != nil {
+				return err
+			}
 		}
 		_, err := tx.Exec(ctx, `
 			INSERT INTO dw_uncertainty_model_input_bindings (
@@ -139,10 +135,93 @@ func insertBindingsFromQuantitiesTx(
 				source_project_uuid, source_field, source_link_id, created_at
 			) VALUES ($1, $2, $3, $4, $5, $6, $7::uuid, $8, $9, $10)
 			ON CONFLICT (version_id, quantity_name) DO NOTHING
-		`, uuid.NewString(), itemID, modelID, versionID, q.Name, string(q.Input.Source.Kind), q.Input.Source.ProjectUUID, string(q.Input.Source.Field), sourceLinkID, now)
+		`, uuid.NewString(), itemID, modelID, versionID, q.Name, string(q.Input.Source.Kind), source, string(q.Input.Source.Field), linkID, now)
 		if err != nil {
 			return fmt.Errorf("insert model input binding: %w", err)
 		}
+	}
+	return nil
+}
+
+// loadSourceLinksTx returns the link of every source bound in versionID. A source without a link maps to nil.
+func loadSourceLinksTx(ctx context.Context, tx pgx.Tx, versionID int64) (map[string]*int64, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT source_project_uuid::text, source_link_id
+		FROM dw_uncertainty_model_input_bindings
+		WHERE version_id = $1
+		ORDER BY source_link_id NULLS FIRST
+	`, versionID)
+	if err != nil {
+		return nil, fmt.Errorf("load previous model links: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]*int64)
+	for rows.Next() {
+		var source string
+		var linkID *int64
+		if err := rows.Scan(&source, &linkID); err != nil {
+			return nil, fmt.Errorf("scan previous model link: %w", err)
+		}
+		out[source] = linkID
+	}
+	return out, rows.Err()
+}
+
+// resolveSourceTokensTx maps every UUID that a bound source may use for a linked item to the link's id.
+func resolveSourceTokensTx(ctx context.Context, tx pgx.Tx, tokens []string, now time.Time) (map[string]int64, error) {
+	out := make(map[string]int64)
+	if len(tokens) == 0 {
+		return out, nil
+	}
+	hashes := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		hashes = append(hashes, HashToken(strings.TrimSpace(token)))
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT l.id, i.uuid::text, COALESCE(mp.uuid::text, ''), COALESCE(um.uuid::text, '')
+		FROM dw_item_links l
+		JOIN dw_items i ON i.id = l.item_id
+		LEFT JOIN dw_measurement_projects mp ON mp.item_id = i.id
+		LEFT JOIN dw_uncertainty_models um ON um.item_id = i.id
+		WHERE l.token_hash = ANY($1) AND i.expires_at > $2
+	`, hashes, now)
+	if err != nil {
+		return nil, fmt.Errorf("resolve model links: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var linkID int64
+		var itemUUID, projectUUID, modelUUID string
+		if err := rows.Scan(&linkID, &itemUUID, &projectUUID, &modelUUID); err != nil {
+			return nil, fmt.Errorf("scan model link: %w", err)
+		}
+		for _, id := range []string{itemUUID, projectUUID, modelUUID} {
+			out[id] = linkID
+		}
+	}
+	return out, rows.Err()
+}
+
+// refuseOwnersOtherItemTx stops the holder of a model's link from binding other items of the model's owner,
+// which runs of the model could then read.
+func refuseOwnersOtherItemTx(ctx context.Context, tx pgx.Tx, access AccessContext, source string) error {
+	if access.OwnerUserID == nil || (access.Account != nil && access.Account.PrincipalID == *access.OwnerUserID) {
+		return nil
+	}
+	var owned bool
+	err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM dw_items i
+			LEFT JOIN dw_measurement_projects mp ON mp.item_id = i.id
+			LEFT JOIN dw_uncertainty_models um ON um.item_id = i.id
+			WHERE i.owner_principal_id = $1 AND $2::uuid IN (i.uuid, mp.uuid, um.uuid)
+		)
+	`, *access.OwnerUserID, source).Scan(&owned)
+	if err != nil {
+		return fmt.Errorf("check bound source owner: %w", err)
+	}
+	if owned {
+		return newProblem(403, CodeLinkRefused, "Access refused", "Give a link to the item that this new input reads.")
 	}
 	return nil
 }
@@ -255,42 +334,51 @@ func (s *Store) loadModelPreview(ctx context.Context, modelID int64) *ModelPrevi
 	return nil
 }
 
-// AddModelVersion appends a new immutable version to an uncertainty model.
-func (s *Store) AddModelVersion(ctx context.Context, itemID int64, req ModelVersionCreateRequest, now time.Time) (ModelVersionDTO, error) {
+// AddModelVersion appends a new immutable version to an uncertainty model. Links of the previous version are kept
+// for sources that are still bound, unless the request gives an explicitly empty counterLinks list.
+func (s *Store) AddModelVersion(ctx context.Context, access AccessContext, req ModelVersionCreateRequest, now time.Time) (ModelVersionDTO, error) {
 	if _, err := validateModelQuantitiesJSON(req.Quantities); err != nil {
 		return ModelVersionDTO{}, err
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return ModelVersionDTO{}, fmt.Errorf("begin add model version: %w", err)
+	if len(req.CounterLinks) > modelcalc.MaxQuantities {
+		return ModelVersionDTO{}, newProblem(400, CodeInvalid, "Too many links", fmt.Sprintf("counterLinks takes at most %d links.", modelcalc.MaxQuantities))
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var modelID int64
-	var latestVer int
-	err = tx.QueryRow(ctx, `SELECT id, latest_version FROM dw_uncertainty_models WHERE item_id = $1 FOR UPDATE`, itemID).Scan(&modelID, &latestVer)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ModelVersionDTO{}, newProblem(400, CodeWrongKind, "Wrong item kind", "This item is not an uncertainty model.")
-	}
-	if err != nil {
-		return ModelVersionDTO{}, fmt.Errorf("lock model: %w", err)
-	}
-	nextVer := latestVer + 1
-	ver, err := insertModelVersionTx(ctx, tx, itemID, modelID, nextVer, req.Note, req.Quantities, req.CounterLinks, now)
-	if err != nil {
-		return ModelVersionDTO{}, err
-	}
-	_, err = tx.Exec(ctx, `UPDATE dw_uncertainty_models SET latest_version = $2, updated_at = $3 WHERE id = $1`, modelID, nextVer, now)
-	if err != nil {
-		return ModelVersionDTO{}, fmt.Errorf("bump model version: %w", err)
-	}
-	if err := touchItemTx(ctx, tx, itemID, now); err != nil {
-		return ModelVersionDTO{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return ModelVersionDTO{}, fmt.Errorf("commit model version: %w", err)
-	}
-	return ver, nil
+	var ver ModelVersionDTO
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		if err := lockItemTx(ctx, tx, access.ItemID); err != nil {
+			return err
+		}
+		var modelID, latestID int64
+		var latestVer int
+		err := tx.QueryRow(ctx, `
+			SELECT m.id, m.latest_version, COALESCE(v.id, 0)
+			FROM dw_uncertainty_models m
+			LEFT JOIN dw_uncertainty_model_versions v ON v.model_id = m.id AND v.version_number = m.latest_version
+			WHERE m.item_id = $1
+		`, access.ItemID).Scan(&modelID, &latestVer, &latestID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return newProblem(400, CodeWrongKind, "Wrong item kind", "This item is not an uncertainty model.")
+		}
+		if err != nil {
+			return fmt.Errorf("load model for new version: %w", err)
+		}
+		if req.ExpectedVersion != nil && *req.ExpectedVersion != latestVer {
+			return newProblem(409, CodeConflict, "Model changed", "Someone saved a newer version. Reload the model and try again.")
+		}
+		links := modelLinkSource{tokens: req.CounterLinks, access: &access}
+		if req.CounterLinks == nil || len(req.CounterLinks) > 0 {
+			links.inheritFrom = latestID
+		}
+		ver, err = insertModelVersionTx(ctx, tx, access.ItemID, modelID, latestVer+1, req.Note, req.Quantities, links, now)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE dw_uncertainty_models SET latest_version = $2, updated_at = $3 WHERE id = $1`, modelID, latestVer+1, now); err != nil {
+			return fmt.Errorf("bump model version: %w", err)
+		}
+		return touchItemTx(ctx, tx, access.ItemID, now)
+	})
+	return ver, err
 }
 
 // LoadModelCalcInput loads the model version and resolves live bound inputs for ModelCalculator.
@@ -384,73 +472,38 @@ func (s *Store) resolveModelBoundInputs(
 	return bound, nil
 }
 
-// copyModelBindingLinks copies live link-based bindings from srcVersionID onto the newly created model's version 1,
-// returning any bound quantity names that still require relinking by the new owner.
-func (s *Store) copyModelBindingLinks(ctx context.Context, srcVersionID, dstItemID int64, dstOwner *AccountIdentity, now time.Time) ([]string, error) {
+// quantitiesToRelink names the bound quantities of versionID that a copy owned by dstOwner cannot read,
+// because they have no live link and dstOwner does not own the source.
+func (s *Store) quantitiesToRelink(ctx context.Context, versionID int64, dstOwner *AccountIdentity, now time.Time) ([]string, error) {
+	var principalID string
+	if dstOwner != nil {
+		principalID = dstOwner.PrincipalID
+	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT b.quantity_name, b.source_project_uuid::text, b.source_link_id,
-		       CASE WHEN l.id IS NOT NULL AND i.expires_at > $2 THEN TRUE ELSE FALSE END AS link_live
+		SELECT b.quantity_name
 		FROM dw_uncertainty_model_input_bindings b
-		LEFT JOIN dw_item_links l ON l.id = b.source_link_id
-		LEFT JOIN dw_items i ON i.id = l.item_id
 		WHERE b.version_id = $1
+		  AND NOT EXISTS (
+			SELECT 1 FROM dw_item_links l JOIN dw_items i ON i.id = l.item_id
+			WHERE l.id = b.source_link_id AND i.expires_at > $2
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM dw_items i
+			LEFT JOIN dw_measurement_projects mp ON mp.item_id = i.id
+			LEFT JOIN dw_uncertainty_models um ON um.item_id = i.id
+			WHERE i.expires_at > $2 AND $3 <> '' AND i.owner_principal_id = $3
+			  AND b.source_project_uuid IN (i.uuid, mp.uuid, um.uuid)
+		  )
 		ORDER BY b.id ASC
-	`, srcVersionID, now)
+	`, versionID, now, principalID)
 	if err != nil {
-		return nil, fmt.Errorf("load source model bindings for copy: %w", err)
+		return nil, fmt.Errorf("load model bindings to relink: %w", err)
 	}
-	type bindingCopy struct {
-		quantity   string
-		sourceUUID string
-		linkID     *int64
-		linkLive   bool
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("scan model bindings to relink: %w", err)
 	}
-	var bindings []bindingCopy
-	for rows.Next() {
-		var b bindingCopy
-		if err := rows.Scan(&b.quantity, &b.sourceUUID, &b.linkID, &b.linkLive); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		bindings = append(bindings, b)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(bindings) == 0 {
-		return nil, nil
-	}
-
-	var dstVersionID int64
-	if err := s.pool.QueryRow(ctx, `
-		SELECT v.id
-		FROM dw_uncertainty_model_versions v
-		JOIN dw_uncertainty_models m ON m.id = v.model_id
-		WHERE m.item_id = $1 AND v.version_number = 1
-	`, dstItemID).Scan(&dstVersionID); err != nil {
-		return nil, fmt.Errorf("lookup copied model version: %w", err)
-	}
-
-	var relinkRequired []string
-	for _, b := range bindings {
-		if b.linkID != nil && b.linkLive {
-			if _, err := s.pool.Exec(ctx, `
-				UPDATE dw_uncertainty_model_input_bindings
-				SET source_link_id = $3
-				WHERE version_id = $1 AND quantity_name = $2
-			`, dstVersionID, b.quantity, *b.linkID); err != nil {
-				return nil, fmt.Errorf("preserve copied binding link: %w", err)
-			}
-			continue
-		}
-		// Without a live link, access only works if the copier owns the target item.
-		target, err := s.lookupBoundTargetItem(ctx, b.sourceUUID, now)
-		if err != nil || dstOwner == nil || target.OwnerPrincipalID == nil || *target.OwnerPrincipalID != dstOwner.PrincipalID {
-			relinkRequired = append(relinkRequired, b.quantity)
-		}
-	}
-	return relinkRequired, nil
+	return names, nil
 }
 
 func collectOverriddenNonBound(overrides []ModelInputOverrideDTO) (map[string]bool, error) {
