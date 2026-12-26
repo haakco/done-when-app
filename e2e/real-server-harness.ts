@@ -129,6 +129,11 @@ export function attachRealServerDiagnostics(page: Page): RealServerDiagnostics {
     }
   });
   page.on("response", (res) => {
+    // Standalone CI runs done-when-server without Custd realtime credentials,
+    // so POST .../realtime-grant intentionally returns 503 to engage polling fallback.
+    if (res.status() === 503 && res.url().endsWith("/realtime-grant")) {
+      return;
+    }
     if (res.status() >= 500) {
       serverErrors.push(`${res.status()} ${res.request().method()} ${res.url()}`);
     }
