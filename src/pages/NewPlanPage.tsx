@@ -1,5 +1,5 @@
 import { useMutation } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { useNavigate } from "react-router";
 import { Field } from "../components/Field";
 import { WriteError } from "../components/ItemStates";
@@ -38,17 +38,18 @@ export function NewPlanPage() {
   );
 }
 
+const emptySubscribe = () => () => {};
+
 function PlanForm({ data }: { data: DoneWhenData }) {
   const navigate = useNavigate();
-  const [name, setName] = useState("");
-  useEffect(() => {
-    const saved = readPlanDraft();
-    if (saved) setName((current) => (current === "" ? saved : current));
-  }, []);
+  const storedDraft = useSyncExternalStore(emptySubscribe, readPlanDraft, () => "");
+  const [editedName, setEditedName] = useState<string | null>(null);
+  const name = editedName ?? storedDraft;
   const create = useMutation({
     mutationFn: () => data.createPlan(name.trim()),
     onSuccess: (created) => {
       savePlanDraft("");
+      setEditedName("");
       return navigate(ownerPath("plan", created.ownerToken));
     },
   });
@@ -63,7 +64,7 @@ function PlanForm({ data }: { data: DoneWhenData }) {
             value={name}
             onChange={(event) => {
               const next = event.target.value;
-              setName(next);
+              setEditedName(next);
               savePlanDraft(next);
             }}
           />
