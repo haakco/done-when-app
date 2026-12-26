@@ -126,7 +126,7 @@ fn offline_mutations_replay_fifo_and_flush_idempotently() {
             "final note body",
         )
         .expect("note rev 3");
-    assert_eq!((n1.revision, n2.revision, n3.revision), (1, 2, 3));
+    assert_eq!((n1.revision, n2.revision, n3.revision), (0, 0, 0));
 
     sync.save_note(
         "run-offline-1",
@@ -158,7 +158,7 @@ fn offline_mutations_replay_fifo_and_flush_idempotently() {
             },
         )
         .expect("roll call rev 2");
-    assert_eq!((rc1.revision, rc2.revision), (1, 2));
+    assert_eq!((rc1.revision, rc2.revision), (0, 0));
 
     // Ratings: set Alex & Blair, then clear Blair and update Alex.
     sync.save_ratings(
@@ -214,7 +214,7 @@ fn offline_mutations_replay_fifo_and_flush_idempotently() {
     assert_eq!(report.flushed, pending);
     assert_eq!(report.last_error, None);
 
-    // Verify server holds every event in order, highest note revision, roll call, ratings, and finish summary.
+    // Verify server holds every event in order, last note text, roll call, ratings, and finish summary.
     let verifier = MeetingApiClient::new(server.base_url(), None, Some(owner_token.into()));
     let snap = verifier
         .get_run("run-offline-1", None)
@@ -230,7 +230,7 @@ fn offline_mutations_replay_fifo_and_flush_idempotently() {
         .iter()
         .find(|n| n.id == "note-1")
         .expect("note-1 on server");
-    assert_eq!(note.revision, 3);
+    assert_eq!(note.revision, 1);
     assert_eq!(note.body, "final note body");
     let spin = snap
         .notes
@@ -240,7 +240,7 @@ fn offline_mutations_replay_fifo_and_flush_idempotently() {
     assert_eq!(spin.kind, "spin-off");
 
     let rc = snap.roll_call.expect("roll call on server");
-    assert_eq!(rc.revision, 2);
+    assert_eq!(rc.revision, 1);
     assert_eq!(rc.data.additional, vec!["Casey".to_string()]);
 
     assert_eq!(snap.ratings.len(), 1);
@@ -481,7 +481,7 @@ fn refused_op_on_run_a_parks_while_run_b_flushes_and_retry_discard_work() {
         "note-a1",
         Some("updates/alex".into()),
         "item",
-        "blocked behind ev-a1",
+        "written after ev-a1",
     )
     .expect("queue run-a op 2");
     sync.record_events(
@@ -508,24 +508,18 @@ fn refused_op_on_run_a_parks_while_run_b_flushes_and_retry_discard_work() {
     let report = sync.flush_outbox().expect("flush outbox");
     assert!(report.online);
     assert_eq!(
-        report.flushed, 1,
-        "run-b op must flush despite run-a refusal"
+        report.flushed, 2,
+        "run-b's event and run-a's note must flush despite run-a's refused event"
     );
     assert_eq!(report.parked, 1, "run-a op 1 must be parked");
-    assert_eq!(
-        report.remaining, 1,
-        "run-a op 2 must stay pending to preserve per-run FIFO"
-    );
+    assert_eq!(report.remaining, 0);
 
-    // Confirm run-b reached the server while run-a's note did NOT jump ahead of ev-a1.
+    // A refused event never holds back written text, or another run.
     let verifier = MeetingApiClient::new(server.base_url(), None, Some(owner_token.into()));
     let snap_b = verifier.get_run("run-b", None).expect("get run-b");
     assert!(snap_b.events.iter().any(|e| e.id == "ev-b1"));
     let snap_a = verifier.get_run("run-a", None).expect("get run-a");
-    assert!(
-        snap_a.notes.is_empty(),
-        "run-a note must not overtake parked event"
-    );
+    assert_eq!(snap_a.notes.len(), 1);
 
     let parked = sync.list_parked_ops().expect("list parked ops");
     assert_eq!(parked.len(), 1);
@@ -539,10 +533,10 @@ fn refused_op_on_run_a_parks_while_run_b_flushes_and_retry_discard_work() {
     );
     let parked_id = parked[0].seq;
 
-    // Clear refusal and retry: both the retried op and run-a's queued note must flush in FIFO order.
+    // Clear refusal and retry: the retried event must reach the server.
     server.clear_fail_route("POST", "/api/v1/meeting-runs/run-a/events");
     let retry_report = sync.retry_parked_op(parked_id).expect("retry parked op");
-    assert_eq!(retry_report.flushed, 2);
+    assert_eq!(retry_report.flushed, 1);
     assert_eq!(retry_report.parked, 0);
     assert_eq!(retry_report.remaining, 0);
     assert!(sync.list_parked_ops().expect("no parked ops").is_empty());
@@ -725,73 +719,6 @@ fn local_store_migrates_legacy_outbox_and_runs_schema() {
 }
 
 #[test]
-fn legacy_unsent_work_waits_until_it_is_adopted() {
-    let base = std::env::temp_dir().join(format!("done-when-f86-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&base).expect("create temp dir");
-    let legacy_path = base.join("meetings.db");
-
-    // Seed an offline meeting type + pending outbox op in the legacy `<data_dir>/meetings.db` path.
-    {
-        let legacy_store = LocalStore::open(&legacy_path).expect("open legacy store");
-        let api = MeetingApiClient::with_timeout(
-            "http://127.0.0.1:1",
-            None,
-            None,
-            std::time::Duration::from_millis(50),
-        );
-        let mut sync = SyncClient::new(legacy_store, api);
-        sync.save_meeting_type("legacy-type", "Legacy Offline Type", SAMPLE_YAML)
-            .expect("save offline type in legacy db");
-        assert_eq!(sync.pending_outbox_count().expect("pending"), 1);
-    }
-    assert!(legacy_path.is_file());
-
-    // Nobody knows whose the unsent change is, so signing in must not take it along.
-    const HOST: &str = "https://app.example.com";
-    let scoped_path = LocalStore::scoped_db_path(&base, HOST, "account:sub:u1");
-    let mut store = LocalStore::open_scoped(&base, HOST, "account:sub:u1").expect("open scoped");
-    assert!(legacy_path.is_file());
-    assert_eq!(store.pending_outbox_count().expect("pending"), 0);
-
-    let stranded = LocalStore::stranded_work(&base, HOST, "account:sub:u1").expect("stranded");
-    assert_eq!(stranded.len(), 1);
-    assert_eq!(
-        (&stranded[0].path, stranded[0].unsent),
-        (&legacy_path, 1),
-        "the unsent change is kept and can be named"
-    );
-    assert_eq!(store.adopt(&legacy_path).expect("adopt"), 1);
-    assert!(!legacy_path.exists());
-    assert_eq!(store.pending_outbox_count().expect("pending"), 1);
-    let types = store.list_meeting_types().expect("list adopted types");
-    assert_eq!(types[0].id, "legacy-type");
-    assert!(
-        LocalStore::stranded_work(&base, HOST, "account:sub:u1")
-            .expect("stranded")
-            .is_empty()
-    );
-    drop(store);
-
-    // A legacy database without unsent changes is only a cache and moves by itself.
-    drop(LocalStore::open(&legacy_path).expect("open legacy store"));
-    drop(LocalStore::open_scoped(&base, HOST, "account:sub:u2").expect("open scoped"));
-    assert!(!legacy_path.exists());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let db_mode = std::fs::metadata(&scoped_path)
-            .expect("stat migrated db")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(db_mode, 0o600, "migrated db must keep 0600 permissions");
-    }
-
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-#[test]
 fn f87_partial_sync_and_pull_never_overwrite_pending_finish_notes_or_deleted_types() {
     let server = MockServer::start();
     let owner_token = "owner-token-f87-123456";
@@ -895,7 +822,7 @@ fn f87_partial_sync_and_pull_never_overwrite_pending_finish_notes_or_deleted_typ
                 path: Some("updates/alex".into()),
                 kind: "item".into(),
                 body: "server note rev 1".into(),
-                revision: 1,
+                base_revision: 0,
             },
         )
         .expect("other device writes note rev 1");

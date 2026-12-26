@@ -148,6 +148,17 @@ jobs:
       SSR_UPSTREAM_URL: http://127.0.0.1:4174
       RUN_MIGRATIONS_ON_START: "true"
       DONE_WHEN_REAL_SERVER_URL: http://127.0.0.1:8080
+      # Signed-in tests: a local issuer whose key exists only while it runs.
+      DONE_WHEN_REAL_SERVER_ISSUER_URL: http://127.0.0.1:4180
+      CUSTD_AUTH_ISSUER: http://127.0.0.1:4180
+      CUSTD_AUTH_JWKS_URL: http://127.0.0.1:4180/jwks
+      CUSTD_AUTH_AUDIENCES: app
+      CUSTD_ENVIRONMENT_ID: e2e
+      # Turns the email alert channel on; nothing in these tests sends through it.
+      CUSTD_API_URL: http://127.0.0.1:4180
+      CUSTD_APP_SLUG: done-when
+      CUSTD_NOTIFICATION_TOKEN: local-only
+      CUSTD_NOTIFICATION_TEMPLATE_KEY: alert
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -169,11 +180,13 @@ jobs:
       - name: Run real-server Go -> SSR -> Go roundtrip and browser E2E
         run: |
           set -euo pipefail
+          node e2e/local-issuer.ts &
+          ISSUER_PID=$!
           PORT=4174 DIST_DIR=dist DONE_WHEN_API_ORIGIN=http://127.0.0.1:8080 node scripts/ssr-server.mjs &
           SSR_PID=$!
           ./tmp-done-when-server serve &
           SERVER_PID=$!
-          trap 'kill "$SERVER_PID" "$SSR_PID" 2>/dev/null || true; rm -f ./tmp-done-when-server' EXIT
+          trap 'kill "$SERVER_PID" "$SSR_PID" "$ISSUER_PID" 2>/dev/null || true; rm -f ./tmp-done-when-server' EXIT
 
           for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:4174/healthz >/dev/null 2>&1; then
@@ -209,7 +222,7 @@ jobs:
           grep -q 'CI SSR Roundtrip Smoke' <<<"$SSR_HTML"
           grep -q 'id="__DONE_WHEN_SSR_DATA__"' <<<"$SSR_HTML"
 
-          pnpm exec playwright test e2e/real-server.spec.ts
+          pnpm exec playwright test e2e/real-server
       - name: Upload Playwright failure traces
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

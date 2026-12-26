@@ -12,7 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +27,7 @@ import (
 	"github.com/haakco/done-when-app/server/internal/realtime"
 	"github.com/haakco/done-when-app/server/internal/service"
 	"github.com/haakco/done-when-app/server/internal/store"
+	"github.com/haakco/done-when-app/server/internal/testdb"
 	"github.com/haakco/done-when-app/server/migrations"
 )
 
@@ -50,10 +51,7 @@ func (f *fakeRealtimePublisher) CreateRunGrant(context.Context, string) (model.R
 
 func setupIntegrationServer(t *testing.T, svcOpts ...service.Option) (*httptest.Server, func(subject, audience string) string) {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
+	dsn := testdb.URL(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
@@ -297,6 +295,40 @@ func TestFullHTTPFlow(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("expected 409 after finish, got %d", resp.StatusCode)
+	}
+
+	// A device that was offline when someone else finished keeps its note; timing and roll call stay closed.
+	noBase := int64(0)
+	resp = doJSON(t, http.MethodPut, srv.URL+"/api/v1/meeting-runs/"+runID+"/notes/late-note", webHeaders, api.UpsertNoteRequest{
+		Kind: model.NoteKindMeeting, Body: "written offline", BaseRevision: &noBase,
+	})
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("late note after finish = %d, want 200", resp.StatusCode)
+	}
+	resp = doJSON(t, http.MethodPut, srv.URL+"/api/v1/meeting-runs/"+runID+"/roll-call", webHeaders, api.UpsertRollCallRequest{
+		Data: model.RollCallData{Original: []string{"Late"}, Present: []string{"Late"}, Additional: []string{}}, BaseRevision: &noBase,
+	})
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("roll call after finish = %d, want 409", resp.StatusCode)
+	}
+	// Summaries and exports are built from these two reads.
+	for _, read := range []struct {
+		url     string
+		headers map[string]string
+	}{
+		{srv.URL + "/api/v1/meeting-runs/" + runID, webHeaders},
+		{srv.URL + "/api/v1/share/" + shareResp.ShareToken, nil},
+	} {
+		resp = doJSON(t, http.MethodGet, read.url, read.headers, nil)
+		var snap model.RunSnapshot
+		_ = json.NewDecoder(resp.Body).Decode(&snap)
+		_ = resp.Body.Close()
+		hasLateNote := slices.ContainsFunc(snap.Notes, func(n model.RunNote) bool { return n.Body == "written offline" })
+		if !hasLateNote || snap.Run.CompletedAt == nil || snap.Run.FinishSummary == nil || snap.Run.FinishSummary.ActualDurationSeconds != 1800 {
+			t.Fatalf("GET %s after late note: %+v", read.url, snap)
+		}
 	}
 
 	// Library returns completed run & averages.
@@ -707,7 +739,7 @@ func TestClaimOwnerLinkRejectsOldAnonymousLinkAndConcurrencyHTTP(t *testing.T) {
 	}
 }
 
-func TestStaleNoteAndRollCallReturn409WithCurrentRecord(t *testing.T) {
+func TestNoteAndRollCallSavesNeverOverwriteUnseenRevisions(t *testing.T) {
 	srv, mint := setupIntegrationServer(t)
 	suffix := uuid.NewString()[:8]
 	headers := map[string]string{"Authorization": "Bearer " + mint("conflict-user-"+suffix, "app")}
@@ -723,65 +755,55 @@ func TestStaleNoteAndRollCallReturn409WithCurrentRecord(t *testing.T) {
 		t.Fatalf("create run: %d", resp.StatusCode)
 	}
 
-	// Save note revision 1.
+	base := func(rev int64) *int64 { return &rev }
 	noteURL := srv.URL + "/api/v1/meeting-runs/" + runID + "/notes/note-1"
-	resp = doJSON(t, http.MethodPut, noteURL, headers, api.UpsertNoteRequest{
-		Kind: model.NoteKindMeeting, Body: "newer device A text", Revision: 1,
-	})
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("save note rev 1: %d", resp.StatusCode)
-	}
-
-	// Stale note writes (rev 1) and writes that skip a revision (rev 3) MUST return 409 Conflict with current server note.
-	for _, staleRev := range []int64{1, 3} {
-		staleResp := doJSON(t, http.MethodPut, noteURL, headers, api.UpsertNoteRequest{
-			Kind: model.NoteKindMeeting, Body: "stale device B text", Revision: staleRev,
-		})
-		var body struct {
-			Error   string        `json:"error"`
-			Message string        `json:"message"`
-			Note    model.RunNote `json:"note"`
-		}
-		_ = json.NewDecoder(staleResp.Body).Decode(&body)
-		_ = staleResp.Body.Close()
-		if staleResp.StatusCode != http.StatusConflict {
-			t.Fatalf("stale note rev %d status = %d, want 409", staleRev, staleResp.StatusCode)
-		}
-		if body.Error != "conflict" || body.Note.Body != "newer device A text" || body.Note.Revision != 1 {
-			t.Fatalf("stale note rev %d conflict payload = %+v, want current rev 1 note", staleRev, body)
-		}
-	}
-
-	// Save roll-call revision 1.
 	rcURL := srv.URL + "/api/v1/meeting-runs/" + runID + "/roll-call"
-	resp = doJSON(t, http.MethodPut, rcURL, headers, api.UpsertRollCallRequest{
-		Data:     model.RollCallData{Original: []string{"Alice", "Bob"}, Present: []string{"Alice", "Bob"}, Additional: []string{}},
-		Revision: 1,
-	})
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("save roll-call rev 1: %d", resp.StatusCode)
+	present := func(names ...string) model.RollCallData {
+		return model.RollCallData{Original: names, Present: names, Additional: []string{}}
 	}
 
-	// Stale roll-call writes (rev 1) and writes that skip a revision (rev 3) MUST return 409 Conflict with current server rollCall.
-	for _, staleRev := range []int64{1, 3} {
-		staleResp := doJSON(t, http.MethodPut, rcURL, headers, api.UpsertRollCallRequest{
-			Data:     model.RollCallData{Original: []string{"Alice"}, Present: []string{"Alice"}, Additional: []string{}},
-			Revision: staleRev,
+	// Device A and B both start from revision 1. B saves; A then sends an edit made from revision 1,
+	// having counted two offline saves of its own.
+	steps := []struct {
+		name     string
+		text     string
+		base     *int64
+		revision int64
+		status   int
+		stored   string
+		storedAt int64
+	}{
+		{name: "first save", text: "one", base: base(0), status: http.StatusOK, stored: "one", storedAt: 1},
+		{name: "device B edits revision 1", text: "one+B", base: base(1), status: http.StatusOK, stored: "one+B", storedAt: 2},
+		{name: "retry after a lost response", text: "one+B", base: base(1), status: http.StatusOK, stored: "one+B", storedAt: 2},
+		{name: "device A edits revision 1 offline", text: "one+A", base: base(1), revision: 3, status: http.StatusConflict, stored: "one+B", storedAt: 2},
+		{name: "client without baseRevision, stale", text: "old", revision: 2, status: http.StatusConflict, stored: "one+B", storedAt: 2},
+		{name: "client without baseRevision, skipping ahead", text: "old", revision: 9, status: http.StatusConflict, stored: "one+B", storedAt: 2},
+		{name: "client without baseRevision, current", text: "next", revision: 3, status: http.StatusOK, stored: "next", storedAt: 3},
+		{name: "device A merges", text: "next+A", base: base(3), status: http.StatusOK, stored: "next+A", storedAt: 4},
+	}
+	for _, step := range steps {
+		resp := doJSON(t, http.MethodPut, noteURL, headers, api.UpsertNoteRequest{
+			Kind: model.NoteKindMeeting, Body: step.text, BaseRevision: step.base, Revision: step.revision,
 		})
-		var body struct {
-			Error    string            `json:"error"`
-			Message  string            `json:"message"`
-			RollCall model.RunRollCall `json:"rollCall"`
+		var note api.NoteConflictResponse
+		_ = json.NewDecoder(resp.Body).Decode(&note)
+		_ = resp.Body.Close()
+		if resp.StatusCode != step.status || note.Note.Body != step.stored || note.Note.Revision != step.storedAt {
+			t.Fatalf("note, %s: status=%d note=%+v, want %d %q rev %d", step.name, resp.StatusCode, note.Note, step.status, step.stored, step.storedAt)
 		}
-		_ = json.NewDecoder(staleResp.Body).Decode(&body)
-		_ = staleResp.Body.Close()
-		if staleResp.StatusCode != http.StatusConflict {
-			t.Fatalf("stale roll-call rev %d status = %d, want 409", staleRev, staleResp.StatusCode)
+		if (note.Error == "conflict") != (step.status == http.StatusConflict) {
+			t.Fatalf("note, %s: error = %q", step.name, note.Error)
 		}
-		if body.Error != "conflict" || body.RollCall.Revision != 1 || len(body.RollCall.Data.Present) != 2 {
-			t.Fatalf("stale roll-call rev %d conflict payload = %+v, want current rev 1 rollCall", staleRev, body)
+
+		resp = doJSON(t, http.MethodPut, rcURL, headers, api.UpsertRollCallRequest{
+			Data: present(step.text), BaseRevision: step.base, Revision: step.revision,
+		})
+		var rc api.RollCallConflictResponse
+		_ = json.NewDecoder(resp.Body).Decode(&rc)
+		_ = resp.Body.Close()
+		if resp.StatusCode != step.status || len(rc.RollCall.Data.Present) != 1 || rc.RollCall.Data.Present[0] != step.stored || rc.RollCall.Revision != step.storedAt {
+			t.Fatalf("roll call, %s: status=%d rollCall=%+v, want %d %q rev %d", step.name, resp.StatusCode, rc.RollCall, step.status, step.stored, step.storedAt)
 		}
 	}
 }

@@ -333,28 +333,22 @@ fn a_signed_in_user_lists_claims_and_reaches_their_items() {
 }
 
 #[test]
-fn an_expired_session_is_not_sent() {
+fn an_expired_session_is_reported_and_nothing_is_done_without_it() {
     let api = FakeApi::start();
     let dir = temp_config_dir();
     let store = signed_in_store(1);
-    let (code, _, err) = run_with_store(
-        &api.base_url,
-        &dir,
-        store.clone(),
-        &["new", "counter", "--name", "Laps", "--target", "10"],
-        "",
-    );
-    assert_eq!(
-        (code, err.contains("sign in again")),
-        (1, true),
-        "an unusable sign-in is shown, never treated as signed out: {err}"
-    );
+    let new_counter = ["new", "counter", "--name", "Laps", "--target", "10"];
+    for args in [&new_counter[..], &["list", "--json"]] {
+        let (code, _, err) = run_with_store(&api.base_url, &dir, store.clone(), args, "");
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("sign in again"), "{err}");
+    }
     assert!(
-        api.requests().iter().all(|r| r.method != "POST"),
-        "nothing is created under the wrong identity"
+        api.requests()
+            .iter()
+            .all(|r| r.target.starts_with("/.well-known/")),
+        "nothing is created or fetched under the wrong identity"
     );
-    let (code, _, err) = run_with_store(&api.base_url, &dir, store, &["list", "--json"], "");
-    assert_eq!((code, err.contains("sign in again")), (1, true), "{err}");
 }
 
 #[test]

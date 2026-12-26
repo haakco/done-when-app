@@ -1,6 +1,6 @@
 /**
- * Typed HTTP API client, browser device-storage helpers (SSR-safe), offline
- * draft/op queue, and TanStack Query hooks for the Done When Meeting HUD API.
+ * Typed HTTP API client, owner-token storage (SSR-safe) and TanStack Query hooks for the
+ * Done When Meeting HUD API. Unsent changes live in `meeting-outbox.ts`.
  *
  * DTO shapes mirror `server/internal/model/model.go` and `server/internal/api/dto.go`.
  */
@@ -28,9 +28,6 @@ import type {
 
 export const OWNER_TOKEN_HEADER = "X-DoneWhen-Owner-Token";
 export const OWNER_TOKEN_STORAGE_KEY = "done-when:owner-token";
-const NOTE_DRAFTS_STORAGE_KEY = "done-when:meeting-note-drafts";
-const PENDING_OPS_STORAGE_KEY = "done-when:meeting-pending-ops";
-const PARKED_OPS_STORAGE_KEY = "done-when:meeting-parked-ops";
 export const DEFAULT_SHARED_POLL_MS = 2000;
 
 // ── Server DTOs (mirroring model.go & dto.go) ────────────────────────────────
@@ -258,7 +255,8 @@ export interface UpsertNoteRequestDto {
   readonly path?: string | undefined;
   readonly kind: NoteKind;
   readonly body: string;
-  readonly revision: number;
+  /** The revision last received from the server; 0 when it had no such note. */
+  readonly baseRevision: number;
 }
 
 export interface NoteResponseDto {
@@ -269,7 +267,8 @@ export interface NoteResponseDto {
 
 export interface UpsertRollCallRequestDto {
   readonly data: RollCallData;
-  readonly revision: number;
+  /** The revision last received from the server; 0 when it had no roll call. */
+  readonly baseRevision: number;
 }
 
 export interface RollCallResponseDto {
@@ -339,10 +338,6 @@ export class MeetingApiError extends Error {
     this.conflictData = conflictData;
   }
 
-  get isRunFinished(): boolean {
-    return this.status === 409 && this.code === "run_finished";
-  }
-
   get isConflict(): boolean {
     return this.status === 409;
   }
@@ -364,14 +359,9 @@ export class MeetingApiError extends Error {
     return this.status === 0 || this.status === 429 || this.status >= 500;
   }
 
+  /** The server answered that this request can never succeed, however often it is sent. */
   get isPermanentRefusal(): boolean {
-    return (
-      this.status >= 400 &&
-      this.status < 500 &&
-      this.status !== 401 &&
-      this.status !== 429 &&
-      (!this.isConflict || this.isRunFinished)
-    );
+    return this.status >= 400 && this.status < 500 && ![401, 408, 429].includes(this.status);
   }
 }
 
@@ -491,11 +481,11 @@ export class MeetingHudApiClient {
   }
 
   /** A change queued by an account that is not signed in now; it waits for that account. */
-  isFromOtherAccount(op: PendingOp): boolean {
+  isFromOtherAccount(op: { readonly owner?: string | undefined }): boolean {
     return op.owner !== undefined && op.owner !== LINK_OWNER_KEY && op.owner !== this.ownerKey;
   }
 
-  canSend(op: PendingOp): boolean {
+  canSend(op: { readonly owner?: string | undefined }): boolean {
     const awaitsClaim = this.hasBearerAuth() && this.linkClaimPending && op.owner !== this.accountKey;
     return !awaitsClaim && !this.isFromOtherAccount(op);
   }
@@ -556,6 +546,8 @@ export class MeetingHudApiClient {
     if (!options.omitAuth) {
       const bearer = overrideBearer ?? (await this.resolveBearerToken(false));
       if (bearer) {
+        // Meetings made before signing in must belong to the account before anything asks for them.
+        await claimBeforeRequest(this);
         headers.set("Authorization", `Bearer ${bearer}`);
         usedAuth = "bearer";
       } else if (this.ownerToken) {
@@ -647,7 +639,18 @@ export class MeetingHudApiClient {
     }
     if (options.expectText) return raw as T;
 
-    const data: unknown = JSON.parse(raw);
+    let data: unknown;
+    try {
+      data = JSON.parse(raw);
+    } catch (cause) {
+      throw new MeetingApiError(
+        0,
+        "network_error",
+        "The server's answer did not arrive in full.",
+        undefined,
+        { cause },
+      );
+    }
     this.recordServerTime(data);
     return data as T;
   }
@@ -660,21 +663,19 @@ export class MeetingHudApiClient {
   }
 
   async claimOwnerLink(ownerToken: string): Promise<ClaimOwnerLinkResponseDto> {
-    const headers: Record<string, string> = {
-      [OWNER_TOKEN_HEADER]: ownerToken,
-    };
-    const bearer = await this.resolveBearerToken();
-    if (bearer) {
-      headers["Authorization"] = `Bearer ${bearer}`;
-    }
-    return this.request<ClaimOwnerLinkResponseDto>(
-      "/api/v1/owner-links/claim",
-      {
+    const headers = { [OWNER_TOKEN_HEADER]: ownerToken };
+    const claim = (bearer: string | undefined): Promise<ClaimOwnerLinkResponseDto> =>
+      this.request<ClaimOwnerLinkResponseDto>("/api/v1/owner-links/claim", {
         method: "POST",
-        headers,
+        headers: bearer ? { ...headers, Authorization: `Bearer ${bearer}` } : headers,
         omitAuth: true,
-      },
-    );
+      });
+    try {
+      return await claim(await this.resolveBearerToken());
+    } catch (error) {
+      if (!(error instanceof MeetingApiError && error.isUnauthorized && this.bearerTokenProvider)) throw error;
+      return claim(await this.resolveBearerToken(true));
+    }
   }
 
   async getLibrary(): Promise<LibraryViewDto> {
@@ -871,101 +872,15 @@ export function noteIdForPath(path: string): string {
   return `note-${encodeUtf8Base64Url(path)}`;
 }
 
-// ── SSR-Safe Browser Storage Helpers with In-Memory Fallback (F102) ──────────
-
-const STORAGE_WARNING_TEXT =
-  "Browser storage is full or blocked. Unsaved changes are kept in memory until synced — keep this tab open.";
-
-let memoryNoteDrafts: Record<string, NoteDraft> = {};
-let memoryPendingOps: PendingOp[] = [];
-let memoryParkedOps: ParkedOp[] = [];
-let storageDegraded = false;
-let storageWarning: string | null = null;
-const outboxListeners = new Set<() => void>();
-
-function notifyOutboxListeners(): void {
-  for (const listener of [...outboxListeners]) {
-    listener();
-  }
-}
-
-export function subscribeOutboxState(listener: () => void): () => void {
-  outboxListeners.add(listener);
-  if (typeof window !== "undefined") {
-    window.addEventListener("storage", listener);
-  }
-  return () => {
-    outboxListeners.delete(listener);
-    if (typeof window !== "undefined") {
-      window.removeEventListener("storage", listener);
-    }
-  };
-}
-
-export function getOutboxStorageWarning(): string | null {
-  return storageWarning;
-}
-
-export function clearInMemoryOutboxState(): void {
-  memoryNoteDrafts = {};
-  memoryPendingOps = [];
-  memoryParkedOps = [];
-  storageDegraded = false;
-  storageWarning = null;
-  notifyOutboxListeners();
-}
+// ── SSR-Safe Browser Storage ──────────
 
 function getStorage(): KeyValueStorage | null {
   if (typeof window === "undefined") return null;
   try {
     return hostStorage(window.localStorage);
   } catch {
-    storageDegraded = true;
-    storageWarning = STORAGE_WARNING_TEXT;
     return null;
   }
-}
-
-function readJsonRecord<T>(key: string, memoryFallback: Record<string, T>): Record<string, T> {
-  if (storageDegraded) return { ...memoryFallback };
-  const storage = getStorage();
-  if (!storage) return { ...memoryFallback };
-  try {
-    const raw = storage.getItem(key);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      return {};
-    }
-    return parsed as Record<string, T>;
-  } catch {
-    storageDegraded = true;
-    storageWarning = STORAGE_WARNING_TEXT;
-    return { ...memoryFallback };
-  }
-}
-
-function writeJson(key: string, value: unknown): void {
-  const storage = getStorage();
-  if (!storage) {
-    if (typeof window !== "undefined") {
-      storageDegraded = true;
-      storageWarning = STORAGE_WARNING_TEXT;
-    }
-    notifyOutboxListeners();
-    return;
-  }
-  try {
-    storage.setItem(key, JSON.stringify(value));
-    if (storageDegraded) {
-      storageDegraded = false;
-      storageWarning = null;
-    }
-  } catch {
-    storageDegraded = true;
-    storageWarning = STORAGE_WARNING_TEXT;
-  }
-  notifyOutboxListeners();
 }
 
 export function loadStoredOwnerToken(): string | null {
@@ -1046,6 +961,20 @@ function startOwnerLinkClaim(
     });
 }
 
+/** Links the server refused to claim, e.g. another account's; asking again cannot help. */
+const unclaimableOwnerTokens = new Set<string>();
+
+async function claimBeforeRequest(client: MeetingHudApiClient): Promise<void> {
+  const stored = loadStoredOwnerToken();
+  if (!stored || unclaimableOwnerTokens.has(stored)) return;
+  try {
+    await claimStoredOwnerTokenIfSignedIn(client);
+  } catch (error) {
+    if (!(error instanceof MeetingApiError && error.isPermanentRefusal)) throw error;
+    unclaimableOwnerTokens.add(stored);
+  }
+}
+
 export async function getOrMintOwnerToken(
   client: MeetingHudApiClient,
 ): Promise<string> {
@@ -1083,606 +1012,6 @@ export function createBrowserMeetingClient(options?: {
   });
 }
 
-// ── Offline Note Drafts & Pending Operation Queue ────────────────────────────
-
-export interface NoteDraft {
-  readonly runId: string;
-  readonly noteId: string;
-  readonly path: string | null;
-  readonly kind: NoteKind;
-  readonly body: string;
-  readonly revision: number;
-  /** The server's note this text was written on top of. */
-  readonly baseRevision?: number | undefined;
-  readonly baseBody?: string | undefined;
-  readonly updatedAt: string;
-}
-
-export type PendingOpPayload =
-  | { readonly type: "events"; readonly events: readonly AppendEventItemDto[] }
-  | {
-      readonly type: "note";
-      readonly noteId: string;
-      /** `revision` stays the server's revision this edit started from, plus one, until it is sent. */
-      readonly payload: UpsertNoteRequestDto;
-      readonly baseBody?: string | undefined;
-      /** Text of an earlier try that got no answer, so it may have been stored after all. */
-      readonly attemptedBody?: string | undefined;
-    }
-  | {
-      readonly type: "rollCall";
-      readonly payload: UpsertRollCallRequestDto;
-      readonly baseData?: RollCallData | undefined;
-    }
-  | { readonly type: "ratings"; readonly ratings: readonly RatingUpdateDto[] }
-  | { readonly type: "bounds"; readonly payload: UpdateBoundsRequestDto }
-  | { readonly type: "finish"; readonly payload: FinishRunRequestDto }
-  | { readonly type: "cancel" };
-
-export interface PendingOp {
-  readonly opId: string;
-  readonly runId: string;
-  readonly createdAt: string;
-  /** Who made the change; see `MeetingHudApiClient.isFromOtherAccount`. */
-  readonly owner?: string | undefined;
-  readonly op: PendingOpPayload;
-}
-
-export interface ParkedOp {
-  readonly op: PendingOp;
-  readonly status: number;
-  readonly code: string;
-  readonly message: string;
-  readonly failedAt: string;
-}
-
-export interface FlushPendingOpsResult {
-  readonly flushed: number;
-  readonly remaining: number;
-  readonly parked: number;
-  readonly finished?: boolean | undefined;
-  readonly deleted?: boolean | undefined;
-}
-
-/** What the server now holds for a note or roll call after a queued edit was sent. */
-export type SavedEdit =
-  | {
-      readonly type: "note";
-      readonly noteId: string;
-      readonly path: string | null;
-      readonly kind: NoteKind;
-      readonly sentBody: string;
-      readonly saved: SavedNote;
-    }
-  | {
-      readonly type: "rollCall";
-      readonly sent: RollCallData;
-      readonly saved: SavedRollCall;
-    };
-
-export type SavedNote = Pick<RunNoteDto, "id" | "body" | "revision">;
-export type SavedRollCall = Pick<RunRollCallDto, "data" | "revision">;
-
-export interface FlushPendingOpsOptions {
-  readonly onSaved?: (edit: SavedEdit) => void;
-}
-
-function draftKey(runId: string, noteId: string): string {
-  return `${runId}::${noteId}`;
-}
-
-export function saveNoteDraft(draft: NoteDraft): void {
-  const all = readJsonRecord<NoteDraft>(NOTE_DRAFTS_STORAGE_KEY, memoryNoteDrafts);
-  all[draftKey(draft.runId, draft.noteId)] = draft;
-  memoryNoteDrafts = { ...all };
-  writeJson(NOTE_DRAFTS_STORAGE_KEY, all);
-}
-
-export function loadNoteDrafts(runId: string): NoteDraft[] {
-  const all = readJsonRecord<NoteDraft>(NOTE_DRAFTS_STORAGE_KEY, memoryNoteDrafts);
-  return Object.values(all).filter((draft) => draft.runId === runId);
-}
-
-export function clearNoteDraft(runId: string, noteId: string): void {
-  const all = readJsonRecord<NoteDraft>(NOTE_DRAFTS_STORAGE_KEY, memoryNoteDrafts);
-  const key = draftKey(runId, noteId);
-  if (key in all) {
-    const next: Record<string, NoteDraft> = {};
-    for (const [k, v] of Object.entries(all)) {
-      if (k !== key) next[k] = v;
-    }
-    memoryNoteDrafts = { ...next };
-    writeJson(NOTE_DRAFTS_STORAGE_KEY, next);
-  }
-}
-
-function readPendingOpsArray(): PendingOp[] {
-  if (storageDegraded) return [...memoryPendingOps];
-  const storage = getStorage();
-  if (!storage) return [...memoryPendingOps];
-  try {
-    const raw = storage.getItem(PENDING_OPS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as PendingOp[]) : [];
-  } catch {
-    storageDegraded = true;
-    storageWarning = STORAGE_WARNING_TEXT;
-    return [...memoryPendingOps];
-  }
-}
-
-export function enqueuePendingOp(op: PendingOp): void {
-  writePendingOps([...readPendingOpsArray(), op]);
-}
-
-function writePendingOps(queue: PendingOp[]): void {
-  memoryPendingOps = [...queue];
-  writeJson(PENDING_OPS_STORAGE_KEY, queue);
-}
-
-/**
- * Queues a note edit in place of the unsent edit of the same note, and returns what was queued.
- * The queued edit keeps the revision it started from, so the server can still tell when another
- * device saved in between. `builtOn` is the text this edit was typed over: when the unsent text is
- * something else, it came from another tab and is merged instead of replaced.
- */
-export function enqueueOrReplaceNoteOp(op: PendingOp, builtOn = ""): PendingOp {
-  const { op: edit } = op;
-  if (edit.type !== "note") {
-    enqueuePendingOp(op);
-    return op;
-  }
-  const isSameNote = (entry: PendingOp): boolean =>
-    entry.runId === op.runId && entry.op.type === "note" && entry.op.noteId === edit.noteId;
-  const queue = readPendingOpsArray();
-  const unsent = queue.find(isSameNote)?.op;
-  let queued = op;
-  if (unsent?.type === "note") {
-    const keepBase = unsent.payload.revision <= edit.payload.revision ? unsent : edit;
-    queued = {
-      ...op,
-      op: {
-        ...edit,
-        payload: {
-          ...edit.payload,
-          body: mergeConflictingNoteBodies(unsent.payload.body, edit.payload.body, builtOn),
-          revision: keepBase.payload.revision,
-        },
-        baseBody: keepBase.baseBody,
-        attemptedBody: unsent.attemptedBody,
-      },
-    };
-  }
-  writePendingOps([...queue.filter((entry) => !isSameNote(entry)), queued]);
-  // This text already holds the refused text it was typed over, so that refusal is settled by it.
-  const parked = readParkedOpsArray();
-  const open = parked.filter(
-    ({ op: entry }) => !(isSameNote(entry) && entry.op.type === "note" && entry.op.payload.body === builtOn),
-  );
-  if (open.length !== parked.length) writeParkedOps(open);
-  return queued;
-}
-
-/** Queues a roll-call change; same rules as `enqueueOrReplaceNoteOp`. */
-export function enqueueOrReplaceRollCallOp(op: PendingOp, builtOn: RollCallData): PendingOp {
-  const { op: edit } = op;
-  if (edit.type !== "rollCall") {
-    enqueuePendingOp(op);
-    return op;
-  }
-  const isSameRollCall = (entry: PendingOp): boolean =>
-    entry.runId === op.runId && entry.op.type === "rollCall";
-  const queue = readPendingOpsArray();
-  const unsent = queue.find(isSameRollCall)?.op;
-  let queued = op;
-  if (unsent?.type === "rollCall") {
-    const keepBase = unsent.payload.revision <= edit.payload.revision ? unsent : edit;
-    queued = {
-      ...op,
-      op: {
-        type: "rollCall",
-        payload: {
-          data: mergeConflictingRollCall(unsent.payload.data, edit.payload.data, builtOn),
-          revision: keepBase.payload.revision,
-        },
-        baseData: keepBase.baseData,
-      },
-    };
-  }
-  writePendingOps([...queue.filter((entry) => !isSameRollCall(entry)), queued]);
-  return queued;
-}
-
-export function listPendingOps(runId?: string): PendingOp[] {
-  const queue = readPendingOpsArray();
-  return runId ? queue.filter((entry) => entry.runId === runId) : queue;
-}
-
-export function removePendingOp(opId: string): void {
-  writePendingOps(readPendingOpsArray().filter((entry) => entry.opId !== opId));
-}
-
-function readParkedOpsArray(): ParkedOp[] {
-  if (storageDegraded) return [...memoryParkedOps];
-  const storage = getStorage();
-  if (!storage) return [...memoryParkedOps];
-  try {
-    const raw = storage.getItem(PARKED_OPS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as ParkedOp[]) : [];
-  } catch {
-    storageDegraded = true;
-    storageWarning = STORAGE_WARNING_TEXT;
-    return [...memoryParkedOps];
-  }
-}
-
-function writeParkedOps(parked: ParkedOp[]): void {
-  memoryParkedOps = [...parked];
-  writeJson(PARKED_OPS_STORAGE_KEY, parked);
-}
-
-export function listParkedOps(runId?: string): ParkedOp[] {
-  const parked = readParkedOpsArray();
-  return runId ? parked.filter((entry) => entry.op.runId === runId) : parked;
-}
-
-function isSameParkedLogicalOp(existing: PendingOp, incoming: PendingOp): boolean {
-  if (existing.opId === incoming.opId) return true;
-  if (existing.runId !== incoming.runId || existing.op.type !== incoming.op.type) {
-    return false;
-  }
-  if (existing.op.type === "note" && incoming.op.type === "note") {
-    return existing.op.noteId === incoming.op.noteId;
-  }
-  if (
-    existing.op.type === "rollCall" ||
-    existing.op.type === "finish" ||
-    existing.op.type === "cancel"
-  ) {
-    return true;
-  }
-  return false;
-}
-
-export function parkPendingOp(
-  entry: PendingOp,
-  error: MeetingApiError,
-  failedAt = new Date().toISOString(),
-): ParkedOp {
-  const parkedEntry: ParkedOp = {
-    op: entry,
-    status: error.status,
-    code: error.code,
-    message: error.message,
-    failedAt,
-  };
-  const rest = readParkedOpsArray().filter(
-    (item) => !isSameParkedLogicalOp(item.op, entry),
-  );
-  rest.push(parkedEntry);
-  writeParkedOps(rest);
-  return parkedEntry;
-}
-
-export function dismissParkedOp(opId: string): void {
-  const all = readParkedOpsArray();
-  const target = all.find((item) => item.op.opId === opId);
-  const next = all.filter((item) => item.op.opId !== opId);
-  writeParkedOps(next);
-  if (target && target.op.op.type === "note") {
-    clearNoteDraft(target.op.runId, target.op.op.noteId);
-  }
-}
-
-/** Forgets everything kept for a run that no longer exists. */
-export function discardRunOutbox(runId: string): void {
-  writePendingOps(readPendingOpsArray().filter((entry) => entry.runId !== runId));
-  writeParkedOps(readParkedOpsArray().filter((entry) => entry.op.runId !== runId));
-  for (const draft of loadNoteDrafts(runId)) clearNoteDraft(runId, draft.noteId);
-}
-
-export function retryParkedOp(opId: string): PendingOp | null {
-  const all = readParkedOpsArray();
-  const target = all.find((item) => item.op.opId === opId);
-  if (!target) return null;
-  const remaining = all.filter((item) => item.op.opId !== opId);
-  writeParkedOps(remaining);
-  return enqueueOrReplaceNoteOp(target.op);
-}
-
-const NOTE_MERGE_DIVIDER = "\n\n--- Unsynced local edit ---\n";
-
-/**
- * Keeps both texts when a note was edited in two places. `base` is the text the local edit started
- * from: where the remote note still holds exactly that text, the local edit takes its place.
- */
-export function mergeConflictingNoteBodies(
-  remoteBody: string,
-  localBody: string,
-  base = "",
-): string {
-  const remote = remoteBody.trim();
-  const local = localBody.trim();
-  const started = base.trim();
-  if (remote === local || local === started) return remoteBody;
-  if (remote === started || remote.length === 0) return localBody;
-  if (local.length === 0) return remoteBody;
-  if (remoteBody.includes(local)) return remoteBody;
-  if (localBody.includes(remote)) return localBody;
-  const blocks = remoteBody.split(NOTE_MERGE_DIVIDER);
-  const startedAt = started ? blocks.findIndex((block) => block.trim() === started) : -1;
-  if (startedAt >= 0) return blocks.with(startedAt, localBody).join(NOTE_MERGE_DIVIDER);
-  return `${remoteBody.trimEnd()}${NOTE_MERGE_DIVIDER}${localBody.trimStart()}`;
-}
-
-function sameRollCall(a: RollCallData, b: RollCallData): boolean {
-  return JSON.stringify([a.original, a.present, a.additional]) === JSON.stringify([b.original, b.present, b.additional]);
-}
-
-function dedupeStrings(items: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of items) {
-    const key = item.trim().toLowerCase();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    out.push(item);
-  }
-  return out;
-}
-
-/** Merges concurrent roll-call updates across two devices without losing added guests or attendance changes. */
-export function mergeConflictingRollCall(
-  remote: RollCallData,
-  local: RollCallData,
-  base?: RollCallData,
-): RollCallData {
-  if (base && sameRollCall(remote, base)) return local;
-  const original = dedupeStrings([...remote.original, ...local.original]);
-  const additional = dedupeStrings([...remote.additional, ...local.additional]);
-  const allNames = dedupeStrings([...original, ...additional]);
-
-  const remotePresent = new Set(remote.present.map((n) => n.toLowerCase()));
-  const localPresent = new Set(local.present.map((n) => n.toLowerCase()));
-  const basePresent = base ? new Set(base.present.map((n) => n.toLowerCase())) : null;
-  const baseAll = base
-    ? new Set([...base.original, ...base.additional].map((n) => n.toLowerCase()))
-    : null;
-
-  const present: string[] = [];
-  for (const name of allNames) {
-    const key = name.toLowerCase();
-    const inRemote = remotePresent.has(key);
-    const inLocal = localPresent.has(key);
-    if (basePresent && baseAll) {
-      const existedInBase = baseAll.has(key);
-      const wasInBase = basePresent.has(key);
-      if (!existedInBase) {
-        if (inRemote || inLocal) present.push(name);
-      } else if (inLocal !== wasInBase) {
-        if (inLocal) present.push(name);
-      } else if (inRemote) {
-        present.push(name);
-      }
-    } else if (inRemote || inLocal) {
-      present.push(name);
-    }
-  }
-
-  return { original, present, additional };
-}
-
-function isRevisionConflict(err: unknown): err is MeetingApiError {
-  return err instanceof MeetingApiError && err.isConflict && !err.isRunFinished;
-}
-
-type NoteEdit = Extract<PendingOpPayload, { type: "note" }>;
-type RollCallEdit = Extract<PendingOpPayload, { type: "rollCall" }>;
-
-/** Saves a note; when another device saved first, merges with its text and saves on top of that. */
-async function sendNote(client: MeetingHudApiClient, runId: string, edit: NoteEdit): Promise<SavedNote> {
-  const { payload } = edit;
-  try {
-    return (await client.upsertNote(runId, edit.noteId, payload)).note;
-  } catch (err) {
-    if (!isRevisionConflict(err)) throw err;
-    const current =
-      err.conflictData?.note ??
-      (await client.getRun(runId)).notes.find((note) => note.id === edit.noteId);
-    const base = current?.body === edit.attemptedBody ? edit.attemptedBody : edit.baseBody;
-    const { note } = await client.upsertNote(runId, current?.id ?? edit.noteId, {
-      ...payload,
-      body: mergeConflictingNoteBodies(current?.body ?? "", payload.body, base),
-      revision: (current?.revision ?? 0) + 1,
-    });
-    return note;
-  }
-}
-
-async function sendRollCall(client: MeetingHudApiClient, runId: string, edit: RollCallEdit): Promise<SavedRollCall> {
-  try {
-    return (await client.upsertRollCall(runId, edit.payload)).rollCall;
-  } catch (err) {
-    if (!isRevisionConflict(err)) throw err;
-    const current = err.conflictData?.rollCall ?? (await client.getRun(runId)).rollCall;
-    const { rollCall } = await client.upsertRollCall(runId, {
-      data:
-        current && current.revision > 0
-          ? mergeConflictingRollCall(current.data, edit.payload.data, edit.baseData)
-          : edit.payload.data,
-      revision: (current?.revision ?? 0) + 1,
-    });
-    return rollCall;
-  }
-}
-
-/** Takes a saved note edit off the queue and moves text typed while it was sending onto the saved note. */
-function settleNote(entry: PendingOp, edit: NoteEdit, saved: SavedNote): void {
-  const onSaved = (body: string): string =>
-    mergeConflictingNoteBodies(saved.body, body, edit.payload.body);
-  writePendingOps(
-    readPendingOpsArray().flatMap((other) => {
-      if (other.opId === entry.opId) return [];
-      if (other.runId !== entry.runId || other.op.type !== "note" || other.op.noteId !== edit.noteId) {
-        return [other];
-      }
-      const { payload } = other.op;
-      return [
-        {
-          ...other,
-          op: {
-            type: "note" as const,
-            noteId: saved.id,
-            payload: { ...payload, body: onSaved(payload.body), revision: saved.revision + 1 },
-            baseBody: saved.body,
-          },
-        },
-      ];
-    }),
-  );
-  const draft = loadNoteDrafts(entry.runId).find((item) => item.noteId === edit.noteId);
-  if (!draft) return;
-  const body = onSaved(draft.body);
-  if (body === saved.body || saved.id !== draft.noteId) clearNoteDraft(draft.runId, draft.noteId);
-  if (body !== saved.body) {
-    saveNoteDraft({
-      ...draft,
-      noteId: saved.id,
-      body,
-      revision: saved.revision + 1,
-      baseRevision: saved.revision,
-      baseBody: saved.body,
-    });
-  }
-}
-
-function settleRollCall(entry: PendingOp, edit: RollCallEdit, saved: SavedRollCall): void {
-  writePendingOps(
-    readPendingOpsArray().flatMap((other) => {
-      if (other.opId === entry.opId) return [];
-      if (other.runId !== entry.runId || other.op.type !== "rollCall") return [other];
-      return [
-        {
-          ...other,
-          op: {
-            type: "rollCall" as const,
-            payload: {
-              data: mergeConflictingRollCall(saved.data, other.op.payload.data, edit.payload.data),
-              revision: saved.revision + 1,
-            },
-            baseData: saved.data,
-          },
-        },
-      ];
-    }),
-  );
-}
-
-async function sendPendingOp(
-  client: MeetingHudApiClient,
-  entry: PendingOp,
-  onSaved: FlushPendingOpsOptions["onSaved"],
-): Promise<void> {
-  const { runId, op } = entry;
-  switch (op.type) {
-    case "note": {
-      const saved = await sendNote(client, runId, op);
-      settleNote(entry, op, saved);
-      onSaved?.({
-        type: "note",
-        noteId: op.noteId,
-        path: op.payload.path ?? null,
-        kind: op.payload.kind,
-        sentBody: op.payload.body,
-        saved,
-      });
-      return;
-    }
-    case "rollCall": {
-      const saved = await sendRollCall(client, runId, op);
-      settleRollCall(entry, op, saved);
-      onSaved?.({ type: "rollCall", sent: op.payload.data, saved });
-      return;
-    }
-    case "events":
-      await client.appendEvents(runId, op.events);
-      break;
-    case "ratings":
-      await client.updateRatings(runId, op.ratings);
-      break;
-    case "bounds":
-      await client.updateBounds(runId, op.payload);
-      break;
-    case "finish":
-      await client.finishRun(runId, op.payload);
-      break;
-    case "cancel":
-      await client.deleteRun(runId).catch((err: unknown) => {
-        // Already gone is what was asked for.
-        if (!(err instanceof MeetingApiError && err.isNotFound)) throw err;
-      });
-      discardRunOutbox(runId);
-      return;
-  }
-  removePendingOp(entry.opId);
-}
-
-/** Remembers note text that was sent without an answer, in the edit now queued for that note. */
-function rememberAttempt(entry: PendingOp): void {
-  const { op: tried } = entry;
-  if (tried.type !== "note") return;
-  writePendingOps(
-    readPendingOpsArray().map((other) =>
-      other.runId === entry.runId && other.op.type === "note" && other.op.noteId === tried.noteId
-        ? { ...other, op: { ...other.op, attemptedBody: tried.payload.body } }
-        : other,
-    ),
-  );
-}
-
-/** Sends a run's queued changes in order, stopping at the first one that has to wait. */
-export async function flushPendingOps(
-  client: MeetingHudApiClient,
-  runId: string,
-  options?: FlushPendingOpsOptions,
-): Promise<FlushPendingOpsResult> {
-  // Read again for each change: typing can replace a queued note while another change is sending.
-  const sendable = (): PendingOp[] => listPendingOps(runId).filter((entry) => client.canSend(entry));
-  let flushed = 0;
-  let parked = 0;
-  let finished = false;
-  let deleted = false;
-
-  for (let entry = sendable()[0]; entry; entry = sendable()[0]) {
-    try {
-      await sendPendingOp(client, entry, options?.onSaved);
-      flushed += 1;
-      if (entry.op.type === "finish") finished = true;
-      if (entry.op.type === "cancel") deleted = true;
-    } catch (err) {
-      if (!(err instanceof MeetingApiError)) throw err;
-      if (err.isTransient || isRevisionConflict(err)) {
-        rememberAttempt(entry);
-        break;
-      }
-      removePendingOp(entry.opId);
-      parkPendingOp(entry, err, client.serverNow().toISOString());
-      parked += 1;
-    }
-  }
-
-  return {
-    flushed,
-    remaining: sendable().length,
-    parked,
-    ...(finished ? { finished: true } : {}),
-    ...(deleted ? { deleted: true } : {}),
-  };
-}
-
 // ── TanStack Query Keys & Hooks ──────────────────────────────────────────────
 
 export const meetingQueryKeys = {
@@ -1707,23 +1036,24 @@ export function useMeetingLibrary(
 export function useMeetingType(
   client: MeetingHudApiClient,
   id: string | undefined,
+  enabled = true,
 ): UseQueryResult<MeetingTypeResponseDto, MeetingApiError> {
   return useQuery<MeetingTypeResponseDto, MeetingApiError>({
     queryKey: meetingQueryKeys.type(id ?? ""),
     queryFn: () => client.getMeetingType(id ?? ""),
-    enabled: Boolean(id),
+    enabled: enabled && Boolean(id),
   });
 }
 
 export function useMeetingRun(
   client: MeetingHudApiClient,
   id: string | undefined,
-  sinceSeq?: number,
+  enabled = true,
 ): UseQueryResult<RunSnapshotDto, MeetingApiError> {
   return useQuery<RunSnapshotDto, MeetingApiError>({
     queryKey: meetingQueryKeys.run(id ?? ""),
-    queryFn: () => client.getRun(id ?? "", sinceSeq),
-    enabled: Boolean(id),
+    queryFn: () => client.getRun(id ?? ""),
+    enabled: enabled && Boolean(id),
   });
 }
 
@@ -1831,7 +1161,10 @@ export function useMeetingMutations(
       await client.deleteMeetingType(id);
       return undefined;
     },
-    onSuccess: invalidateLibraryAndTypes,
+    onSuccess: (_data, id) => {
+      queryClient.removeQueries({ queryKey: meetingQueryKeys.type(id) });
+      void invalidateLibraryAndTypes();
+    },
   });
 
   const createRun = useMutation<
@@ -1926,9 +1259,9 @@ export function useMeetingMutations(
       await client.deleteRun(runId);
       return undefined;
     },
-    onSuccess: async (_data, runId) => {
+    onSuccess: (_data, runId) => {
       queryClient.removeQueries({ queryKey: meetingQueryKeys.run(runId) });
-      await queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() });
+      void queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() });
     },
   });
 

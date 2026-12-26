@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
+import { ConfirmPanel } from "../components/ConfirmPanel";
 import { CopyButton } from "../components/CopyButton";
 import {
   getDesktopBridge,
@@ -10,7 +11,6 @@ import {
   useMeetingMutations,
   useMeetingRun,
 } from "../data/meeting-hud-api";
-import { useConfirmFocus } from "../components/use-confirm-focus";
 import { WithMeetingClient } from "../components/hud/use-meeting-session-client";
 import { exportFileName, workbookCsv } from "../lib/exports";
 import { absoluteUrl } from "../lib/links";
@@ -70,8 +70,9 @@ function MeetingSummaryPageContent({
     if (providedDesktopBridge !== undefined) return providedDesktopBridge;
     return getDesktopBridge();
   }, [providedDesktopBridge]);
-  const runQuery = useMeetingRun(client, runId);
   const { createShareLink, deleteRun } = useMeetingMutations(client);
+  const isDeleted = deleteRun.isPending || deleteRun.isSuccess;
+  const runQuery = useMeetingRun(client, runId, !isDeleted);
 
   const [shareUrl, setShareUrl] = useState<string | null>(null);
   const [shareError, setShareError] = useState<string | null>(null);
@@ -80,7 +81,6 @@ function MeetingSummaryPageContent({
   const [fileError, setFileError] = useState<string | null>(null);
   const [isSavingFile, setIsSavingFile] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const { safeRef, triggerRef } = useConfirmFocus(confirmDelete, () => { setConfirmDelete(false); });
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const snapshot = runQuery.data;
@@ -310,7 +310,7 @@ function MeetingSummaryPageContent({
             {createShareLink.isPending ? "Creating link…" : "Share live view"}
           </button>
           <button
-            ref={triggerRef}
+            id="delete-meeting-run"
             type="button"
             className="button button--danger"
             onClick={() => { setConfirmDelete(true); }}
@@ -334,7 +334,12 @@ function MeetingSummaryPageContent({
       ) : null}
 
       {confirmDelete ? (
-        <div className="meeting-confirm" role="alertdialog" aria-label="Confirm delete meeting run">
+        <ConfirmPanel
+          className="meeting-confirm"
+          label="Confirm delete meeting run"
+          returnFocusId="delete-meeting-run"
+          onCancel={() => { setConfirmDelete(false); }}
+        >
           <p>Delete this meeting run permanently?</p>
           <div className="button-row">
             <button
@@ -346,7 +351,6 @@ function MeetingSummaryPageContent({
               {deleteRun.isPending ? "Deleting…" : "Confirm delete"}
             </button>
             <button
-              ref={safeRef}
               type="button"
               className="button button--quiet"
               onClick={() => { setConfirmDelete(false); }}
@@ -355,7 +359,7 @@ function MeetingSummaryPageContent({
             </button>
           </div>
           {deleteError ? <p className="field__error">{deleteError}</p> : null}
-        </div>
+        </ConfirmPanel>
       ) : null}
 
       <section

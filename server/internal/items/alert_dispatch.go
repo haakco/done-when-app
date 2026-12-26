@@ -15,16 +15,12 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 )
 
 const (
 	defaultAlertDispatchTimeout = 5 * time.Second
 	defaultWebhookDNSLookupTime = 3 * time.Second
-	defaultAlertQueueSize       = 128
-	defaultAlertWorkerCount     = 4
-	defaultAlertMaxAttempts     = 3
 )
 
 var (
@@ -51,9 +47,11 @@ var (
 		"::1/128",     // IPv6 loopback
 		"100::/64",    // IPv6 discard
 		"2001:db8::/32",
-		"64:ff9b::/96",   // NAT64, reaches any IPv4 address
-		"64:ff9b:1::/48", // Local-use NAT64
-		"2002::/16",      // 6to4, reaches any IPv4 address
+		// Transition ranges that carry an IPv4 address, which may be private.
+		"64:ff9b::/96",   // NAT64
+		"64:ff9b:1::/48", // NAT64 local use
+		"2002::/16",      // 6to4
+		"2001::/32",      // Teredo
 		"fc00::/7",       // IPv6 ULA
 		"fe80::/10",      // IPv6 link-local
 		"ff00::/8",       // IPv6 multicast
@@ -160,8 +158,10 @@ func validateWebhookEndpointWithPolicy(ctx context.Context, raw string, allowIns
 	return nil
 }
 
-// AlertDeliveryJob describes a single persisted alert delivery ready to dispatch.
+// AlertDeliveryJob describes a single claimed alert delivery ready to dispatch.
+// DeliveryUUID stays the same across retries so receivers can drop repeats.
 type AlertDeliveryJob struct {
+	Attempt        int
 	DeliveryUUID   string
 	ItemUUID       string
 	RuleUUID       string
@@ -446,205 +446,4 @@ func signWebhookPayload(secret string, payload []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(payload)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
-}
-
-// alertQueueItem pairs an AlertDeliveryJob with its timestamp and optional batch WaitGroup.
-type alertQueueItem struct {
-	job     AlertDeliveryJob
-	now     time.Time
-	batchWG *sync.WaitGroup
-}
-
-// alertWorker dispatches alert jobs asynchronously through a bounded queue with limited retries.
-type alertWorker struct {
-	mu       sync.Mutex
-	queue    chan alertQueueItem
-	stopCh   chan struct{}
-	workerWG sync.WaitGroup
-	inFlight sync.WaitGroup
-	started  bool
-	closed   bool
-
-	svc         *Service
-	maxAttempts int
-	backoff     []time.Duration
-}
-
-func newAlertWorker(svc *Service) *alertWorker {
-	return &alertWorker{
-		queue:       make(chan alertQueueItem, defaultAlertQueueSize),
-		stopCh:      make(chan struct{}),
-		svc:         svc,
-		maxAttempts: defaultAlertMaxAttempts,
-		backoff:     []time.Duration{100 * time.Millisecond, 300 * time.Millisecond},
-	}
-}
-
-func (w *alertWorker) ensureStartedLocked() {
-	if w.started {
-		return
-	}
-	w.started = true
-	for range defaultAlertWorkerCount {
-		w.workerWG.Add(1)
-		go w.loop()
-	}
-}
-
-func (w *alertWorker) enqueue(jobs []AlertDeliveryJob, now time.Time, batchWG *sync.WaitGroup) {
-	w.mu.Lock()
-	if w.closed {
-		w.mu.Unlock()
-		w.logPostponed(len(jobs), "worker_closed")
-		return
-	}
-	w.ensureStartedLocked()
-	w.mu.Unlock()
-
-	for _, job := range jobs {
-		w.inFlight.Add(1)
-		if batchWG != nil {
-			batchWG.Add(1)
-		}
-		item := alertQueueItem{job: job, now: now, batchWG: batchWG}
-		select {
-		case w.queue <- item:
-		default:
-			w.inFlight.Done()
-			if batchWG != nil {
-				batchWG.Done()
-			}
-			w.logPostponed(1, "queue_full")
-		}
-	}
-}
-
-func (w *alertWorker) loop() {
-	defer w.workerWG.Done()
-	for {
-		select {
-		case item, ok := <-w.queue:
-			if !ok {
-				return
-			}
-			w.processOne(item)
-		case <-w.stopCh:
-			for {
-				select {
-				case item, ok := <-w.queue:
-					if !ok {
-						return
-					}
-					w.processOne(item)
-				default:
-					return
-				}
-			}
-		}
-	}
-}
-
-func (w *alertWorker) processOne(item alertQueueItem) {
-	defer w.inFlight.Done()
-	if item.batchWG != nil {
-		defer item.batchWG.Done()
-	}
-	dispatcher := w.svc.getAlertDispatcher()
-	if dispatcher == nil {
-		return
-	}
-
-	var res AlertDispatchResult
-	attempts := max(1, w.maxAttempts)
-	for attempt := range attempts {
-		attemptCtx, cancel := context.WithTimeout(context.Background(), defaultAlertDispatchTimeout)
-		res = dispatcher.Dispatch(attemptCtx, item.job)
-		cancel()
-		if res.Err == nil || !isRetryableAlertFailure(res) {
-			break
-		}
-		if attempt+1 < attempts && attempt < len(w.backoff) {
-			timer := time.NewTimer(w.backoff[attempt])
-			select {
-			case <-timer.C:
-			case <-w.stopCh:
-				timer.Stop()
-				break
-			}
-		}
-	}
-
-	outcome := AlertOutcomeSent
-	if res.Err != nil {
-		outcome = AlertOutcomeFailed
-		w.svc.logger.Error("alert_delivery_failed",
-			"delivery_uuid", item.job.DeliveryUUID,
-			"item_uuid", item.job.ItemUUID,
-			"rule_type", item.job.RuleType,
-			"channel", item.job.Channel,
-			"status_code", res.StatusCode,
-			"error_class", res.ErrorClass,
-			"err", res.Err,
-		)
-	}
-	updateCtx, cancel := context.WithTimeout(context.Background(), defaultAlertDispatchTimeout)
-	defer cancel()
-	if err := w.svc.store.UpdateAlertDeliveryOutcome(updateCtx, item.job.DeliveryUUID, outcome, res.StatusCode, res.ErrorClass, item.now); err != nil {
-		w.svc.logger.Error("alert_delivery_status_update_failed", "delivery_uuid", item.job.DeliveryUUID, "err", err)
-	}
-}
-
-// logPostponed records deliveries that stay pending until the maintenance job claims them.
-func (w *alertWorker) logPostponed(count int, reason string) {
-	w.svc.logger.Warn("alert_delivery_postponed", "count", count, "reason", reason)
-}
-
-func isRetryableAlertFailure(res AlertDispatchResult) bool {
-	if res.ErrorClass == "ssrf_blocked" || res.ErrorClass == "invalid_request" ||
-		res.ErrorClass == "channel_unconfigured" || res.ErrorClass == "unsupported_channel" ||
-		res.ErrorClass == "missing_recipient" {
-		return false
-	}
-	if res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusTooManyRequests {
-		return false
-	}
-	return true
-}
-
-func (w *alertWorker) drain(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() {
-		w.inFlight.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (w *alertWorker) close(ctx context.Context) error {
-	w.mu.Lock()
-	if !w.closed {
-		w.closed = true
-		close(w.stopCh)
-	}
-	started := w.started
-	w.mu.Unlock()
-	if !started {
-		return nil
-	}
-	done := make(chan struct{})
-	go func() {
-		w.workerWG.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }

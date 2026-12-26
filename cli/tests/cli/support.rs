@@ -326,7 +326,7 @@ fn route(
         }
         ("GET", "/api/v1/app/forecast/latest") => match item.forecast_version {
             Some(version) => conditional(request, version, forecast(item)),
-            None => problem(404, "app_forecast_not_found"),
+            None => (204, None, String::new()),
         },
         ("POST", "/api/v1/app/item/estimates") => ok(json!({
             "estimateUuid": "e-1", "estimatedAt": body["estimatedAt"].as_str().unwrap_or("2026-11-18T00:00:00Z"),

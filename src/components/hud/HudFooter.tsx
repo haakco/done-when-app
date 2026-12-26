@@ -1,14 +1,14 @@
 import { useState } from "react";
-import type { ParkedOp } from "../../data/meeting-hud-api";
+import type { PendingOp } from "../../data/meeting-outbox";
+import { ConfirmPanel } from "../ConfirmPanel";
 import type { SyncStatusState } from "./hud-helpers";
-import { useConfirmFocus } from "../use-confirm-focus";
 
 export interface HudFooterProps {
   readonly readOnly: boolean;
   readonly isCompleted: boolean;
   readonly syncStatus: SyncStatusState;
   readonly isDeleting?: boolean;
-  readonly parkedOps?: readonly ParkedOp[] | undefined;
+  readonly parkedOps?: readonly PendingOp[] | undefined;
   readonly storageWarning?: string | null | undefined;
   readonly onRetryParked?: ((opId: string) => void) | undefined;
   readonly onDismissParked?: ((opId: string) => void) | undefined;
@@ -35,9 +35,6 @@ export function HudFooter({
   onConfirmCancel,
 }: HudFooterProps) {
   const [confirmingCancel, setConfirmingCancel] = useState(false);
-  const { safeRef, triggerRef } = useConfirmFocus(confirmingCancel, () => {
-    setConfirmingCancel(false);
-  });
   const firstParked = parkedOps[0];
 
   return (
@@ -50,7 +47,7 @@ export function HudFooter({
       {!readOnly && firstParked ? (
         <div className="hud-save-error-bar" role="alert">
           <span className="hud-save-error-text">
-            Not saved: {firstParked.message}
+            Not saved: {firstParked.refusal?.message}
             {parkedOps.length > 1 ? ` (+${parkedOps.length - 1} more)` : ""}
           </span>
           <span className="hud-save-error-actions">
@@ -59,7 +56,7 @@ export function HudFooter({
                 type="button"
                 className="hud-chip hud-chip--select"
                 onClick={() => {
-                  onRetryParked(firstParked.op.opId);
+                  onRetryParked(firstParked.opId);
                 }}
               >
                 Retry
@@ -70,7 +67,7 @@ export function HudFooter({
                 type="button"
                 className="hud-chip hud-chip--quiet"
                 onClick={() => {
-                  onDismissParked(firstParked.op.opId);
+                  onDismissParked(firstParked.opId);
                 }}
               >
                 Dismiss
@@ -105,7 +102,14 @@ export function HudFooter({
 
         {!readOnly && !isCompleted && onConfirmCancel ? (
           confirmingCancel ? (
-            <span className="hud-cancel-confirm" role="alertdialog" aria-label="Confirm delete run">
+            <ConfirmPanel
+              className="hud-cancel-confirm"
+              label="Confirm delete run"
+              returnFocusId="hud-delete-run"
+              onCancel={() => {
+                setConfirmingCancel(false);
+              }}
+            >
               <span>Delete run?</span>
               <button
                 type="button"
@@ -116,7 +120,6 @@ export function HudFooter({
                 {isDeleting ? "Deleting…" : "Confirm"}
               </button>
               <button
-                ref={safeRef}
                 type="button"
                 className="hud-chip hud-chip--quiet"
                 disabled={isDeleting}
@@ -126,10 +129,10 @@ export function HudFooter({
               >
                 Keep
               </button>
-            </span>
+            </ConfirmPanel>
           ) : (
             <button
-              ref={triggerRef}
+              id="hud-delete-run"
               type="button"
               className="hud-chip hud-chip--danger"
               onClick={() => {

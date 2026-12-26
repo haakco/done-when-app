@@ -4,24 +4,23 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { createFakeRealtimeChannel } from "@haakco/custd-sdk/testing";
 import {
-  MeetingApiError,
   MeetingHudApiClient,
   claimStoredOwnerTokenIfSignedIn,
-  clearInMemoryOutboxState,
-  enqueueOrReplaceNoteOp,
-  enqueuePendingOp,
-  flushPendingOps,
-  listParkedOps,
-  listPendingOps,
   meetingQueryKeys,
   noteIdForPath,
-  parkPendingOp,
   saveStoredOwnerToken,
-  type PendingOp,
   type RunNoteDto,
   type RunRatingDto,
   type RunSnapshotDto,
+  type UpsertNoteRequestDto,
 } from "../../data/meeting-hud-api";
+import {
+  clearInMemoryOutboxState,
+  flushPendingOps,
+  listParkedOps,
+  listPendingOps,
+  queueNote,
+} from "../../data/meeting-outbox";
 import { MeetingHudPage } from "../../pages/MeetingHudPage";
 import { MeetingLibraryPage } from "../../pages/MeetingLibraryPage";
 import { MeetingShareHudPage } from "../../pages/MeetingShareHudPage";
@@ -51,7 +50,7 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
-/** The meeting API's rules that matter here: a note is taken only at the stored revision plus one. */
+/** The meeting API's rules that matter here: a note is taken only when baseRevision matches the stored revision. */
 class FakeMeetingServer {
   notes = new Map<string, RunNoteDto>();
   ratings: RunRatingDto[] = [];
@@ -74,7 +73,7 @@ class FakeMeetingServer {
     if (early) return early;
     if (url.endsWith("/realtime-grant")) return json({ error: "off", message: "off" }, 503);
     const noteId = /\/notes\/([^/]+)$/.exec(url)?.[1];
-    if (method === "PUT" && noteId) return this.putNote(noteId, body as RunNoteDto);
+    if (method === "PUT" && noteId) return this.putNote(noteId, body as UpsertNoteRequestDto);
     if (method === "PUT" && url.endsWith("/ratings")) {
       for (const rating of (body as RunSnapshotDto).ratings) {
         this.ratings = this.ratings.filter((entry) => entry.participant !== rating.participant);
@@ -95,15 +94,24 @@ class FakeMeetingServer {
     return json(this.snapshot());
   };
 
-  putNote(id: string, write: Pick<RunNoteDto, "path" | "kind" | "body" | "revision">): Response {
-    const { body, revision } = write;
+  putNote(id: string, write: UpsertNoteRequestDto): Response {
+    const { body, baseRevision } = write;
     const current = this.notes.get(id);
-    const stored = current ?? { ...write, id, runId: RUN_ID, body: "", revision: 0, createdAt: NOW, updatedAt: NOW };
+    const stored: RunNoteDto = current ?? {
+      id,
+      runId: RUN_ID,
+      ...(write.path ? { path: write.path } : {}),
+      kind: write.kind,
+      body: "",
+      revision: 0,
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
     if (current?.body !== body) {
-      if (revision !== stored.revision + 1) {
+      if (baseRevision !== stored.revision) {
         return json({ error: "conflict", message: "Stale revision", note: stored }, 409);
       }
-      this.notes.set(id, { ...stored, body, revision });
+      this.notes.set(id, { ...stored, body, revision: stored.revision + 1 });
       this.changeSeq += 1;
     }
     return json({ note: this.notes.get(id), changeSeq: this.changeSeq, serverTime: NOW });
@@ -133,16 +141,17 @@ class FakeMeetingServer {
 }
 
 const FIRST_NOTE = noteIdForPath("plan/first");
-const DIVIDER = "\n\n--- Unsynced local edit ---\n";
 
-function noteOp(opId: string, body: string, revision = 1, owner?: string): PendingOp {
-  return {
-    opId,
-    runId: RUN_ID,
-    createdAt: NOW,
-    owner,
-    op: { type: "note", noteId: FIRST_NOTE, payload: { path: "plan/first", kind: "item", body, revision } },
-  };
+function queueFirstNote(body: string, options: { shown?: string; owner?: string; runId?: string } = {}): void {
+  queueNote({
+    runId: options.runId ?? RUN_ID,
+    noteId: FIRST_NOTE,
+    path: "plan/first",
+    kind: "item",
+    shown: options.shown ?? "",
+    body,
+    owner: options.owner,
+  });
 }
 
 function renderPage(path: string, element: React.ReactElement, route: string) {
@@ -188,7 +197,7 @@ async function typeAndPause(box: HTMLTextAreaElement, text: string) {
   fireEvent.change(box, { target: { value: text } });
   await waitFor(() => {
     const queued = listPendingOps(RUN_ID).find((entry) => entry.op.type === "note")?.op;
-    expect(queued?.type === "note" ? queued.payload.body : null).toContain(text);
+    expect(queued?.type === "note" ? queued.edit.value : null).toContain(text);
   });
 }
 
@@ -212,26 +221,24 @@ describe("notes edited in two places", () => {
     await typeAndPause(box, "mine");
     await typeAndPause(box, "mine, longer");
     await typeAndPause(box, "mine, longer still");
-    server.putNote(FIRST_NOTE, { path: "plan/first", kind: "item", body: "DEVICE A TEXT", revision: 1 });
+    server.putNote(FIRST_NOTE, { path: "plan/first", kind: "item", body: "DEVICE A TEXT", baseRevision: 0 });
     goOnline(server);
     await waitFor(() => {
-      expect(server.notes.get(FIRST_NOTE)?.body).toBe(`DEVICE A TEXT${DIVIDER}mine, longer still`);
+      expect(server.notes.get(FIRST_NOTE)?.body).toBe("DEVICE A TEXT\nmine, longer still");
     });
     await waitFor(() => {
-      expect(box.value).toBe(`DEVICE A TEXT${DIVIDER}mine, longer still`);
+      expect(box.value).toBe("DEVICE A TEXT\nmine, longer still");
     });
   });
 
   it("keeps text two offline tabs typed into the same note", () => {
-    enqueueOrReplaceNoteOp(noteOp("tab-1", "from tab one"), "");
-    enqueueOrReplaceNoteOp(noteOp("tab-2", "from tab two"), "");
-    enqueueOrReplaceNoteOp(noteOp("tab-1b", "from tab one, more"), "from tab one");
+    queueFirstNote("from tab one", { shown: "" });
+    queueFirstNote("from tab two", { shown: "" });
+    queueFirstNote("from tab one, more", { shown: "from tab one" });
     const [queued, ...others] = listPendingOps(RUN_ID);
     expect(others).toEqual([]);
-    expect(queued?.op.type === "note" ? queued.op.payload : null).toMatchObject({
-      body: `from tab one, more${DIVIDER}from tab two`,
-      revision: 1,
-    });
+    expect(queued?.op.type === "note" ? queued.op.edit.value : null).toContain("from tab one, more");
+    expect(queued?.op.type === "note" ? queued.op.edit.value : null).toContain("from tab two");
   });
 
   it("does not repeat text when a save landed but its answer was lost", async () => {
@@ -239,13 +246,13 @@ describe("notes edited in two places", () => {
     server.intercept = (method, _path, body) => {
       if (method !== "PUT") return undefined;
       server.intercept = undefined;
-      server.putNote(FIRST_NOTE, body as RunNoteDto);
+      server.putNote(FIRST_NOTE, body as UpsertNoteRequestDto);
       throw new TypeError("Connection lost");
     };
     const client = new MeetingHudApiClient({ fetchImpl: server.fetch });
-    enqueueOrReplaceNoteOp(noteOp("a", "first draft of it"));
+    queueFirstNote("first draft of it");
     await flushPendingOps(client, RUN_ID);
-    enqueueOrReplaceNoteOp(noteOp("b", "rewritten"), "first draft of it");
+    queueFirstNote("rewritten", { shown: "first draft of it" });
     await flushPendingOps(client, RUN_ID);
     expect(server.notes.get(FIRST_NOTE)?.body).toBe("rewritten");
   });
@@ -253,7 +260,7 @@ describe("notes edited in two places", () => {
   it("adds text typed during a conflicting save once", async () => {
     const server = new FakeMeetingServer();
     const { box } = await openHud(server);
-    server.putNote(FIRST_NOTE, { path: "plan/first", kind: "item", body: "OTHER", revision: 1 });
+    server.putNote(FIRST_NOTE, { path: "plan/first", kind: "item", body: "OTHER", baseRevision: 0 });
     let release: (() => void) | undefined;
     server.intercept = (method) =>
       method === "PUT"
@@ -271,10 +278,10 @@ describe("notes edited in two places", () => {
     fireEvent.change(box, { target: { value: "first and more" } });
     act(() => release?.());
     await waitFor(() => {
-      expect(server.notes.get(FIRST_NOTE)?.body).toBe(`OTHER${DIVIDER}first and more`);
+      expect(server.notes.get(FIRST_NOTE)?.body).toBe("OTHER\nfirst and more");
     });
     await waitFor(() => {
-      expect(box.value).toBe(`OTHER${DIVIDER}first and more`);
+      expect(box.value).toBe("OTHER\nfirst and more");
     });
   });
 });
@@ -290,17 +297,13 @@ describe("the note box", () => {
     server.activePath = "plan/second";
     server.changeSeq += 1;
     await sync();
-    await waitFor(() => {
-      expect(isCurrent("plan/second")).toBe(true);
-    });
+    await screen.findByText("Meeting moved to Second");
     expect(screen.getByRole("textbox", { name: "Notes · First" })).toBe(box);
     fireEvent.change(box, { target: { value: "abcdef" } });
     await waitFor(() => {
       expect(server.notes.get(FIRST_NOTE)?.body).toBe("abcdef");
     });
-    act(() => {
-      box.blur();
-    });
+    fireEvent.click(screen.getByRole("button", { name: "Go there" }));
     expect(screen.getByRole("textbox", { name: "Notes · Second" })).toBe(box);
     expect(box.value).toBe("");
   });
@@ -314,11 +317,11 @@ describe("sending changes", () => {
       bearerTokenProvider: () => (signInWorks ? Promise.resolve("t") : Promise.reject(new Error("503"))),
       fetchImpl: server.fetch,
     });
-    enqueuePendingOp(noteOp("a", "keep me"));
-    expect(await flushPendingOps(client, RUN_ID)).toEqual({ flushed: 0, remaining: 1, parked: 0 });
+    queueFirstNote("keep me");
+    expect(await flushPendingOps(client, RUN_ID)).toMatchObject({ flushed: 0, remaining: 1, parked: 0 });
     expect(server.authorizations).toEqual([]);
     signInWorks = true;
-    expect(await flushPendingOps(client, RUN_ID)).toEqual({ flushed: 1, remaining: 0, parked: 0 });
+    expect(await flushPendingOps(client, RUN_ID)).toMatchObject({ flushed: 1, remaining: 0, parked: 0 });
   });
 
   it("gives up on a request that never answers and keeps the change", async () => {
@@ -337,8 +340,8 @@ describe("sending changes", () => {
           });
         }),
     });
-    enqueuePendingOp(noteOp("a", "keep me"));
-    expect(await flushPendingOps(client, RUN_ID)).toEqual({ flushed: 0, remaining: 1, parked: 0 });
+    queueFirstNote("keep me");
+    expect(await flushPendingOps(client, RUN_ID)).toMatchObject({ flushed: 0, remaining: 1, parked: 0 });
   });
 
   it("holds changes made before signing in until their meeting has joined the account", async () => {
@@ -352,7 +355,7 @@ describe("sending changes", () => {
           : json({ error: "down", message: "down" }, 503)
         : undefined;
     const client = new MeetingHudApiClient({ bearerToken: "t", accountKey: "me", fetchImpl: server.fetch });
-    enqueuePendingOp(noteOp("a", "keep me", 1, "link"));
+    queueFirstNote("keep me", { owner: "link" });
     await expect(claimStoredOwnerTokenIfSignedIn(client)).rejects.toThrow();
     expect((await flushPendingOps(client, RUN_ID)).flushed).toBe(0);
     expect(listParkedOps()).toEqual([]);
@@ -363,9 +366,12 @@ describe("sending changes", () => {
 
   it("offers to copy or dismiss changes that can never be sent", async () => {
     const server = new FakeMeetingServer();
-    parkPendingOp(noteOp("a", "words of a deleted meeting"), new MeetingApiError(404, "not_found", "Not found"));
-    enqueuePendingOp({ ...noteOp("b", "someone else's words", 1, "other-account"), runId: "run-2" });
+    server.intercept = () => json({ error: "not_found", message: "Not found" }, 404);
     const client = new MeetingHudApiClient({ bearerToken: "t", accountKey: "me", fetchImpl: server.fetch });
+    queueFirstNote("words of a deleted meeting", { owner: "me" });
+    await flushPendingOps(client, RUN_ID);
+    server.intercept = undefined;
+    queueFirstNote("someone else's words", { owner: "other-account", runId: "run-2" });
     render(
       <QueryClientProvider client={new QueryClient()}>
         <MemoryRouter>
@@ -442,7 +448,7 @@ describe("finishing and deleting", () => {
     server.intercept = (method) => (method === "DELETE" ? json({ error: "down", message: "down" }, 503) : undefined);
     const { box } = await openHud(server);
     fireEvent.click(screen.getByRole("button", { name: "Delete run" }));
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Keep" }));
+    expect(document.activeElement).toBe(screen.getByRole("alertdialog", { name: "Confirm delete run" }));
     fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     await screen.findByText("Delete waiting to send");
     expect(box.disabled).toBe(true);

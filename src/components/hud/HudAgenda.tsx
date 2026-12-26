@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router";
+import { ConfirmPanel } from "../ConfirmPanel";
 import {
   formatDuration,
   formatMinutes,
@@ -18,11 +19,11 @@ import {
   DONE_ROW_PATH,
   PACE_STATUS_LABEL,
   formatMachineAction,
+  getDonePath,
   getOpenCheckableLabels,
   getVisibleLeaves,
   isItemCheckable,
 } from "./hud-helpers";
-import { useConfirmFocus } from "../use-confirm-focus";
 
 export interface HudAgendaProps {
   readonly runId: string;
@@ -36,7 +37,9 @@ export interface HudAgendaProps {
   readonly isCompleted: boolean;
   /** Set while a finish or delete waits to be sent; editing is locked until then. */
   readonly waitingMessage?: string | null;
-  readonly isFinishing?: boolean;
+  readonly finishPending?: boolean;
+  readonly unsentCount?: number;
+  readonly refusedCount?: number;
   readonly confirmingFinish?: boolean;
   /** Names of what could not be saved, so nobody finishes without knowing. */
   readonly unsavedLabels?: readonly string[];
@@ -53,7 +56,7 @@ export interface HudAgendaProps {
   readonly onRequestFinish?: (() => void) | undefined;
   readonly onFinish?: (() => void) | undefined;
   readonly onConfirmFinish?: (() => void) | undefined;
-  readonly onCancelConfirmFinish?: (() => void) | undefined;
+  readonly onCancelConfirmFinish: () => void;
 }
 
 interface RatingRowsProps {
@@ -295,13 +298,13 @@ function LeafRow({
             </span>
           ) : null}
         </button>
-        {isActive && checkable && !readOnly && !isCompleted && onDoneAndNext ? (
+        {isActive && !readOnly && !isCompleted && onDoneAndNext ? (
           <button
             type="button"
             className="hud-chip hud-chip--select hud-done-next-btn"
             onClick={onDoneAndNext}
           >
-            Done, next
+            {getDonePath(section, item) ? "Done, next" : "Next"}
           </button>
         ) : null}
       </div>
@@ -337,6 +340,10 @@ function sectionClassName(
   return classes.join(" ");
 }
 
+function countChanges(count: number): string {
+  return count === 1 ? "1 change is" : `${count} changes are`;
+}
+
 export function HudAgenda({
   runId,
   template,
@@ -348,7 +355,9 @@ export function HudAgenda({
   readOnly,
   isCompleted,
   waitingMessage = null,
-  isFinishing = false,
+  finishPending = false,
+  unsentCount = 0,
+  refusedCount = 0,
   confirmingFinish = false,
   unsavedLabels = [],
   onRetryUnsaved,
@@ -363,12 +372,13 @@ export function HudAgenda({
   onCancelConfirmFinish,
 }: HudAgendaProps) {
   const doneRef = useRef<HTMLDivElement | null>(null);
-  const confirmRef = useRef<HTMLDivElement | null>(null);
+  const retryRef = useRef<HTMLButtonElement | null>(null);
   const hasUnsaved = unsavedLabels.length > 0;
-  const { safeRef, triggerRef } = useConfirmFocus(confirmingFinish);
+  const effectiveWaitingMessage =
+    waitingMessage ?? (finishPending ? "Finish waiting to send. Editing is locked until synced." : null);
   const doneActive = activePath === DONE_ROW_PATH || confirmingFinish;
   const openLabels = getOpenCheckableLabels(template, completedPaths);
-  const editingLocked = readOnly || isCompleted || waitingMessage !== null;
+  const editingLocked = readOnly || isCompleted || effectiveWaitingMessage !== null;
 
   useEffect(() => {
     if (doneActive && doneRef.current && typeof doneRef.current.scrollIntoView === "function") {
@@ -376,9 +386,9 @@ export function HudAgenda({
     }
   }, [doneActive]);
 
-  // Space or Enter confirms from the question itself; with unsaved changes, Retry has focus instead.
+  // With refused notes, put focus on Retry saving first so nothing is lost by accident.
   useEffect(() => {
-    if (confirmingFinish && !hasUnsaved) confirmRef.current?.focus();
+    if (confirmingFinish && hasUnsaved) retryRef.current?.focus();
   }, [confirmingFinish, hasUnsaved]);
 
   const allocBySlug = new Map<string, SectionAllocation>();
@@ -411,8 +421,8 @@ export function HudAgenda({
           : "hud-section-claim";
 
         const implicitCheckable =
-          visibleLeaves.length === 0 &&
           implicitLeaf !== undefined &&
+          (visibleLeaves.length === 0 || implicitLeaf.slug === "section") &&
           isItemCheckable(section, implicitLeaf);
         const implicitDone =
           implicitLeaf !== undefined && completedPaths.has(implicitLeaf.path);
@@ -516,7 +526,7 @@ export function HudAgenda({
                     isActive={activePath === item.path}
                     isDone={completedPaths.has(item.path)}
                     readOnly={readOnly}
-                    isCompleted={isCompleted || waitingMessage !== null}
+                    isCompleted={isCompleted || effectiveWaitingMessage !== null}
                     pacing={pacing}
                     participants={participants}
                     pathRatings={ratings[item.path]}
@@ -550,17 +560,16 @@ export function HudAgenda({
                 Saved → View meeting summary
               </Link>
             </>
-          ) : waitingMessage !== null ? (
+          ) : effectiveWaitingMessage !== null ? (
             <div className="hud-done-confirm" role="status">
-              <span>{waitingMessage}</span>
+              <span>{effectiveWaitingMessage}</span>
             </div>
           ) : confirmingFinish ? (
-            <div
-              ref={confirmRef}
+            <ConfirmPanel
               className="hud-done-confirm"
-              role="alertdialog"
-              aria-label="Confirm finish meeting"
-              tabIndex={-1}
+              label="Confirm finish meeting"
+              returnFocusId="hud-finish"
+              onCancel={onCancelConfirmFinish}
             >
               <span>
                 {hasUnsaved ? (
@@ -569,14 +578,17 @@ export function HudAgenda({
                 {openLabels.length > 0
                   ? `Still open (${openLabels.length}): ${openLabels.join(", ")}. Finish meeting anyway?`
                   : "Finish meeting and export summary?"}
-                {hasUnsaved ? null : (
-                  <span className="hud-kbd-only"> Press Space/Enter again or confirm.</span>
-                )}
+                {unsentCount > 0
+                  ? ` ${countChanges(unsentCount)} not saved yet. Finish when saved sends everything first, then finishes.`
+                  : ""}
+                {!hasUnsaved && refusedCount > 0
+                  ? ` ${countChanges(refusedCount)} refused and will be missing from the summary. Keep going to retry or dismiss below.`
+                  : ""}
               </span>
               <div className="hud-done-confirm-actions">
                 {hasUnsaved ? (
                   <button
-                    ref={safeRef}
+                    ref={retryRef}
                     type="button"
                     className="hud-chip hud-chip--select"
                     onClick={onRetryUnsaved}
@@ -587,36 +599,29 @@ export function HudAgenda({
                 <button
                   type="button"
                   className={hasUnsaved ? "hud-chip hud-chip--quiet" : "hud-chip hud-chip--select"}
-                  disabled={isFinishing}
                   onClick={onConfirmFinish ?? onFinish}
                 >
-                  {isFinishing ? "Finishing…" : "Confirm finish"}
+                  {unsentCount > 0 ? "Finish when saved" : "Confirm finish"}
                 </button>
                 <button
                   type="button"
                   className="hud-chip hud-chip--quiet"
-                  disabled={isFinishing}
                   onClick={onCancelConfirmFinish}
                 >
                   Keep going
                 </button>
               </div>
-            </div>
+            </ConfirmPanel>
           ) : (
             <button
-              ref={triggerRef}
+              id="hud-finish"
               type="button"
               className="hud-done-btn"
-              disabled={isFinishing}
               aria-current={doneActive ? "true" : undefined}
               onClick={onRequestFinish ?? onFinish}
             >
               <span className="hud-done-box" aria-hidden="true" />
-              <span>
-                {isFinishing
-                  ? "Saving meeting summary…"
-                  : "Done — export meeting summary"}
-              </span>
+              <span>Done — export meeting summary</span>
             </button>
           )}
         </div>

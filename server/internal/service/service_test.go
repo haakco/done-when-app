@@ -204,14 +204,12 @@ func (f *fakeRepo) UpsertNote(_ context.Context, _ model.Owner, p UpsertNotePara
 	if !ok {
 		return model.RunNote{}, 0, model.ErrNotFound
 	}
-	if run.CompletedAt != nil {
-		return model.RunNote{}, 0, model.ErrRunFinished
-	}
 	key := p.RunID + "|" + p.ID
-	if prev, found := f.notes[key]; found && p.Revision <= prev.Revision {
-		return prev, run.ChangeSeq, nil
+	prev, found := f.notes[key]
+	if found && p.BaseRevision != prev.Revision {
+		return model.RunNote{}, 0, model.ErrConflict
 	}
-	note := model.RunNote{ID: p.ID, RunID: p.RunID, Path: p.Path, Kind: p.Kind, Body: p.Body, Revision: p.Revision, CreatedAt: p.Now, UpdatedAt: p.Now}
+	note := model.RunNote{ID: p.ID, RunID: p.RunID, Path: p.Path, Kind: p.Kind, Body: p.Body, Revision: prev.Revision + 1, CreatedAt: p.Now, UpdatedAt: p.Now}
 	f.notes[key] = note
 	run.ChangeSeq++
 	f.runs[p.RunID] = run
@@ -226,10 +224,11 @@ func (f *fakeRepo) UpsertRollCall(_ context.Context, _ model.Owner, p UpsertRoll
 	if run.CompletedAt != nil {
 		return model.RunRollCall{}, 0, model.ErrRunFinished
 	}
-	if prev, found := f.rollCall[p.RunID]; found && p.Revision <= prev.Revision {
-		return prev, run.ChangeSeq, nil
+	prev, found := f.rollCall[p.RunID]
+	if found && p.BaseRevision != prev.Revision {
+		return model.RunRollCall{}, 0, model.ErrConflict
 	}
-	rc := model.RunRollCall{RunID: p.RunID, Data: p.Data, Revision: p.Revision, UpdatedAt: p.Now}
+	rc := model.RunRollCall{RunID: p.RunID, Data: p.Data, Revision: prev.Revision + 1, UpdatedAt: p.Now}
 	f.rollCall[p.RunID] = rc
 	run.ChangeSeq++
 	f.runs[p.RunID] = run
@@ -436,6 +435,23 @@ func TestServiceInvariants(t *testing.T) {
 		t.Fatalf("update bounds failed: %+v err=%v", updatedRun, err)
 	}
 
+	// Invariant 7: A note edited from an old revision never overwrites the stored one.
+	note, _, err := svc.UpsertNote(ctx, owner, UpsertNoteInput{RunID: run.ID, NoteID: "n1", Kind: model.NoteKindMeeting, Body: "first", Revision: 1})
+	if err != nil || note.Revision != 1 {
+		t.Fatalf("note rev2 failed: %+v err=%v", note, err)
+	}
+	if _, _, err := svc.UpsertNote(ctx, owner, UpsertNoteInput{RunID: run.ID, NoteID: "n1", Kind: model.NoteKindMeeting, Body: "stale", Revision: 1}); !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("stale note err = %v, want ErrConflict", err)
+	}
+	negative := int64(-1)
+	for name, input := range map[string]UpsertNoteInput{
+		"no revision":   {RunID: run.ID, NoteID: "n1", Kind: model.NoteKindMeeting, Body: "x"},
+		"negative base": {RunID: run.ID, NoteID: "n1", Kind: model.NoteKindMeeting, Body: "x", BaseRevision: &negative},
+	} {
+		if _, _, err := svc.UpsertNote(ctx, owner, input); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("%s err = %v, want ErrInvalidInput", name, err)
+		}
+	}
 	// Rating validation rejects out-of-range scores.
 	badScore := 11
 	if _, _, err := svc.UpdateRatings(ctx, owner, run.ID, []model.RatingUpdate{{Path: "close/rate", Participant: "Alex", Score: &badScore}}); !errors.Is(err, model.ErrInvalidInput) {

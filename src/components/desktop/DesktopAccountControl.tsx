@@ -1,9 +1,9 @@
 import { useId, useState } from "react";
 import {
-  discardRunOutbox,
+  forgetRun,
   listParkedOps,
   listPendingOps,
-} from "../../data/meeting-hud-api";
+} from "../../data/meeting-outbox";
 import { useConfirmFocus } from "../use-confirm-focus";
 import type { DesktopBridge } from "./desktop-bridge";
 import { desktopAccountKey, desktopSessionFor, useDesktopSessionState } from "./desktop-session";
@@ -14,9 +14,9 @@ import "./desktop.css";
 function discardStoredChanges(): void {
   const runIds = new Set([
     ...listPendingOps().map((op) => op.runId),
-    ...listParkedOps().map((entry) => entry.op.runId),
+    ...listParkedOps().map((entry) => entry.runId),
   ]);
-  for (const runId of runIds) discardRunOutbox(runId);
+  for (const runId of runIds) forgetRun(runId);
 }
 
 /** Sign-in for the desktop app. Signing out never drops unsent work without asking. */

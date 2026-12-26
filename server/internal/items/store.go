@@ -467,22 +467,22 @@ func (s *Store) ListOwnedItems(ctx context.Context, principalID string, now time
 }
 
 // UpdateItemSettings updates top-level name and/or idleExpirySeconds and optional project settings,
-// and returns the alerts to send when the change completed the project.
-func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind string, req UpdateSettingsRequest, now time.Time) ([]AlertDeliveryJob, error) {
-	var jobs []AlertDeliveryJob
+// and returns how many alert deliveries the change recorded.
+func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind string, req UpdateSettingsRequest, now time.Time) (int, error) {
+	var recorded int
 	err := s.inTx(ctx, func(tx pgx.Tx) error {
 		if err := lockItemTx(ctx, tx, itemID); err != nil {
 			return err
 		}
 		var err error
-		jobs, err = updateItemSettingsTx(ctx, tx, itemID, kind, req, now)
+		recorded, err = updateItemSettingsTx(ctx, tx, itemID, kind, req, now)
 		return err
 	})
-	return jobs, err
+	return recorded, err
 }
 
-func updateItemSettingsTx(ctx context.Context, tx pgx.Tx, itemID int64, kind string, req UpdateSettingsRequest, now time.Time) ([]AlertDeliveryJob, error) {
-	var jobs []AlertDeliveryJob
+func updateItemSettingsTx(ctx context.Context, tx pgx.Tx, itemID int64, kind string, req UpdateSettingsRequest, now time.Time) (int, error) {
+	recorded := 0
 	if req.IdleExpirySeconds != nil {
 		var maxStaleDays int
 		if err := tx.QueryRow(ctx, `
@@ -490,15 +490,11 @@ func updateItemSettingsTx(ctx context.Context, tx pgx.Tx, itemID int64, kind str
 			FROM dw_item_alert_rules
 			WHERE item_id = $1 AND rule_type = $2
 		`, itemID, AlertRuleEstimateStale).Scan(&maxStaleDays); err != nil {
-			return nil, fmt.Errorf("check stale alert window: %w", err)
+			return 0, fmt.Errorf("check stale alert window: %w", err)
 		}
 		if maxStaleDays > 0 {
-			minExpiry := min(MaxIdleExpirySeconds, maxStaleDays*86400+1)
-			if maxStaleDays >= 365 {
-				minExpiry = MaxIdleExpirySeconds
-			}
-			if *req.IdleExpirySeconds < minExpiry {
-				return nil, newProblem(400, CodeInvalid, "Invalid idleExpirySeconds",
+			if *req.IdleExpirySeconds <= maxStaleDays*86400 {
+				return 0, newProblem(400, CodeInvalid, "Invalid idleExpirySeconds",
 					fmt.Sprintf("idleExpirySeconds cannot be shorter than the %d-day estimate_stale alert window.", maxStaleDays))
 			}
 		}
@@ -514,32 +510,32 @@ func updateItemSettingsTx(ctx context.Context, tx pgx.Tx, itemID int64, kind str
 			WHERE id = $1
 		`, itemID, req.Name, req.IdleExpirySeconds, now)
 		if err != nil {
-			return nil, fmt.Errorf("update dw_items settings: %w", err)
+			return 0, fmt.Errorf("update dw_items settings: %w", err)
 		}
 		if kind == KindPlan && req.Name != nil {
 			if _, err := tx.Exec(ctx, `UPDATE dw_plans SET name = $2, updated_at = $3 WHERE item_id = $1`, itemID, *req.Name, now); err != nil {
-				return nil, fmt.Errorf("update dw_plans name: %w", err)
+				return 0, fmt.Errorf("update dw_plans name: %w", err)
 			}
 		}
 		if kind == KindUncertaintyModel && req.Name != nil {
 			if _, err := tx.Exec(ctx, `UPDATE dw_uncertainty_models SET name = $2, updated_at = $3 WHERE item_id = $1`, itemID, *req.Name, now); err != nil {
-				return nil, fmt.Errorf("update dw_uncertainty_models name: %w", err)
+				return 0, fmt.Errorf("update dw_uncertainty_models name: %w", err)
 			}
 		}
 	}
 	if req.Project != nil {
 		if kind != KindMeasurementProject {
-			return nil, newProblem(400, CodeWrongKind, "Wrong item kind", "Project settings apply only to measurement projects.")
+			return 0, newProblem(400, CodeWrongKind, "Wrong item kind", "Project settings apply only to measurement projects.")
 		}
 		var err error
-		if jobs, err = updateMeasurementProjectTx(ctx, tx, itemID, req.Project, now); err != nil {
-			return nil, err
+		if recorded, err = updateMeasurementProjectTx(ctx, tx, itemID, req.Project, now); err != nil {
+			return 0, err
 		}
 	}
 	if err := touchItemTx(ctx, tx, itemID, now); err != nil {
-		return nil, err
+		return 0, err
 	}
-	return jobs, nil
+	return recorded, nil
 }
 
 // AddCollectionEntry appends a link reference to a link_collection item.
@@ -667,6 +663,59 @@ func (s *Store) CollectionContainsItem(ctx context.Context, collectionItemID int
 	return rec, nil
 }
 
+// ItemThroughContainer returns a live item that a dashboard or plan includes, so its readers can open it.
+// containerItemID names one container; ownerPrincipalID instead means any container that account owns.
+// A plan part added through a link stops being readable once that link is revoked, even if the plan's owner owns it.
+// viaPlan is true when the item was reached only through a plan (not a dashboard).
+func (s *Store) ItemThroughContainer(ctx context.Context, containerItemID *int64, ownerPrincipalID *string, itemUUID string, now time.Time) (ItemRecord, bool, error) {
+	if err := validateUUID(itemUUID, "item"); err != nil {
+		return ItemRecord{}, false, err
+	}
+	var rec ItemRecord
+	var inDashboard bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT i.id, i.uuid::text, i.kind, i.owner_principal_id, i.name, i.revision, i.idle_expiry_seconds, i.created_at, i.updated_at, i.expires_at,
+		       EXISTS (
+		           SELECT 1
+		           FROM dw_link_collection_entries e
+		           JOIN dw_item_links l ON l.id = e.link_id
+		           JOIN dw_items c ON c.id = e.collection_item_id
+		           WHERE l.item_id = i.id AND c.expires_at > $2
+		             AND (c.id = $3::bigint OR c.owner_principal_id = $4::text)
+		       ) AS in_dashboard
+		FROM dw_items i
+		WHERE i.uuid = $1::uuid AND i.expires_at > $2 AND (
+			EXISTS (
+				SELECT 1
+				FROM dw_link_collection_entries e
+				JOIN dw_item_links l ON l.id = e.link_id
+				JOIN dw_items c ON c.id = e.collection_item_id
+				WHERE l.item_id = i.id AND c.expires_at > $2
+					AND (c.id = $3::bigint OR c.owner_principal_id = $4::text)
+			) OR EXISTS (
+				SELECT 1
+				FROM dw_plan_parts p
+				JOIN dw_items c ON c.id = p.item_id
+				LEFT JOIN dw_item_links l ON l.id = p.part_link_id
+				WHERE p.part_item_uuid = i.uuid AND c.expires_at > $2
+					AND (c.id = $3::bigint OR c.owner_principal_id = $4::text)
+					AND (l.item_id = i.id OR (NOT p.via_link AND NULLIF(i.owner_principal_id, '') = c.owner_principal_id))
+			)
+		)
+	`, itemUUID, now, containerItemID, ownerPrincipalID).Scan(
+		&rec.ID, &rec.UUID, &rec.Kind, &rec.OwnerPrincipalID, &rec.Name,
+		&rec.Revision, &rec.IdleExpirySeconds, &rec.CreatedAt, &rec.UpdatedAt, &rec.ExpiresAt,
+		&inDashboard,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ItemRecord{}, false, newProblem(404, CodeNotFound, "Not found", "Item is not part of this dashboard or plan, or has expired.")
+	}
+	if err != nil {
+		return ItemRecord{}, false, fmt.Errorf("find item through its container: %w", err)
+	}
+	return rec, !inDashboard, nil
+}
+
 // ExpireIdle deletes all items with expires_at <= now; ON DELETE CASCADE clears every child row.
 func (s *Store) ExpireIdle(ctx context.Context, now time.Time) (int64, error) {
 	tag, err := s.pool.Exec(ctx, `DELETE FROM dw_items WHERE expires_at <= $1`, now.UTC())
@@ -748,14 +797,6 @@ func (s *Store) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
 	return err
 }
 
-// lockItemTx locks the item row. Every multi-table write takes it first so that writers never deadlock.
-func lockItemTx(ctx context.Context, tx pgx.Tx, itemID int64) error {
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM dw_items WHERE id = $1 FOR NO KEY UPDATE`, itemID); err != nil {
-		return fmt.Errorf("lock item: %w", err)
-	}
-	return nil
-}
-
 func (s *Store) touchItem(ctx context.Context, itemID int64, now time.Time) error {
 	_, err := s.pool.Exec(ctx, `
 		UPDATE dw_items
@@ -764,6 +805,20 @@ func (s *Store) touchItem(ctx context.Context, itemID int64, now time.Time) erro
 		WHERE id = $1
 	`, itemID, now)
 	return err
+}
+
+// lockItemTx serializes changes to one item. Taking it before any child row keeps the lock order the
+// same everywhere, so concurrent saves queue instead of deadlocking.
+func lockItemTx(ctx context.Context, tx pgx.Tx, itemID int64) error {
+	var id int64
+	err := tx.QueryRow(ctx, `SELECT id FROM dw_items WHERE id = $1 FOR NO KEY UPDATE`, itemID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return newProblem(404, CodeNotFound, "Not found", "This item is not available or has expired.")
+	}
+	if err != nil {
+		return fmt.Errorf("lock item: %w", err)
+	}
+	return nil
 }
 
 func touchItemTx(ctx context.Context, tx pgx.Tx, itemID int64, now time.Time) error {

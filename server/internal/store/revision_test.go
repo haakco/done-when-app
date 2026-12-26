@@ -31,23 +31,22 @@ func createRevisionRun(t *testing.T, st *store.Store, now time.Time) (model.Owne
 	return owner, runID
 }
 
-// revisionStep saves body at revision and expects either a conflict or a stored row.
+// revisionStep saves body from baseRevision and expects either a conflict or a stored row.
 type revisionStep struct {
 	body         string
-	revision     int64
+	baseRevision int64
 	conflict     bool
 	wantRevision int64
 	wantBody     string
 }
 
 var revisionSteps = []revisionStep{
-	{"first", 5, true, 0, ""},         // a new row starts at 1
-	{"first", 1, false, 1, "first"},   // new row
-	{"first", 1, false, 1, "first"},   // safe retry
-	{"first", 9, false, 1, "first"},   // identical content at any revision
-	{"other", 1, true, 1, "first"},    // stale
-	{"other", 3, true, 1, "first"},    // skips a revision it never saw
-	{"second", 2, false, 2, "second"}, // current + 1
+	{"first", 0, false, 1, "first"},   // new row
+	{"first", 0, false, 1, "first"},   // safe retry
+	{"first", 8, false, 1, "first"},   // identical content at any base revision
+	{"other", 0, true, 1, "first"},    // stale
+	{"other", 2, true, 1, "first"},    // skips a revision it never saw
+	{"second", 1, false, 2, "second"}, // exact stored base revision
 }
 
 func TestNoteSaveRequiresNextRevision(t *testing.T) {
@@ -56,7 +55,7 @@ func TestNoteSaveRequiresNextRevision(t *testing.T) {
 	owner, runID := createRevisionRun(t, st, now)
 	for i, step := range revisionSteps {
 		got, _, err := st.UpsertNote(t.Context(), owner, service.UpsertNoteParams{
-			ID: "n", RunID: runID, Kind: model.NoteKindMeeting, Body: step.body, Revision: step.revision, Now: now,
+			ID: "n", RunID: runID, Kind: model.NoteKindMeeting, Body: step.body, BaseRevision: step.baseRevision, Now: now,
 		})
 		var conflict *store.NoteConflictError
 		if errors.As(err, &conflict) != step.conflict || (err != nil && !step.conflict) {
@@ -78,7 +77,7 @@ func TestRollCallSaveRequiresNextRevision(t *testing.T) {
 	for i, step := range revisionSteps {
 		got, _, err := st.UpsertRollCall(t.Context(), owner, service.UpsertRollCallParams{
 			RunID: runID, Data: model.RollCallData{Original: []string{}, Present: []string{step.body}, Additional: []string{}},
-			Revision: step.revision, Now: now,
+			BaseRevision: step.baseRevision, Now: now,
 		})
 		var conflict *store.RollCallConflictError
 		if errors.As(err, &conflict) != step.conflict || (err != nil && !step.conflict) {

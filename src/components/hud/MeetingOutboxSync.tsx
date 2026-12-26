@@ -3,17 +3,18 @@ import { Link, useLocation } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   MeetingHudApiClient,
+  meetingQueryKeys,
+} from "../../data/meeting-hud-api";
+import {
   dismissParkedOp,
   flushPendingOps,
   getOutboxStorageWarning,
   listParkedOps,
   listPendingOps,
-  meetingQueryKeys,
   removePendingOp,
   subscribeOutboxState,
-  type ParkedOp,
   type PendingOp,
-} from "../../data/meeting-hud-api";
+} from "../../data/meeting-outbox";
 import { CopyButton } from "../CopyButton";
 import { useConfirmFocus } from "../use-confirm-focus";
 import { WithMeetingClient } from "./use-meeting-session-client";
@@ -22,7 +23,7 @@ const BACKGROUND_DRAIN_MS = 10_000;
 
 interface OutboxSnapshot {
   readonly pending: readonly PendingOp[];
-  readonly parked: readonly ParkedOp[];
+  readonly parked: readonly PendingOp[];
   readonly storageWarning: string | null;
 }
 
@@ -58,39 +59,6 @@ function OutboxDrainerAndBanner({
   });
   const drainingRef = useRef(false);
 
-  const drainAllRuns = useCallback(async (): Promise<void> => {
-    if (drainingRef.current) return;
-    const pending = listPendingOps().filter((op) => client.canSend(op));
-    if (pending.length === 0) return;
-    drainingRef.current = true;
-    setSyncing(true);
-    try {
-      const runIds = Array.from(new Set(pending.map((op) => op.runId)));
-      let anyFlushed = false;
-      for (const runId of runIds) {
-        try {
-          const result = await flushPendingOps(client, runId);
-          if (result.flushed > 0) {
-            anyFlushed = true;
-            await queryClient.invalidateQueries({
-              queryKey: meetingQueryKeys.run(runId),
-            });
-          }
-        } catch {
-          // Keep remaining ops queued for retry.
-        }
-      }
-      if (anyFlushed) {
-        await queryClient.invalidateQueries({
-          queryKey: meetingQueryKeys.library(),
-        });
-      }
-    } finally {
-      drainingRef.current = false;
-      setSyncing(false);
-    }
-  }, [client, queryClient]);
-
   const onRunHudRoute = /^\/meet\/run\/([^/]+)$/.exec(location.pathname);
   const activeHudRunId = onRunHudRoute?.[1]
     ? decodeURIComponent(onRunHudRoute[1])
@@ -101,20 +69,53 @@ function OutboxDrainerAndBanner({
   // Avoid duplicating MeetingHudPage's own drain when the only pending run is open right now.
   const hasBackgroundWork = waiting.some((op) => op.runId !== activeHudRunId);
 
+  /** Sends every run's changes except the open run's, which its own page sends. */
+  const drainOtherRuns = useCallback(async (): Promise<void> => {
+    if (drainingRef.current) return;
+    const runIds = new Set(
+      listPendingOps()
+        .filter((op) => client.canSend(op))
+        .map((op) => op.runId),
+    );
+    if (activeHudRunId !== null) runIds.delete(activeHudRunId);
+    if (runIds.size === 0) return;
+    drainingRef.current = true;
+    setSyncing(true);
+    try {
+      let anyFlushed = false;
+      for (const runId of runIds) {
+        try {
+          const { flushed } = await flushPendingOps(client, runId);
+          if (flushed > 0) {
+            anyFlushed = true;
+            await queryClient.invalidateQueries({ queryKey: meetingQueryKeys.run(runId) });
+          }
+        } catch {
+          // Keep remaining ops queued for retry.
+        }
+      }
+      if (anyFlushed) {
+        await queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() });
+      }
+    } finally {
+      drainingRef.current = false;
+      setSyncing(false);
+    }
+  }, [activeHudRunId, client, queryClient]);
+
   useEffect(() => {
     if (!hasBackgroundWork) return undefined;
-
     const initialTimer = setTimeout(() => {
-      void drainAllRuns();
+      void drainOtherRuns();
     }, 0);
 
     function handleOnline(): void {
-      void drainAllRuns();
+      void drainOtherRuns();
     }
     window.addEventListener("online", handleOnline);
     const interval = setInterval(() => {
       if (typeof navigator === "undefined" || navigator.onLine) {
-        void drainAllRuns();
+        void drainOtherRuns();
       }
     }, BACKGROUND_DRAIN_MS);
     return () => {
@@ -122,25 +123,25 @@ function OutboxDrainerAndBanner({
       window.removeEventListener("online", handleOnline);
       clearInterval(interval);
     };
-  }, [drainAllRuns, hasBackgroundWork]);
+  }, [drainOtherRuns, hasBackgroundWork]);
 
   const isElsewhere = (runId: string): boolean => runId !== activeHudRunId;
   const showBanner =
     waiting.some((op) => isElsewhere(op.runId)) ||
     otherAccount.length > 0 ||
-    outbox.parked.some((entry) => isElsewhere(entry.op.runId)) ||
+    outbox.parked.some((entry) => isElsewhere(entry.runId)) ||
     (activeHudRunId === null && outbox.storageWarning !== null);
 
   if (!showBanner) return null;
 
-  const stuck = [...outbox.parked.map((entry) => entry.op), ...otherAccount];
+  const stuck = [...outbox.parked, ...otherAccount];
   const stuckText = stuck
-    .flatMap((entry) => (entry.op.type === "note" ? [entry.op.payload.body.trim()] : []))
+    .flatMap((entry) => (entry.op.type === "note" ? [entry.op.edit.value.trim()] : []))
     .filter(Boolean)
     .join("\n\n");
   const openRunId = [
     ...waiting,
-    ...outbox.parked.filter((entry) => entry.status !== HTTP_NOT_FOUND).map((entry) => entry.op),
+    ...outbox.parked.filter((entry) => entry.refusal?.status !== HTTP_NOT_FOUND),
   ].find((op) => isElsewhere(op.runId))?.runId;
   const parts: string[] = [];
   if (waiting.length > 0) parts.push(`${waiting.length} pending`);
@@ -165,7 +166,7 @@ function OutboxDrainerAndBanner({
               className="button"
               disabled={syncing}
               onClick={() => {
-                void drainAllRuns();
+                void drainOtherRuns();
               }}
             >
               {syncing ? "Syncing…" : "Sync now"}
@@ -204,7 +205,7 @@ function OutboxDrainerAndBanner({
                 className="button button--danger"
                 onClick={() => {
                   setConfirmingDismiss(false);
-                  for (const op of outbox.parked) dismissParkedOp(op.op.opId);
+                  for (const op of outbox.parked) dismissParkedOp(op.opId);
                   for (const op of otherAccount) removePendingOp(op.opId);
                 }}
               >

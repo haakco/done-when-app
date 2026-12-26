@@ -231,10 +231,11 @@ func sanitizePathForLog(rawPath string) string {
 	}
 	cleaned := path.Clean("/" + rawPath)
 	for _, prefix := range sensitivePathPrefixes {
-		if !strings.HasPrefix(cleaned, prefix) {
+		// Match any letter case: a mistyped link is not routed, but it still carries a working token.
+		if len(cleaned) < len(prefix) || !strings.EqualFold(cleaned[:len(prefix)], prefix) {
 			continue
 		}
-		rest := strings.TrimPrefix(cleaned, prefix)
+		rest := cleaned[len(prefix):]
 		if rest == "" {
 			return prefix
 		}

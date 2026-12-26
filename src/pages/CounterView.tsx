@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useId, useRef, useState } from "react";
 import { useLocation } from "react-router";
 import { AlertsPanel } from "../components/AlertsPanel";
+import { ConfirmPanel } from "../components/ConfirmPanel";
 import type { CreatedState } from "../components/CounterForm";
 import { Field } from "../components/Field";
 import { ItemFailed, Loading, ReadOnlyNotice, WriteError } from "../components/ItemStates";
@@ -19,7 +20,6 @@ import { Progress } from "../components/Progress";
 import { ItemHeader } from "../components/ItemHeader";
 import { StatusBadge } from "../components/StatusBadge";
 import type { Counter, DoneWhenData, ForecastMethod, ItemAccess, Measurement } from "../data";
-import { useConfirmFocus } from "../components/use-confirm-focus";
 import { useCounter } from "../data/live";
 import { dateInputToRfc3339, formatDate, formatShortDate, rfc3339ToDateInput } from "../lib/dates";
 import { counterWorkbook } from "../lib/exports";
@@ -414,7 +414,7 @@ function MeasurementHistoryRow({ row, unit, deleting, onDelete }: {
   onDelete: () => void;
 }) {
   const [confirming, setConfirming] = useState(false);
-  const { safeRef, triggerRef } = useConfirmFocus(confirming, () => { setConfirming(false); });
+  const deleteButtonId = `delete-${row.observationUuid}`;
   return (
     <tr>
       <td>{formatDate(row.observedAt)}</td>
@@ -424,16 +424,21 @@ function MeasurementHistoryRow({ row, unit, deleting, onDelete }: {
       </td>
       <td>
         {confirming ? (
-          <div className="button-row" role="alertdialog" aria-label={`Confirm delete measurement ${row.value}`}>
+          <ConfirmPanel
+            className="button-row"
+            label={`Confirm delete measurement ${row.value}`}
+            returnFocusId={deleteButtonId}
+            onCancel={() => { setConfirming(false); }}
+          >
             <button type="button" className="button button--danger" disabled={deleting} onClick={onDelete}>
               {deleting ? "Deleting…" : "Confirm delete"}
             </button>
-            <button ref={safeRef} type="button" className="button button--quiet" disabled={deleting} onClick={() => { setConfirming(false); }}>
+            <button type="button" className="button button--quiet" disabled={deleting} onClick={() => { setConfirming(false); }}>
               Cancel
             </button>
-          </div>
+          </ConfirmPanel>
         ) : (
-          <button ref={triggerRef} type="button" className="button button--quiet" disabled={deleting} onClick={() => { setConfirming(true); }}>
+          <button id={deleteButtonId} type="button" className="button button--quiet" disabled={deleting} onClick={() => { setConfirming(true); }}>
             Delete
           </button>
         )}

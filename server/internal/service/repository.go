@@ -31,21 +31,23 @@ type EventBatchItem struct {
 
 // UpsertNoteParams holds validated inputs for revision-guarded note writes.
 type UpsertNoteParams struct {
-	ID       string
-	RunID    string
-	Path     *string
-	Kind     string
-	Body     string
-	Revision int64
-	Now      time.Time
+	ID    string
+	RunID string
+	Path  *string
+	Kind  string
+	Body  string
+	// BaseRevision is the stored revision the client last saw; 0 means none existed.
+	BaseRevision int64
+	Now          time.Time
 }
 
 // UpsertRollCallParams holds validated inputs for revision-guarded roll call writes.
 type UpsertRollCallParams struct {
-	RunID    string
-	Data     model.RollCallData
-	Revision int64
-	Now      time.Time
+	RunID string
+	Data  model.RollCallData
+	// BaseRevision is the stored revision the client last saw; 0 means none existed.
+	BaseRevision int64
+	Now          time.Time
 }
 
 // FinishRunParams holds validated inputs for idempotently finishing a run.

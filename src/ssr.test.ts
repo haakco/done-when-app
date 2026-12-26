@@ -22,6 +22,7 @@ interface CreateSsrServerOptions {
   readonly renderApp?: (urlPath: string, opts: SsrRenderOptions) => Promise<SsrRenderResult>;
   readonly apiTimeoutMs?: number;
   readonly proxyIdleTimeoutMs?: number;
+  readonly apiProxyIdleTimeoutMs?: number;
   readonly canonicalOrigin?: string;
 }
 
@@ -351,6 +352,27 @@ describe("hybrid SSR server & entry-server", () => {
       }
     } finally {
       await closeServer(server);
+    }
+  });
+
+  it("answers 502 instead of hanging when the API accepts a request and never replies", async () => {
+    const silent = http.createServer(() => undefined);
+    const silentUrl = await startServer(silent);
+    const server = ssrServerModule.createSsrServer({
+      distDir,
+      apiOrigin: silentUrl,
+      renderApp,
+      apiProxyIdleTimeoutMs: 100,
+    });
+    const baseUrl = await startServer(server);
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/meeting-types`, { signal: AbortSignal.timeout(5000) });
+      expect(res.status).toBe(502);
+      expect(await res.json()).toMatchObject({ error: "upstream_unavailable" });
+    } finally {
+      await closeServer(server);
+      silent.closeAllConnections();
+      await closeServer(silent);
     }
   });
 

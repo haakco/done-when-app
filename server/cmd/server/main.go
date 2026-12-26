@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -152,6 +151,7 @@ func runServe(cfg config.Config, logger *slog.Logger) error {
 	itemSvc := items.NewService(itemStore, forecastAdapter{}, modelCalcAdapter{}, nil)
 	itemSvc.SetLogger(logger)
 	itemSvc.SetAlertDispatcher(alertDispatcher)
+	itemSvc.SetVerifiedEmailLookup(buildVerifiedEmailLookup(cfg))
 	itemMux := http.NewServeMux()
 	items.NewHandler(itemSvc, items.HandlerConfig{
 		VerifyAccount: buildAccountVerifier(verifier),
@@ -161,11 +161,7 @@ func runServe(cfg config.Config, logger *slog.Logger) error {
 		},
 	}).Register(itemMux)
 
-	go runMaintenanceLoop(rootCtx, itemSvc, logger)
-
-	ssrHandler, err := buildSSRProxyHandlerWithOptions(cfg.SSRUpstreamURL, logger, ssrProxyOptions{
-		StaticFallbackDir: strings.TrimSpace(os.Getenv("STATIC_FALLBACK_DIR")),
-	})
+	ssrHandler, err := buildSSRProxyHandler(cfg.SSRUpstreamURL, logger)
 	if err != nil {
 		return err
 	}
@@ -182,11 +178,13 @@ func runServe(cfg config.Config, logger *slog.Logger) error {
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	itemSvc.StartAlertWorker(rootCtx)
+	go runMaintenanceLoop(rootCtx, itemSvc, logger)
 	return serveGracefullyWithDrain(rootCtx, httpServer, logger, func() {
 		svc.WaitPendingPublishes()
 		alertCtx, alertCancel := context.WithTimeout(context.Background(), publishDrainTimeout)
 		defer alertCancel()
-		if err := itemSvc.CloseAlertWorker(alertCtx); err != nil {
+		if err := itemSvc.WaitAlertWorker(alertCtx); err != nil {
 			logger.Warn("alert_worker_drain_timeout", "err", err)
 		}
 	}, publishDrainTimeout)
@@ -219,11 +217,6 @@ func runMaintenanceLoop(ctx context.Context, svc *items.Service, logger *slog.Lo
 				logger.Error("stale_estimate_alerts_failed", "err", err)
 			} else if triggered > 0 {
 				logger.Info("stale_estimate_alerts_triggered", "count", triggered)
-			}
-			if requeued, err := svc.RequeuePendingAlerts(ctx, utcNow); err != nil {
-				logger.Error("pending_alerts_requeue_failed", "err", err)
-			} else if requeued > 0 {
-				logger.Info("pending_alerts_requeued", "count", requeued)
 			}
 		}
 	}

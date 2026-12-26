@@ -238,8 +238,8 @@ func TestF61_ExtremeValuesRejected(t *testing.T) {
 	t0 := baseTime()
 	obs := []Observation{
 		{ObservedAt: t0, Value: 0},
-		{ObservedAt: t0.AddDate(0, 0, 1), Value: 1e15},
-		{ObservedAt: t0.AddDate(0, 0, 2), Value: 2e15},
+		{ObservedAt: t0.AddDate(0, 0, 1), Value: 2 * MaxAbsValue},
+		{ObservedAt: t0.AddDate(0, 0, 2), Value: 3 * MaxAbsValue},
 	}
 	if _, err := Run(ProjectInput{
 		Observations: obs,
@@ -250,7 +250,7 @@ func TestF61_ExtremeValuesRejected(t *testing.T) {
 	}
 	if _, err := Run(ProjectInput{
 		Observations: linearObs(t0, 4, 1, 0),
-		Target:       Target{UUID: "t1", Value: -1e15},
+		Target:       Target{UUID: "t1", Value: -2 * MaxAbsValue},
 		Simulations:  100,
 	}); !errors.Is(err, ErrValueOutOfRange) {
 		t.Fatalf("extreme target err = %v, want ErrValueOutOfRange", err)

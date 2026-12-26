@@ -74,6 +74,7 @@ class Problem extends Error {
   constructor(
     readonly status: number,
     readonly code: string,
+    readonly detail?: string,
   ) {
     super(code);
   }
@@ -171,7 +172,7 @@ export class FakeCustd {
       }
       return json(404, { code: "not_found" });
     } catch (error) {
-      if (error instanceof Problem) return json(error.status, { status: error.status, code: error.code, title: error.code });
+      if (error instanceof Problem) return json(error.status, { status: error.status, code: error.code, title: error.code, detail: error.detail });
       throw error;
     }
   }
@@ -300,7 +301,7 @@ export class FakeCustd {
         return json(201, this.runModel(caller, body.sensitivityOutput as string | undefined));
       case "GET /api/v1/app/models/latest": {
         const run = caller.item.modelRuns.at(-1);
-        if (!run) throw new Problem(404, "app_model_run_missing");
+        if (!run) return { status: 204, headers: {} };
         return this.conditional(request, `"model-run-${caller.item.modelRuns.length}"`, () => run);
       }
       case "GET /api/v1/app/item/alerts":
@@ -364,6 +365,15 @@ export class FakeCustd {
       return this.through(container, itemParam, user);
     }
     if (item?.ownerUser === user) return { item, role: "owner", user, viaCollection: false };
+    const collection = itemParam
+      ? [...this.items.values()].find(
+          (candidate) =>
+            candidate.ownerUser === user &&
+            (candidate.entries.some((entry) => entry.itemUuid === itemParam) ||
+              candidate.plan?.parts.some((part) => part.itemUuid === itemParam)),
+        )
+      : undefined;
+    if (collection && itemParam) return this.through(collection, itemParam, user);
     throw new Problem(404, "app_item_not_found");
   }
 
@@ -778,7 +788,7 @@ export class FakeCustd {
 
   private latest(request: FakeRequest, caller: Caller): FakeResponse {
     const run = caller.item.runs.at(-1);
-    if (!run) throw new Problem(404, "app_forecast_missing");
+    if (!run) return { status: 204, headers: {} };
     return this.conditional(request, `"run-${caller.item.runs.length}"`, () => run);
   }
 
@@ -911,7 +921,9 @@ export class FakeCustd {
   private subscribe(caller: Caller): { subscriptionUuid: string; createdAt: string } {
     const item = this.owner(caller);
     if (!caller.user) throw new Problem(401, "app_sign_in_required");
-    if (this.options.signedInUsersHaveVerifiedEmail === false) throw new Problem(422, "app_alert_no_verified_email");
+    if (this.options.signedInUsersHaveVerifiedEmail === false) {
+      throw new Problem(422, "app_alert_no_verified_email", "Email alerts need a verified email address on your account. Verify it, then sign in again.");
+    }
     item.alerts.subscribers.add(caller.user);
     return { subscriptionUuid: crypto.randomUUID(), createdAt: new Date().toISOString() };
   }

@@ -2,29 +2,17 @@
 //! for Done When's own `/api/v1/*` server, the Custd discovery file (`/.well-known/custd.json`
 //! for native sign-in), and the signed-in session, if any.
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use custd_sdk::{HostedAppDiscovery, KeyringTokenStore, NativeSignIn, TokenStore};
+use custd_sdk::{HostedAppDiscovery, KeyringTokenStore, TokenStore};
 use done_when_client::{
-    ANONYMOUS_OWNER_KEY, ClientResult, ClientSession, DoneWhenItemsClient, LocalStore,
-    MeetingApiClient, StrandedWork, SyncClient,
+    ClientSession, DoneWhenItemsClient, LocalStore, MeetingApiClient, SESSION_IDENTITIES_FILE,
+    SyncClient, UnassignedWork, UnsentWork,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::error::{CliError, CliResult};
 use crate::store::Store;
-
-const SESSION_IDENTITIES_FILE: &str = "session-identities.json";
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct SessionIdentityCache {
-    /// Maps normalized host origin -> native sign-in `client_id` (never stores tokens).
-    #[serde(default)]
-    client_ids: BTreeMap<String, String>,
-}
 
 /// The production environment of the Done When app.
 pub use done_when_client::DEFAULT_HOST;
@@ -53,7 +41,7 @@ impl Context {
         let host = host.into().trim_end_matches('/').to_owned();
         let session = Arc::new(
             ClientSession::with_token_store(&host, Arc::clone(&token_store))
-                .with_known_client_id(load_cached_client_id(&config_dir, &host)),
+                .with_identity_file(config_dir.join(SESSION_IDENTITIES_FILE)),
         );
         Self {
             host,
@@ -69,7 +57,7 @@ impl Context {
     fn rebuild_session(&mut self) {
         let mut session =
             ClientSession::with_token_store(&self.host, Arc::clone(&self.token_store))
-                .with_known_client_id(load_cached_client_id(&self.config_dir, &self.host));
+                .with_identity_file(self.config_dir.join(SESSION_IDENTITIES_FILE));
         if let Some(ref url) = self.api_url {
             session = session.with_api_base_url(url.clone());
         }
@@ -146,21 +134,22 @@ impl Context {
         self.session.discovery().map_err(Into::into)
     }
 
-    /// Native sign-in session backed by the app's published `nativeSignIn` client and the
-    /// configured credential store (OS keychain by default).
-    pub fn native_sign_in(&self) -> CliResult<NativeSignIn> {
-        self.session.native_sign_in().map_err(Into::into)
+    /// Signs in through the system browser; `announce` gets the address to open.
+    pub fn sign_in(&self, announce: impl FnOnce(&str)) -> CliResult<()> {
+        self.session.sign_in(announce).map_err(Into::into)
     }
 
-    /// Whether a live signed-in session is available for this host. With an explicit `api_url`
-    /// an unreachable discovery host does not fail a machine that never signed in.
+    /// Signs the account out and removes its local copy, returning how many unsent changes
+    /// were discarded.
+    pub fn sign_out(&self, unsent_work: UnsentWork) -> CliResult<usize> {
+        self.session
+            .sign_out(&self.config_dir, unsent_work)
+            .map_err(Into::into)
+    }
+
+    /// Whether a live signed-in session is available for this host.
     pub fn signed_in(&self) -> CliResult<bool> {
-        match self.session.signed_in() {
-            Err(error) if self.api_url.is_some() && self.session.never_signed_in(&error) => {
-                Ok(false)
-            }
-            result => result.map_err(Into::into),
-        }
+        self.session.signed_in().map_err(Into::into)
     }
 
     /// HTTP client for Done When's own `/api/v1/app/*` API, with the signed-in user's token
@@ -170,73 +159,30 @@ impl Context {
         self.session.items_client().map_err(Into::into)
     }
 
-    /// Local database owner key for this context: the owner token's, else the account's.
-    pub fn meeting_owner_key(&self) -> CliResult<String> {
-        self.known_identity(self.session.owner_identity())
-    }
-
-    /// `login` records the client id, so a host that cannot be reached and has none recorded
-    /// was never signed in to here: that is anonymous, not an error.
-    fn known_identity(&self, identity: ClientResult<String>) -> CliResult<String> {
-        let owner_key = match identity {
-            Err(error) if self.session.never_signed_in(&error) => {
-                return Ok(ANONYMOUS_OWNER_KEY.to_owned());
-            }
-            result => result?,
-        };
-        if let Ok(Some(client_id)) = self.session.client_id()
-            && load_cached_client_id(&self.config_dir, &self.host).as_deref()
-                != Some(client_id.as_str())
-        {
-            save_cached_client_id(&self.config_dir, &self.host, &client_id);
-        }
-        Ok(owner_key)
-    }
-
-    /// Record the native `client_id` just signed in with, so offline commands and sign-out can
-    /// read or clear the credential store without the network.
-    pub fn record_session_client_id(&self, client_id: &str) {
-        save_cached_client_id(&self.config_dir, &self.host, client_id);
-    }
-
-    /// Clear the stored sign-in credential for `self.host`.
-    pub fn clear_sign_in_credentials(&self) -> CliResult<()> {
-        self.session.sign_out().map_err(Into::into)
-    }
-
-    /// Local database of the signed-in account, whatever owner token is set.
-    pub fn account_db_path(&self) -> CliResult<PathBuf> {
-        let owner_key = self.known_identity(self.session.account_identity())?;
-        Ok(self.scoped_db_path(&owner_key))
-    }
-
-    fn scoped_db_path(&self, owner_key: &str) -> PathBuf {
-        LocalStore::scoped_db_path(&self.config_dir, self.session.api_base_url(), owner_key)
-    }
-
-    /// Isolated local SQLite database path scoped by `(api_base_url, owner_identity)`.
+    /// Isolated local SQLite database path of the owner link or account in use.
     pub fn meeting_db_path(&self) -> CliResult<PathBuf> {
-        Ok(self.scoped_db_path(&self.meeting_owner_key()?))
+        self.session
+            .local_store_path(&self.config_dir)
+            .map_err(Into::into)
     }
 
-    /// Open the scoped local SQLite store, migrating a legacy `meetings.db` on first open.
+    /// Local SQLite store of the owner link or account in use.
     pub fn meeting_local_store(&self) -> CliResult<LocalStore> {
-        let owner_key = self.meeting_owner_key()?;
-        Ok(LocalStore::open_scoped(
-            &self.config_dir,
-            self.session.api_base_url(),
-            &owner_key,
-        )?)
+        self.session
+            .open_local_store(&self.config_dir)
+            .map_err(Into::into)
     }
 
-    /// Unsent changes on this device that the current identity does not own.
-    pub fn stranded_work(&self) -> CliResult<Vec<StrandedWork>> {
-        let owner_key = self.meeting_owner_key()?;
-        Ok(LocalStore::stranded_work(
-            &self.config_dir,
-            self.session.api_base_url(),
-            &owner_key,
-        )?)
+    /// Unsent meeting changes on this computer that belong to no recorded account.
+    pub fn unassigned_work(&self) -> CliResult<Vec<UnassignedWork>> {
+        self.session
+            .find_unassigned(&self.config_dir)
+            .map_err(Into::into)
+    }
+
+    /// Whether an owner link or a signed-in account is in use.
+    pub fn has_owner(&self) -> CliResult<bool> {
+        self.session.has_owner().map_err(Into::into)
     }
 
     /// HTTP client for the Meeting HUD `/api/v1/*` API, enforcing a single identity per
@@ -262,46 +208,6 @@ impl Context {
         let api = self.meeting_api_client()?;
         Ok(SyncClient::new(store, api))
     }
-}
-
-fn load_cached_client_id(config_dir: &Path, host: &str) -> Option<String> {
-    let raw = fs::read_to_string(config_dir.join(SESSION_IDENTITIES_FILE)).ok()?;
-    let cache: SessionIdentityCache = serde_json::from_str(&raw).ok()?;
-    cache.client_ids.get(host).cloned()
-}
-
-fn save_cached_client_id(config_dir: &Path, host: &str, client_id: &str) {
-    let path = config_dir.join(SESSION_IDENTITIES_FILE);
-    let mut cache: SessionIdentityCache = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-    cache
-        .client_ids
-        .insert(host.to_owned(), client_id.to_owned());
-    let _ = fs::create_dir_all(config_dir);
-    if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
-        let _ = write_private_metadata(&path, &bytes);
-    }
-}
-
-#[cfg(unix)]
-fn write_private_metadata(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(bytes)
-}
-
-#[cfg(not(unix))]
-fn write_private_metadata(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    fs::write(path, bytes)
 }
 
 /// One GET of a share-card PNG the app's host serves.

@@ -4,12 +4,14 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::api::OWNER_TOKEN_HEADER;
 use crate::error::{ClientError, ClientResult};
 use crate::items_api::USER_TOKEN_HEADER;
 use crate::session::ClientSession;
 
 const PROXY_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_PROXY_RESPONSE_BYTES: u64 = 8 << 20;
+const CLAIM_OWNER_LINK_PATH: &str = "/api/v1/owner-links/claim";
 const DISCOVERY_PATH: &str = "/.well-known/custd.json";
 
 const ALLOWED_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
@@ -21,6 +23,18 @@ const ALLOWED_REQUEST_HEADERS: &[&str] = &[
     "if-none-match",
     "if-match",
 ];
+
+/// Relative request handed to [`ClientSession::raw_request`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawHttpRequest {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub headers: Vec<RawHttpHeader>,
+}
 
 /// HTTP request header passed through [`ClientSession::raw_request`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,36 +53,42 @@ pub struct RawHttpResponse {
     pub body: String,
 }
 
+impl RawHttpResponse {
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+}
+
 impl ClientSession {
     /// Executes an allowlisted relative HTTP request against `self.api_base_url()`.
     ///
     /// Preserves 4xx/5xx status codes and bodies so callers can interpret server JSON error
-    /// envelopes directly. The signed-in account travels as the bearer token, or in
-    /// `USER_TOKEN_HEADER` when the caller already sent an `Authorization` header (an item link
-    /// token); a caller can never set that header itself. Skips discovery/token lookup for `/.well-known/custd.json` to avoid
-    /// recursive discovery requests.
-    pub fn raw_request(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&str>,
-        extra_headers: &[(String, String)],
-    ) -> ClientResult<RawHttpResponse> {
-        let normalized_method = validate_method(method)?;
-        let validated_path = validate_relative_path(path)?;
-        let mut headers = filter_headers(extra_headers);
+    /// envelopes directly. While somebody is signed in, the request is theirs or it fails: a
+    /// sign-in problem is returned, an owner-link header never replaces the account, and when
+    /// the caller already sent an `Authorization` header (an item link token), the account
+    /// travels in `USER_TOKEN_HEADER` (which a caller can never forge). Skips discovery/token
+    /// lookup for `/.well-known/custd.json` to avoid recursive discovery requests.
+    pub fn raw_request(&self, request: &RawHttpRequest) -> ClientResult<RawHttpResponse> {
+        let normalized_method = validate_method(&request.method)?;
+        let validated_path = validate_relative_path(&request.path)?;
+        let body = request.body.as_deref();
+        let mut headers = filter_headers(&request.headers);
         let has_auth_header = headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
 
         if !is_discovery_path(validated_path)
-            && let Some(token) = self.access_token()?
+            && let Some(token) = self.access_token_for_sync()?
         {
-            headers.push(if has_auth_header {
-                (USER_TOKEN_HEADER.to_owned(), token)
+            if has_auth_header {
+                headers.push((USER_TOKEN_HEADER.to_owned(), token));
             } else {
-                ("Authorization".to_owned(), format!("Bearer {token}"))
-            });
+                // The account owns the request; an owner link is only sent along to be claimed.
+                if validated_path != CLAIM_OWNER_LINK_PATH {
+                    headers.retain(|(name, _)| !name.eq_ignore_ascii_case(OWNER_TOKEN_HEADER));
+                }
+                headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+            }
         }
 
         let url = format!("{}{}", self.api_base_url(), validated_path);
@@ -188,9 +208,9 @@ fn has_dot_dot_segment(path_only: &str) -> bool {
     })
 }
 
-fn filter_headers(extra_headers: &[(String, String)]) -> Vec<(String, String)> {
+fn filter_headers(extra_headers: &[RawHttpHeader]) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for (name, value) in extra_headers {
+    for RawHttpHeader { name, value } in extra_headers {
         let trimmed_name = name.trim();
         let trimmed_value = value.trim();
         if trimmed_name.is_empty() || has_header_ctl(trimmed_name) || has_header_ctl(trimmed_value)
@@ -348,6 +368,26 @@ mod tests {
         ClientSession::with_token_store(base_url, Arc::new(MemoryTokenStore::default()))
     }
 
+    fn request(
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        headers: &[(&str, &str)],
+    ) -> RawHttpRequest {
+        RawHttpRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            body: body.map(ToOwned::to_owned),
+            headers: headers
+                .iter()
+                .map(|(name, value)| RawHttpHeader {
+                    name: (*name).to_owned(),
+                    value: (*value).to_owned(),
+                })
+                .collect(),
+        }
+    }
+
     #[test]
     fn rejects_invalid_paths_and_methods() {
         let session = session_for("http://127.0.0.1:9");
@@ -365,7 +405,7 @@ mod tests {
             "/proxy/https://evil.example",
         ] {
             let err = session
-                .raw_request("GET", bad_path, None, &[])
+                .raw_request(&request("GET", bad_path, None, &[]))
                 .expect_err(&format!("expected path rejection for {bad_path:?}"));
             assert!(
                 matches!(err, ClientError::InvalidInput(_)),
@@ -375,7 +415,7 @@ mod tests {
 
         for bad_method in ["", "TRACE", "CONNECT", "OPTIONS", "GET\r\nX-Evil: 1"] {
             let err = session
-                .raw_request(bad_method, "/api/v1/library", None, &[])
+                .raw_request(&request(bad_method, "/api/v1/library", None, &[]))
                 .expect_err(&format!("expected method rejection for {bad_method:?}"));
             assert!(
                 matches!(err, ClientError::InvalidInput(_)),
@@ -395,30 +435,40 @@ mod tests {
         ]);
         let session = session_for(&base_url);
         let headers = vec![
-            ("X-DoneWhen-Owner-Token".to_owned(), "tok-123".to_owned()),
-            ("Authorization".to_owned(), "Bearer explicit".to_owned()),
-            ("Host".to_owned(), "evil.example".to_owned()),
-            ("Cookie".to_owned(), "sid=should-drop".to_owned()),
-            ("Content-Type".to_owned(), "application/json".to_owned()),
-            ("Content-Length".to_owned(), "9999".to_owned()),
+            ("X-DoneWhen-Owner-Token", "tok-123"),
+            ("Authorization", "Bearer explicit"),
+            ("Host", "evil.example"),
+            ("Cookie", "sid=should-drop"),
+            ("Content-Type", "application/json"),
+            ("Content-Length", "9999"),
         ];
 
         let r_get = session
-            .raw_request("GET", "/api/v1/library", None, &headers)
+            .raw_request(&request("GET", "/api/v1/library", None, &headers))
             .expect("GET");
         let r_post = session
-            .raw_request("POST", "/api/v1/meeting-runs", Some(r#"{"a":1}"#), &headers)
+            .raw_request(&request(
+                "POST",
+                "/api/v1/meeting-runs",
+                Some(r#"{"a":1}"#),
+                &headers,
+            ))
             .expect("POST");
         let r_put = session
-            .raw_request(
+            .raw_request(&request(
                 "PUT",
                 "/api/v1/meeting-types/standup",
                 Some(r#"{"title":"Standup"}"#),
                 &headers,
-            )
+            ))
             .expect("PUT");
         let r_del = session
-            .raw_request("DELETE", "/api/v1/meeting-runs/run-1", None, &headers)
+            .raw_request(&request(
+                "DELETE",
+                "/api/v1/meeting-runs/run-1",
+                None,
+                &headers,
+            ))
             .expect("DELETE");
 
         assert_eq!(r_get.status, 200);
@@ -484,18 +534,18 @@ mod tests {
             ),
         ]);
         let session = session_for(&base_url);
-        let auth = vec![("Authorization".to_owned(), "Bearer test".to_owned())];
+        let auth = vec![("Authorization", "Bearer test")];
 
         let r_404 = session
-            .raw_request("GET", "/api/v1/meeting-runs/missing", None, &auth)
+            .raw_request(&request("GET", "/api/v1/meeting-runs/missing", None, &auth))
             .expect("404 should return RawHttpResponse");
         let r_409 = session
-            .raw_request(
+            .raw_request(&request(
                 "POST",
                 "/api/v1/meeting-runs/done/events",
                 Some("{}"),
                 &auth,
-            )
+            ))
             .expect("409 should return RawHttpResponse");
 
         assert_eq!(r_404.status, 404);
@@ -543,15 +593,20 @@ mod tests {
             (200, "OK", "application/json", "{}"),
         ]);
         let session = signed_in_session(&base_url, 4_102_444_800);
-        let page_headers = vec![
-            ("Authorization".to_owned(), "Bearer own_link".to_owned()),
-            (USER_TOKEN_HEADER.to_owned(), "forged-by-page".to_owned()),
+        let page_headers = [
+            ("Authorization", "Bearer own_link"),
+            (USER_TOKEN_HEADER, "forged-by-page"),
         ];
         session
-            .raw_request("POST", "/api/v1/app/item/claim", None, &page_headers)
+            .raw_request(&request(
+                "POST",
+                "/api/v1/app/item/claim",
+                None,
+                &page_headers,
+            ))
             .expect("link request");
         session
-            .raw_request("GET", "/api/v1/library", None, &[])
+            .raw_request(&request("GET", "/api/v1/library", None, &[]))
             .expect("account request");
 
         let captured = handle.join().expect("server join");
@@ -570,7 +625,7 @@ mod tests {
             spawn_test_server(vec![(200, "OK", "application/json", NATIVE_DISCOVERY)]);
         let session = signed_in_session(&base_url, 1);
         let err = session
-            .raw_request("GET", "/api/v1/library", None, &[])
+            .raw_request(&request("GET", "/api/v1/library", None, &[]))
             .expect_err("an expired sign-in is not signed out");
         assert!(matches!(err, ClientError::SignIn(_)), "{err}");
         assert_eq!(handle.join().expect("server join").len(), 1);
@@ -584,7 +639,7 @@ mod tests {
         let session = session_for(&base_url);
 
         let resp = session
-            .raw_request("GET", "/.well-known/custd.json", None, &[])
+            .raw_request(&request("GET", "/.well-known/custd.json", None, &[]))
             .expect("discovery request should succeed in a single round-trip");
 
         assert_eq!(resp.status, 200);

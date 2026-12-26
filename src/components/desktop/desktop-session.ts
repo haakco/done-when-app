@@ -74,15 +74,26 @@ export class DesktopSession {
   }
 
   async signOut(): Promise<boolean> {
-    return this.change(() => this.bridge.desktopSignOut());
+    return this.change(async () => {
+      const result = await this.bridge.desktopSignOut(false);
+      if (result.status === "unsentWork") {
+        throw new Error(
+          `${result.count} ${result.count === 1 ? "change" : "changes"} made here could not be sent. Sync or discard before signing out.`,
+        );
+      }
+      return result.session;
+    });
   }
 
   /** Signs out although changes were never sent; `discard` removes them once that worked. */
   async signOutAndDiscard(discard: () => void): Promise<boolean> {
     return this.change(async () => {
-      const info = await this.bridge.desktopSignOut(true);
+      const result = await this.bridge.desktopSignOut(true);
+      if (result.status !== "signedOut") {
+        throw new Error("Could not sign out.");
+      }
       discard();
-      return info;
+      return result.session;
     });
   }
 

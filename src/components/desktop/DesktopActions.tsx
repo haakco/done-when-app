@@ -1,89 +1,123 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import type { MeetingHudApiClient } from "../../data/meeting-hud-api";
+import { parseMeetingYaml } from "../../lib/meeting-hud-core";
 import { ActionsListModal } from "./ActionsListModal";
-import type {
-  ActionInventorySource,
-  ActionRuleStore,
-  ActionsInventory,
-  DesktopBridge,
+import {
+  machineActionToSpec,
+  normalizeDesktopError,
+  type ActionSource,
+  type ActionsInventory,
+  type DesktopBridge,
 } from "./desktop-bridge";
 
-interface LoadedActions {
-  readonly sources: readonly ActionInventorySource[];
-  readonly store: ActionRuleStore;
-  readonly inventory: ActionsInventory;
+async function loadActionSources(
+  client: MeetingHudApiClient,
+  typeIds: readonly string[],
+): Promise<readonly ActionSource[]> {
+  const loaded = await Promise.allSettled(typeIds.map((id) => client.getMeetingType(id)));
+  return loaded.flatMap((result) => {
+    if (result.status !== "fulfilled") return [];
+    const { id, title, yamlContent } = result.value.type;
+    const parsed = parseMeetingYaml(yamlContent);
+    if (!parsed.ok) return [];
+    return parsed.template.sections.flatMap((section) =>
+      section.machineAction
+        ? [
+            {
+              typeId: id,
+              typeTitle: title,
+              sectionSlug: section.slug,
+              sectionTitle: section.title,
+              spec: machineActionToSpec(section.machineAction),
+            },
+          ]
+        : [],
+    );
+  });
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : "Could not update the saved rules.";
-}
-
-/** The "Actions…" button and its list of every action button in the user's meeting types. */
-export function DesktopActions({
-  bridge,
-  loadSources,
-}: {
+export interface DesktopActionsProps {
   readonly bridge: DesktopBridge;
-  readonly loadSources: () => Promise<readonly ActionInventorySource[]>;
-}) {
-  const [open, setOpen] = useState(false);
-  const [actions, setActions] = useState<LoadedActions | null>(null);
+  readonly client: MeetingHudApiClient;
+  readonly typeIds: readonly string[];
+  readonly onClose: () => void;
+}
+
+/** The Actions screen: every action button in the library and the rules saved for them. */
+export function DesktopActions({ bridge, client, typeIds, onClose }: DesktopActionsProps) {
+  const [sources, setSources] = useState<readonly ActionSource[] | null>(null);
+  const [inventory, setInventory] = useState<ActionsInventory | null>(null);
+  const [changes, setChanges] = useState(0);
   const [onlyWillAsk, setOnlyWillAsk] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function load(): Promise<void> {
-    setOpen(true);
-    setError(null);
-    try {
-      const [store, sources] = await Promise.all([bridge.getActionStore(), loadSources()]);
-      setActions({ sources, store, inventory: await bridge.getActionsInventory(sources) });
-    } catch (err) {
-      setError(messageOf(err));
-    }
-  }
+  useEffect(() => {
+    let active = true;
+    void loadActionSources(client, typeIds).then((next) => {
+      if (active) setSources(next);
+    });
+    return () => {
+      active = false;
+    };
+  }, [client, typeIds]);
 
-  async function update(change: Promise<ActionRuleStore>): Promise<void> {
-    if (!actions) return;
+  useEffect(() => {
+    if (!sources) return undefined;
+    let active = true;
+    bridge
+      .getActionsInventory(sources, onlyWillAsk)
+      .then((next) => {
+        if (active) setInventory(next);
+      })
+      .catch((err: unknown) => {
+        if (active) setError(normalizeDesktopError(err).message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [bridge, changes, onlyWillAsk, sources]);
+
+  function change(task: () => Promise<void>): void {
     setError(null);
-    try {
-      const store = await change;
-      const inventory = await bridge.getActionsInventory(actions.sources);
-      setActions({ ...actions, store, inventory });
-    } catch (err) {
-      setError(messageOf(err));
-    }
+    task()
+      .catch((err: unknown) => {
+        setError(normalizeDesktopError(err).message);
+      })
+      .finally(() => {
+        setChanges((prev) => prev + 1);
+      });
   }
 
   return (
     <>
-      <button
-        type="button"
-        className="desktop-btn"
-        onClick={() => {
-          void load();
-        }}
-      >
-        Actions…
-      </button>
-      <ActionsListModal
-        open={open}
-        inventory={actions?.inventory ?? null}
-        store={actions?.store ?? null}
-        error={error}
-        onlyWillAsk={onlyWillAsk}
-        onToggleOnlyWillAsk={setOnlyWillAsk}
-        onSetDecision={(items, effect) => {
-          void update(bridge.setActionDecisions(items.map((item) => item.spec), effect));
-        }}
-        onDeleteRule={(ruleId) => {
-          void update(bridge.deleteActionRule(ruleId));
-        }}
-        onSetAllowEverything={(enabled) => {
-          void update(bridge.setAllowEverything(enabled));
-        }}
-        onClose={() => {
-          setOpen(false);
-        }}
-      />
+      {!inventory && error ? (
+        <p className="desktop-library-error" role="alert">
+          {error}
+        </p>
+      ) : null}
+      {inventory ? (
+        <ActionsListModal
+          inventory={inventory}
+          error={error}
+          onlyWillAsk={onlyWillAsk}
+          onToggleOnlyWillAsk={setOnlyWillAsk}
+          onAllow={(items) => {
+            change(async () => {
+              for (const item of items) await bridge.approveAction(item.spec);
+            });
+          }}
+          onBlockItem={(item) => {
+            change(() => bridge.blockAction(item.spec));
+          }}
+          onDeleteRule={(ruleId) => {
+            change(() => bridge.deleteActionRule(ruleId));
+          }}
+          onSetAllowEverything={(enabled) => {
+            change(() => bridge.setAllowEverything(enabled));
+          }}
+          onClose={onClose}
+        />
+      ) : null}
     </>
   );
 }

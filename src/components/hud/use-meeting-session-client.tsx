@@ -79,7 +79,7 @@ function SessionMeetingClientProvider({
 }
 
 /**
- * Provides a session-aware `MeetingHudApiClient` (with Bearer auth & anonymous owner-link claim),
+ * Provides a session-aware `MeetingHudApiClient`,
  * or uses an explicitly supplied client directly (e.g., in tests).
  */
 export function WithMeetingClient({

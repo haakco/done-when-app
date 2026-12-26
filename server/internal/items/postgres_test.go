@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/haakco/done-when-app/server/internal/items"
+	"github.com/haakco/done-when-app/server/internal/testdb"
 	"github.com/haakco/done-when-app/server/migrations"
 )
 
@@ -73,17 +73,9 @@ type testEnv struct {
 
 func setupTestEnv(t *testing.T) *testEnv {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect test postgres: %v", err)
-	}
-	t.Cleanup(pool.Close)
+	pool := testdb.NewSchemaPool(t)
 	if _, err := migrations.Apply(ctx, pool, time.Now().UTC()); err != nil {
 		t.Fatalf("apply migrations: %v", err)
 	}
@@ -104,9 +96,9 @@ func setupTestEnv(t *testing.T) *testEnv {
 func testAccount(_ context.Context, tok string) (items.AccountIdentity, error) {
 	switch tok {
 	case "acct-a":
-		return items.AccountIdentity{PrincipalID: "user-a", Email: "a@example.com", EmailVerified: true}, nil
+		return items.AccountIdentity{PrincipalID: "user-a"}, nil
 	case "acct-b":
-		return items.AccountIdentity{PrincipalID: "user-b", Email: "b@example.com", EmailVerified: true}, nil
+		return items.AccountIdentity{PrincipalID: "user-b"}, nil
 	default:
 		return items.AccountIdentity{}, items.ErrUserRefused
 	}
@@ -452,5 +444,74 @@ func TestCollectionPlanAndModelFlows(t *testing.T) {
 	}
 	if r := doReq(t, env.handler, http.MethodPost, "/api/v1/app/item/model/copy", items.ModelCopyRequest{Name: "Budget Copy"}, map[string]string{"Authorization": "Bearer " + mod.ShareToken}); r.Code != http.StatusCreated {
 		t.Fatalf("copy model: %d %s", r.Code, r.Body.String())
+	}
+}
+
+func TestPlanAndDashboardReadersOpenTheItemsInside(t *testing.T) {
+	env := setupTestEnv(t)
+	h := env.handler
+	part := createCounter(t, h, "Someone else's part", 5, 3600, "acct-a")
+	other := createCounter(t, h, "Not included", 5, 3600, "acct-a")
+	account := map[string]string{items.UserTokenHeader: "acct-b"}
+
+	create := func(kind, name string) items.ItemCreatedDTO {
+		t.Helper()
+		rec := doReq(t, h, http.MethodPost, "/api/v1/app/items", items.CreateItemRequest{Kind: kind, Name: name}, account)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create %s: %d %s", kind, rec.Code, rec.Body.String())
+		}
+		var out items.ItemCreatedDTO
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	link := func(token string) map[string]string { return map[string]string{"Authorization": "Bearer " + token} }
+	read := func(item items.ItemCreatedDTO, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		return doReq(t, h, http.MethodGet, "/api/v1/app/item?item="+item.Item.Item.ItemUUID, nil, headers)
+	}
+
+	if r := read(part, account); r.Code != http.StatusForbidden {
+		t.Fatalf("someone else's item before it is included: %d", r.Code)
+	}
+	plan := create(items.KindPlan, "Plan")
+	if r := doReq(t, h, http.MethodPatch, "/api/v1/app/item/plan", items.PlanUpdateRequest{
+		ExpectedRevision: 1,
+		Parts:            []items.PlanUpdatePartRequest{{ItemUUID: part.Item.Item.ItemUUID, Required: true, Prerequisites: []string{}, LinkToken: part.ShareToken}},
+	}, link(plan.OwnerToken)); r.Code != http.StatusOK {
+		t.Fatalf("add part: %d %s", r.Code, r.Body.String())
+	}
+
+	for name, headers := range map[string]map[string]string{
+		"owner link": link(plan.OwnerToken), "share link": link(plan.ShareToken), "plan owner's account": account,
+	} {
+		r := read(part, headers)
+		var dto items.ItemReadDTO
+		_ = json.Unmarshal(r.Body.Bytes(), &dto)
+		if r.Code != http.StatusOK || dto.Item.Role != items.RoleShare || len(dto.Links) != 0 {
+			t.Fatalf("%s: want a read-only part, got %d %s", name, r.Code, r.Body.String())
+		}
+		if r := doReq(t, h, http.MethodDelete, "/api/v1/app/item?item="+part.Item.Item.ItemUUID, nil, headers); r.Code != http.StatusForbidden {
+			t.Fatalf("%s: a part must not be deletable, got %d", name, r.Code)
+		}
+		if r := read(other, headers); r.Code != http.StatusNotFound && r.Code != http.StatusForbidden {
+			t.Fatalf("%s: opened an item outside the plan: %d", name, r.Code)
+		}
+	}
+
+	if _, err := env.pool.Exec(t.Context(), `DELETE FROM dw_item_links WHERE link_role = 'share' AND item_id = (SELECT id FROM dw_items WHERE uuid = $1::uuid)`, part.Item.Item.ItemUUID); err != nil {
+		t.Fatal(err)
+	}
+	if r := read(part, link(plan.ShareToken)); r.Code != http.StatusForbidden {
+		t.Fatalf("a part whose link was replaced must close: %d", r.Code)
+	}
+
+	dash := create(items.KindLinkCollection, "Dashboard")
+	if r := doReq(t, h, http.MethodPost, "/api/v1/app/item/entries", items.AddEntryRequest{Token: other.ShareToken}, link(dash.OwnerToken)); r.Code != http.StatusCreated {
+		t.Fatalf("add entry: %d %s", r.Code, r.Body.String())
+	}
+	if r := read(other, account); r.Code != http.StatusOK {
+		t.Fatalf("the dashboard owner's account must open its tiles: %d %s", r.Code, r.Body.String())
 	}
 }

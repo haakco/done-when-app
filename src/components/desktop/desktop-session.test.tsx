@@ -4,12 +4,15 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   MeetingHudApiClient,
-  enqueuePendingOp,
-  listParkedOps,
-  listPendingOps,
   loadStoredOwnerToken,
   saveStoredOwnerToken,
 } from "../../data/meeting-hud-api";
+import {
+  clearInMemoryOutboxState,
+  listParkedOps,
+  listPendingOps,
+  queueNote as queueOutboxNote,
+} from "../../data/meeting-outbox";
 import { setDesktopHost } from "../../lib/app-host";
 import { rememberRecent, recentItems } from "../../lib/device";
 import { absoluteUrl } from "../../lib/links";
@@ -37,8 +40,9 @@ function fakeShell(answers: Record<string, unknown> = {}): Shell {
   let handler: (() => void) | null = null;
   const all: Record<string, unknown> = {
     desktop_get_session: { host: HOST_A, signedIn: true, authAvailable: true, accountKey: "account:sub:1" },
-    desktop_sign_out: { host: HOST_A, signedIn: false, authAvailable: true },
-    desktop_stranded_work: 0,
+    desktop_sign_out: { status: "signedOut", session: { host: HOST_A, signedIn: false, authAvailable: true } },
+    desktop_unassigned_work: { unsent: 0, canAssign: true },
+    desktop_claim_unassigned: undefined,
     desktop_local_library: { types: [], runs: [], latestRunId: null, pendingOutboxCount: 0 },
     desktop_sync_now: { flushed: 0, remaining: 0, online: true, lastError: null, latestRunId: null },
     ...answers,
@@ -60,11 +64,13 @@ function fakeShell(answers: Record<string, unknown> = {}): Shell {
 }
 
 function queueNote(runId: string): void {
-  enqueuePendingOp({
-    opId: `op-${runId}`,
+  queueOutboxNote({
     runId,
-    createdAt: "2026-12-26T09:00:00.000Z",
-    op: { type: "note", noteId: "n1", payload: { kind: "item", path: "a/b", body: "hello", revision: 1 } },
+    noteId: "n1",
+    path: "a/b",
+    kind: "item",
+    shown: "",
+    body: "hello",
   });
 }
 
@@ -87,12 +93,14 @@ function clientAnswering(status: number): MeetingHudApiClient {
 
 beforeEach(() => {
   window.localStorage.clear();
+  clearInMemoryOutboxState();
   setDesktopHost(HOST_A);
 });
 
 afterEach(() => {
   cleanup();
   setDesktopHost(null);
+  clearInMemoryOutboxState();
   Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
 });
 
@@ -158,7 +166,7 @@ describe("desktop sign-in", () => {
     await waitFor(() => {
       expect(result.current?.signedIn).toBe(true);
     });
-    expect(invoke).toHaveBeenCalledWith("desktop_sign_in", undefined);
+    expect(invoke).toHaveBeenCalledWith("desktop_sign_in", { ownerToken: null });
     expect(result.current?.account?.key).toBe("https://a.example account:sub:1");
     expect(await result.current?.account?.accessToken()).toBe("");
   });
@@ -190,8 +198,8 @@ function renderAccount(shell: Shell): void {
 describe("unsent changes without an account", () => {
   const did = (shell: Shell, name: string) => shell.calls.some(({ cmd }) => cmd === name);
   const waiting = {
-    desktop_stranded_work: 2,
-    desktop_adopt_stranded_work: 2,
+    desktop_unassigned_work: { unsent: 2, canAssign: true },
+    desktop_claim_unassigned: undefined,
     desktop_sync_now: { flushed: 2, remaining: 0, online: true, lastError: null, latestRunId: null },
   };
 
@@ -201,18 +209,18 @@ describe("unsent changes without an account", () => {
     fireEvent.click(await screen.findByRole("button", { name: "2 changes without an account" }));
     expect(screen.getByRole("alertdialog").textContent).toContain("sends them to https://a.example as you");
     fireEvent.click(screen.getByRole("button", { name: "Not now" }));
-    expect(did(shell, "desktop_adopt_stranded_work")).toBe(false);
+    expect(did(shell, "desktop_claim_unassigned")).toBe(false);
     expect(did(shell, "desktop_sync_now")).toBe(false);
 
     fireEvent.click(screen.getByRole("button", { name: "2 changes without an account" }));
     fireEvent.click(screen.getByRole("button", { name: "Move 2 changes into my account" }));
     expect((await screen.findByRole("status")).textContent).toBe("Synced 2 changes.");
-    expect(did(shell, "desktop_adopt_stranded_work")).toBe(true);
+    expect(did(shell, "desktop_claim_unassigned")).toBe(true);
     expect(screen.queryByRole("button", { name: /without an account/ })).toBeNull();
   });
 
   it("stay offered when moving them fails", async () => {
-    const shell = fakeShell({ ...waiting, desktop_adopt_stranded_work: new Error("Disk is full") });
+    const shell = fakeShell({ ...waiting, desktop_claim_unassigned: new Error("Disk is full") });
     renderAccount(shell);
     fireEvent.click(await screen.findByRole("button", { name: "2 changes without an account" }));
     fireEvent.click(screen.getByRole("button", { name: "Move 2 changes into my account" }));
@@ -228,7 +236,7 @@ describe("unsent changes without an account", () => {
     });
     renderAccount(shell);
     await screen.findByRole("button", { name: "Sign in" });
-    expect(did(shell, "desktop_stranded_work")).toBe(false);
+    expect(did(shell, "desktop_unassigned_work")).toBe(false);
   });
 });
 
@@ -250,7 +258,7 @@ describe("signing out with unsent changes", () => {
     await waitFor(() => {
       expect(listPendingOps()).toEqual([]);
     });
-    expect(shell.calls).toContainEqual({ cmd: "desktop_sign_out", args: { force: true } });
+    expect(shell.calls).toContainEqual({ cmd: "desktop_sign_out", args: { discardUnsent: true } });
   });
 
   it("keeps the changes when signing out fails", async () => {
@@ -268,7 +276,7 @@ describe("signing out with unsent changes", () => {
     renderAccount(shell);
     fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeTruthy();
-    expect(shell.calls).toContainEqual({ cmd: "desktop_sign_out", args: { force: false } });
+    expect(shell.calls).toContainEqual({ cmd: "desktop_sign_out", args: { discardUnsent: false } });
   });
 });
 
@@ -373,12 +381,11 @@ describe("the meeting window", () => {
     const shell = fakeShell({
       get_platform_capabilities: CAPABILITIES,
       get_overlay_settings: OVERLAY,
-      review_action: {
+      describe_action: {
         decision: "willAsk",
         displayCommand: 'open "My File.txt"',
-        suggestedPattern: 'open "My File.txt"',
       },
-      set_action_decisions: new Error("Still blocked by the deny rule `open *`."),
+      approve_action: new Error("Still blocked by the deny rule `open *`."),
     });
     renderHud(shell);
     fireEvent.click(await screen.findByRole("button", { name: "Run Open Notes" }));
@@ -396,7 +403,6 @@ describe("the actions list", () => {
   it("shows a refused change inside the dialog", async () => {
     const spec = { kind: "command", program: "git", args: ["push"] };
     const shell = fakeShell({
-      get_action_store: { allowEverything: false, rules: [{ id: "r1", effect: "deny" }] },
       actions_inventory: {
         groups: [
           {
@@ -411,7 +417,6 @@ describe("the actions list", () => {
                     typeId: "t",
                     sectionSlug: "s",
                     sectionTitle: "Push",
-                    label: "Push",
                     spec,
                     displayCommand: "git push",
                     decision: "blocked",
@@ -421,23 +426,24 @@ describe("the actions list", () => {
             ],
           },
         ],
-        ruleCoverage: [{ ruleId: "r1", label: "git *", matchedCount: 1 }],
+        rules: [{ ruleId: "r1", effect: "deny", display: "git push", matchedCount: 1 }],
+        allowEverything: false,
         totalActions: 1,
         willAskCount: 0,
         blockedCount: 1,
         allowedCount: 0,
       },
-      set_action_decisions: new Error("Still blocked by the deny rule `git *`."),
+      approve_action: new Error("Still blocked by the deny rule `git *`."),
     });
-    render(<DesktopActions bridge={shell.bridge} loadSources={() => Promise.resolve([])} />);
-    fireEvent.click(screen.getByRole("button", { name: "Actions…" }));
+    const client = new MeetingHudApiClient({ fetchImpl: () => Promise.reject(new TypeError("Offline")) });
+    render(<DesktopActions bridge={shell.bridge} client={client} typeIds={[]} onClose={vi.fn()} />);
     fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
     await waitFor(() => {
       expect(screen.getByRole("dialog").textContent).toContain("Still blocked by the deny rule");
     });
     expect(shell.calls).toContainEqual({
-      cmd: "set_action_decisions",
-      args: { specs: [spec], effect: "allow" },
+      cmd: "approve_action",
+      args: expect.objectContaining({ spec }) as unknown,
     });
   });
 });

@@ -1,4 +1,4 @@
--- 007_plan_part_link_authority.sql: Remember which plan parts were authorised by a link.
+-- 008_plan_part_link_authority.sql: Remember which plan parts were authorised by a link.
 -- Deleting a link sets part_link_id to NULL, which used to look the same as a part that needs no link
 -- because the plan's owner owns it. The default keeps inserts from the previous release valid.
 

@@ -1,16 +1,16 @@
 import { APP_LINK_ROLES } from "@haakco/custd-sdk/browser";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useNavigate } from "react-router";
-import type { DoneWhenData, ItemAccess, ItemKind, ItemMeta } from "../data";
+import type { DoneWhenData, ItemAccess, ItemKind, ItemMeta, MyItem } from "../data";
 import { formatDate } from "../lib/dates";
 import { absoluteUrl, sharePath } from "../lib/links";
+import { ConfirmPanel } from "./ConfirmPanel";
 import { CopyButton } from "./CopyButton";
 import { ExpiryField } from "./ExpiryField";
 import { useShareToken } from "./ItemHeader";
 import { WriteError } from "./ItemStates";
 import { useSession } from "./Session";
-import { useConfirmFocus } from "./use-confirm-focus";
 
 type Props = { data: DoneWhenData; access: ItemAccess; kind: ItemKind; meta: ItemMeta };
 
@@ -135,12 +135,13 @@ export function DeleteItemSection({
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const deleteButtonId = useId();
   const [confirming, setConfirming] = useState(false);
-  const { safeRef, triggerRef } = useConfirmFocus(confirming, () => { setConfirming(false); });
   const remove = useMutation({
     mutationFn: () => data.deleteItem(access, itemUuid),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["my-items"] });
+    onSuccess: () => {
+      queryClient.setQueryData<MyItem[]>(["my-items"], (items) => items?.filter((item) => item.itemUuid !== itemUuid));
+      void queryClient.invalidateQueries({ queryKey: ["my-items"] });
       void navigate("/mine");
     },
   });
@@ -150,10 +151,13 @@ export function DeleteItemSection({
     <div className="stack">
       <h3>Delete {noun}</h3>
       {confirming ? (
-        <div
+        <ConfirmPanel
           className="notice notice--error"
-          role="alertdialog"
-          aria-label={`Confirm delete ${noun}`}
+          label={`Confirm delete ${noun}`}
+          returnFocusId={deleteButtonId}
+          onCancel={() => {
+            setConfirming(false);
+          }}
         >
           <p>
             Permanently delete <strong>{itemName}</strong>? Its owner and view-only links will stop working at once.
@@ -170,7 +174,6 @@ export function DeleteItemSection({
               {remove.isPending ? "Deleting…" : "Confirm delete"}
             </button>
             <button
-              ref={safeRef}
               type="button"
               className="button button--quiet"
               disabled={remove.isPending}
@@ -182,12 +185,12 @@ export function DeleteItemSection({
             </button>
           </div>
           <WriteError error={remove.error} />
-        </div>
+        </ConfirmPanel>
       ) : (
         <div className="inline-action">
           <p className="small muted">Remove this {noun} and stop all of its links from working.</p>
           <button
-            ref={triggerRef}
+            id={deleteButtonId}
             type="button"
             className="button button--danger"
             onClick={() => {

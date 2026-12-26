@@ -150,6 +150,8 @@ pub enum MeetingCommand {
     Import(MeetingImportArgs),
     /// Flush pending offline changes and pull library state.
     Sync(MeetingSyncArgs),
+    /// Add changes made before an account was recorded to the account you are using now.
+    Claim(MeetingClaimArgs),
     /// Inspect, retry, or discard parked offline outbox operations.
     #[command(subcommand)]
     Outbox(MeetingOutboxCommand),
@@ -164,8 +166,6 @@ pub enum MeetingOutboxCommand {
         /// Sequence ID of the parked outbox operation.
         id: i64,
     },
-    /// Send the changes saved on this device before you signed in, or by an older version, as you.
-    Adopt,
     /// Permanently discard a parked outbox operation.
     Discard {
         /// Sequence ID of the parked outbox operation.
@@ -268,9 +268,17 @@ pub struct MeetingImportArgs {
     /// IANA timezone used to resolve conditional agendas during import.
     #[arg(long, default_value = "UTC")]
     pub tz: String,
-    /// Overwrite meeting types even if the server version changed since the last import.
+    /// Use this folder's version even when the server copy changed or was deleted since the
+    /// last import.
     #[arg(long)]
     pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MeetingClaimArgs {
+    /// Do not ask for confirmation.
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -413,7 +421,10 @@ pub fn dispatch(
     match command {
         Command::Login => {
             print(out, json, &ops::login(ctx, err)?)?;
-            notice_stranded_work(ctx, err)
+            if let Some(warning) = crate::meeting::unassigned_warning(ctx)? {
+                writeln!(err, "done-when: {warning}")?;
+            }
+            Ok(())
         }
         Command::SignOut(args) | Command::Auth(AuthCommand::Logout(args)) => {
             print(out, json, &ops::sign_out(ctx, args.force)?)
@@ -477,12 +488,7 @@ pub fn dispatch(
             let item = read_write_item(&item, input)?;
             print(out, json, &ops::run_model(ctx, &item, seed)?)
         }
-        Command::Meeting(command) => {
-            if !matches!(command, MeetingCommand::Follow(_)) {
-                notice_stranded_work(ctx, err)?;
-            }
-            dispatch_meeting(ctx, command, json, out, err)
-        }
+        Command::Meeting(command) => dispatch_meeting(ctx, command, json, input, out, err),
         Command::Watch(args) => crate::watch::run(
             ctx,
             &args.item,
@@ -494,26 +500,27 @@ pub fn dispatch(
     }
 }
 
-/// Says that unsent changes of another identity are on this device; they are never sent unasked.
-fn notice_stranded_work(ctx: &Context, err: &mut dyn Write) -> CliResult<()> {
-    let unsent: usize = ctx.stranded_work()?.iter().map(|work| work.unsent).sum();
-    if unsent > 0 {
-        writeln!(
-            err,
-            "{unsent} change(s) saved on this device before you signed in have not been sent; `done-when meeting outbox adopt` sends them as you."
-        )?;
-    }
-    Ok(())
-}
-
 fn dispatch_meeting(
     ctx: &Context,
     command: MeetingCommand,
     json: bool,
+    input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> CliResult<()> {
+    if !matches!(
+        command,
+        MeetingCommand::Claim(_) | MeetingCommand::Sync(_) | MeetingCommand::Follow(_)
+    ) && let Some(warning) = crate::meeting::unassigned_warning(ctx)?
+    {
+        writeln!(err, "done-when: {warning}")?;
+    }
     match command {
+        MeetingCommand::Claim(args) => {
+            let report = crate::meeting::claim(ctx, args.yes, input, err)?;
+            print(out, json, &report)?;
+            report.check_outcome()
+        }
         MeetingCommand::Types(args) => {
             if let Some(id) = args.show {
                 print(out, json, &crate::meeting::show_type(ctx, &id)?)
@@ -590,11 +597,6 @@ fn dispatch_meeting(
         }
         MeetingCommand::Outbox(MeetingOutboxCommand::Retry { id }) => {
             let report = crate::meeting::retry_parked_op(ctx, id)?;
-            print(out, json, &report)?;
-            report.check_outcome()
-        }
-        MeetingCommand::Outbox(MeetingOutboxCommand::Adopt) => {
-            let report = crate::meeting::adopt_stranded(ctx)?;
             print(out, json, &report)?;
             report.check_outcome()
         }

@@ -1,10 +1,15 @@
-import { useId, type SubmitEvent, type RefObject } from "react";
+import { useId, useLayoutEffect, useRef, type FocusEvent, type SubmitEvent, type RefObject } from "react";
+import { moveCaret } from "../../lib/note-merge";
 import type { RunNote } from "../../lib/meeting-hud-core";
+import { DONE_ROW_PATH } from "./hud-helpers";
 
 export interface HudPanelsProps {
-  /** The item the note box writes to; null when no item is selected. */
-  readonly notePath: string | null;
-  readonly noteLabel: string | null;
+  readonly activePath: string | null;
+  readonly activeLabel: string | null;
+  /** The item the meeting moved to on another device while this one stays on its note. */
+  readonly meetingMovedTo: string | null;
+  readonly onFollowMeeting?: (() => void) | undefined;
+  readonly onFocusChange?: ((focused: boolean) => void) | undefined;
   readonly noteBody: string;
   readonly spinOffs: readonly RunNote[];
   readonly spinOffPath: string | null;
@@ -13,16 +18,17 @@ export interface HudPanelsProps {
   readonly isCompleted: boolean;
   readonly notesRef: RefObject<HTMLTextAreaElement | null>;
   readonly spinOffRef: RefObject<HTMLInputElement | null>;
-  readonly onNoteFocus: () => void;
-  readonly onNoteBlur: () => void;
   readonly onNoteChange: (path: string, body: string) => void;
   readonly onSpinOffDraftChange: (draft: string) => void;
   readonly onSubmitSpinOff: () => void;
 }
 
 export function HudPanels({
-  notePath,
-  noteLabel,
+  activePath,
+  activeLabel,
+  meetingMovedTo,
+  onFollowMeeting,
+  onFocusChange,
   noteBody,
   spinOffs,
   spinOffPath,
@@ -31,8 +37,6 @@ export function HudPanels({
   isCompleted,
   notesRef,
   spinOffRef,
-  onNoteFocus,
-  onNoteBlur,
   onNoteChange,
   onSpinOffDraftChange,
   onSubmitSpinOff,
@@ -40,9 +44,38 @@ export function HudPanels({
   const notesId = useId();
   const spinOffId = useId();
 
-  const hasNoteTarget = notePath !== null;
+  const hasNoteTarget = activePath !== null && activePath !== DONE_ROW_PATH;
   const noteDisabled = readOnly || isCompleted || !hasNoteTarget;
   const canCaptureSpinOff = !readOnly && !isCompleted;
+
+  // Text merged in from elsewhere must not move the caret away from the words being typed.
+  const caretRef = useRef({ path: activePath, body: noteBody, start: 0, end: 0 });
+  useLayoutEffect(() => {
+    const box = notesRef.current;
+    if (!box) return;
+    const last = caretRef.current;
+    if (last.path === activePath && last.body !== noteBody && document.activeElement === box) {
+      box.setSelectionRange(
+        moveCaret(last.body, noteBody, last.start),
+        moveCaret(last.body, noteBody, last.end),
+      );
+    }
+    caretRef.current = { path: activePath, body: noteBody, start: box.selectionStart, end: box.selectionEnd };
+  }, [activePath, noteBody, notesRef]);
+
+  function rememberCaret(box: HTMLTextAreaElement): void {
+    caretRef.current = { path: activePath, body: box.value, start: box.selectionStart, end: box.selectionEnd };
+  }
+
+  function handleFocus(): void {
+    onFocusChange?.(true);
+  }
+
+  function handleBlur({ relatedTarget }: FocusEvent): void {
+    if (relatedTarget === null || (relatedTarget !== notesRef.current && relatedTarget !== spinOffRef.current)) {
+      onFocusChange?.(false);
+    }
+  }
 
   function handleSpinOffSubmit(event: SubmitEvent<HTMLFormElement>): void {
     event.preventDefault();
@@ -51,12 +84,20 @@ export function HudPanels({
 
   return (
     <div className="hud-panels">
+      {meetingMovedTo !== null ? (
+        <div className="hud-meeting-moved" role="status">
+          <span>Meeting moved to {meetingMovedTo}</span>
+          <button type="button" className="hud-chip hud-chip--select" onClick={onFollowMeeting}>
+            Go there
+          </button>
+        </div>
+      ) : null}
       <section className="hud-panel hud-panel-notes" aria-label="Notes">
         <div
           className={`hud-panel-header${hasNoteTarget ? " hud-panel-header--active" : ""}`}
         >
           <label htmlFor={notesId}>
-            Notes{noteLabel ? ` · ${noteLabel}` : ""}
+            Notes{activeLabel ? ` · ${activeLabel}` : ""}
           </label>
         </div>
         <textarea
@@ -70,11 +111,15 @@ export function HudPanels({
               ? "Capture notes for this item…"
               : "Select an agenda item to take notes…"
           }
-          onFocus={onNoteFocus}
-          onBlur={onNoteBlur}
+          onFocus={handleFocus}
+          onBlur={handleBlur}
+          onSelect={(event) => {
+            rememberCaret(event.currentTarget);
+          }}
           onChange={(event) => {
+            rememberCaret(event.currentTarget);
             if (hasNoteTarget) {
-              onNoteChange(notePath, event.target.value);
+              onNoteChange(activePath, event.target.value);
             }
           }}
         />
@@ -113,6 +158,8 @@ export function HudPanels({
               className="hud-spinoff-input"
               disabled={!canCaptureSpinOff}
               value={spinOffDraft}
+              onFocus={handleFocus}
+              onBlur={handleBlur}
               placeholder={`Capture spin-off [${spinOffPath ?? "meeting"}]…`}
               onChange={(event) => {
                 onSpinOffDraftChange(event.target.value);

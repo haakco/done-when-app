@@ -54,12 +54,12 @@ fn note(sync: &mut SyncClient, body: &str) {
     sync.save_note(RUN, "n1", None, "meeting", body).unwrap();
 }
 
-fn web_note(server: &MockServer, revision: i64, body: &str) {
+fn web_note(server: &MockServer, base_revision: i64, body: &str) {
     let req = UpsertNoteRequest {
         path: None,
         kind: "meeting".into(),
         body: body.into(),
-        revision,
+        base_revision,
     };
     api(server).upsert_note(RUN, "n1", &req).unwrap();
 }
@@ -139,30 +139,19 @@ fn a_note_changed_elsewhere_keeps_both_texts_and_the_run_goes_on() {
     let started_at = sync.store().get_run(RUN).unwrap().unwrap().started_at;
     sync.update_bounds(RUN, started_at, 45).unwrap();
     server.set_online(true);
-    web_note(&server, 2, "from the web");
+    web_note(&server, 1, "from the web");
 
     let report = sync.flush_outbox().unwrap();
     assert_eq!((report.remaining, report.parked), (0, 0), "{report:?}");
-    assert_eq!(server_bodies(&server), ["from the web", "mine 3"]);
-    assert_eq!(bodies(&sync), ["from the web", "mine 3"]);
+    let server_text = server_bodies(&server);
+    let local_text = bodies(&sync);
+    assert_eq!(server_text, local_text);
+    assert!(
+        server_text[0].contains("from the web") && server_text[0].contains("mine 3"),
+        "{server_text:?}"
+    );
     let run = api(&server).get_run(RUN, None).unwrap().run;
     assert_eq!(run.duration_minutes, 45);
-}
-
-#[test]
-fn a_note_edited_from_older_text_becomes_a_second_note() {
-    let server = MockServer::start();
-    let mut sync = device_with_run(&server);
-    note(&mut sync, "shared");
-    web_note(&server, 2, "from the web");
-    sync.pull_run(RUN).unwrap();
-
-    sync.save_note_local(RUN, "n1", 1, None, "meeting", "edited from revision 1")
-        .unwrap();
-    sync.flush_outbox().unwrap();
-    let both = ["edited from revision 1", "from the web"];
-    assert_eq!(server_bodies(&server), both);
-    assert_eq!(bodies(&sync), both);
 }
 
 #[test]
@@ -184,33 +173,22 @@ fn a_refused_note_does_not_hold_back_the_run_or_later_text() {
 }
 
 #[test]
-fn a_roll_call_changed_elsewhere_is_replaced_only_on_request() {
+fn a_roll_call_changed_elsewhere_merges_without_dropping_either_side() {
     let server = MockServer::start();
     let mut sync = device_with_run(&server);
     server.set_online(false);
     sync.save_roll_call(RUN, present(&["Alex"])).unwrap();
-    sync.save_roll_call(RUN, present(&["Alex", "Blair"]))
-        .unwrap();
     server.set_online(true);
     let web = UpsertRollCallRequest {
         data: present(&["Blair"]),
-        revision: 1,
+        base_revision: 0,
     };
     api(&server).upsert_roll_call(RUN, &web).unwrap();
-    let on_server = || {
-        let snap = api(&server).get_run(RUN, None).unwrap();
-        snap.roll_call.unwrap().data.present
-    };
 
     let report = sync.flush_outbox().unwrap();
-    assert_eq!((report.remaining, report.parked), (0, 1));
-    sync.save_roll_call(RUN, present(&[])).unwrap();
-    assert_eq!(on_server(), ["Blair"], "a new save must not slip past");
-    assert_eq!(sync.parked_outbox_count().unwrap(), 1);
-
-    let parked = sync.list_parked_ops().unwrap()[0].seq;
-    assert_eq!(sync.retry_parked_op(parked).unwrap().parked, 0);
-    assert!(on_server().is_empty());
+    assert_eq!((report.remaining, report.parked), (0, 0), "{report:?}");
+    let snap = api(&server).get_run(RUN, None).unwrap();
+    assert_eq!(snap.roll_call.unwrap().data.present, ["Alex", "Blair"]);
 }
 
 #[test]
@@ -385,7 +363,7 @@ fn concurrent_writers_and_senders_share_one_database() {
                 scope.spawn(move || {
                     (0..15).try_for_each(|n| {
                         let id = format!("n-{writer}-{n}");
-                        sync.save_note_local(RUN, &id, 0, None, "meeting", &id)
+                        sync.save_note_local(RUN, &id, None, "meeting", &id)
                             .map(|_| ())
                     })
                 })

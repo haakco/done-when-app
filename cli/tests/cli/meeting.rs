@@ -93,14 +93,14 @@ struct UpsertNoteBody {
     path: Option<String>,
     kind: String,
     body: String,
-    revision: i64,
+    base_revision: i64,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpsertRollCallBody {
     data: RollCallData,
-    revision: i64,
+    base_revision: i64,
 }
 
 #[derive(Deserialize)]
@@ -395,6 +395,7 @@ fn handle_conn(mut stream: TcpStream, base_url: &str, state: &Arc<Mutex<ServerSt
                     completed,
                     types,
                     server_time: now,
+                    limit: None,
                 },
             );
         }
@@ -570,7 +571,7 @@ fn handle_conn(mut stream: TcpStream, base_url: &str, state: &Arc<Mutex<ServerSt
                 path: body.path,
                 kind: body.kind,
                 body: body.body,
-                revision: body.revision,
+                revision: body.base_revision + 1,
                 created_at: now,
                 updated_at: now,
             };
@@ -599,7 +600,7 @@ fn handle_conn(mut stream: TcpStream, base_url: &str, state: &Arc<Mutex<ServerSt
             let rc = RunRollCall {
                 run_id: (*id).to_owned(),
                 data: body.data,
-                revision: body.revision,
+                revision: body.base_revision + 1,
                 updated_at: now,
             };
             st.roll_calls.insert((*id).to_owned(), rc.clone());
@@ -1082,27 +1083,31 @@ fn work_saved_while_signed_out_is_sent_only_when_adopted() {
         run_cli_with_store(&server.base_url, &config_dir, alice.clone(), None, args)
     };
     let (code, out, err) = run(&["meeting", "sync"]);
-    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(code, 1, "{out}{err}");
     assert!(
-        err.contains("2 change(s)") && err.contains("outbox adopt"),
+        err.contains("2 meeting change(s)") && err.contains("meeting claim"),
         "{err}"
     );
     assert!(server.state.lock().unwrap().runs.is_empty());
 
-    let (code, out, err) = run(&["meeting", "outbox", "adopt", "--json"]);
+    let (code, out, err) = run(&["meeting", "claim", "--yes", "--json"]);
     assert_eq!(code, 0, "{out}{err}");
-    let adopted: Value = serde_json::from_str(&out).unwrap();
+    let claimed: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(
-        (&adopted["flushed"], &adopted["remaining"]),
-        (&2.into(), &0.into())
+        (
+            &claimed["claimed"],
+            &claimed["sync"]["flushed"],
+            &claimed["sync"]["remaining"]
+        ),
+        (&2.into(), &2.into(), &0.into())
     );
     assert!(server.state.lock().unwrap().runs.contains_key(&run_id));
 
-    let (code, _, err) = run(&["meeting", "outbox", "adopt"]);
+    let (code, out, err) = run(&["meeting", "claim", "--yes"]);
     assert_eq!(
-        (code, err.contains("no unsent changes")),
-        (1, true),
-        "{err}"
+        (code, out.contains("Nothing to add")),
+        (0, true),
+        "{out}{err}"
     );
 }
 
@@ -1192,8 +1197,10 @@ fn leaving_the_meeting_screen_sends_what_was_just_saved() {
         .save_meeting_type("standup", "Standup", STANDUP_YAML)
         .unwrap();
     assert_eq!(screen.pending_outbox_count().unwrap(), 1);
-    let worker =
-        done_when::meeting_tui::SyncWorkerHandle::spawn(ctx.meeting_sync_client().unwrap());
+    let worker = done_when::meeting_tui::SyncWorkerHandle::spawn(
+        ctx.meeting_sync_client().unwrap(),
+        "run-1".to_owned(),
+    );
     worker.flush_and_stop(Duration::from_secs(10));
     assert_eq!(screen.pending_outbox_count().unwrap(), 0);
 }
@@ -1335,7 +1342,7 @@ fn f83_two_accounts_isolated_dbs_owner_token_override_and_sign_out_outbox_guard(
         &["auth", "logout"],
     );
     assert_eq!(code, 1, "sign-out must refuse with unsent outbox ops");
-    assert!(err.contains("unsent") || err.contains("pending"), "{err}");
+    assert!(err.contains("have not reached the server"), "{err}");
     assert!(
         custd_sdk::TokenStore::load(alice_store.as_ref(), "done-when-native")
             .unwrap()
@@ -1351,7 +1358,11 @@ fn f83_two_accounts_isolated_dbs_owner_token_override_and_sign_out_outbox_guard(
         Some(OWNER_TOKEN),
         &["sign-out"],
     );
-    assert_eq!((code, err.contains("1 pending")), (1, true), "{err}");
+    assert_eq!(
+        (code, err.contains("1 offline change(s)")),
+        (1, true),
+        "{err}"
+    );
 
     // `done-when sign-out --force` succeeds, clears credentials, and removes Alice's local DB.
     let (code, out, err) = run_cli_with_store(
@@ -1479,7 +1490,7 @@ sections:
                 path: Some("web-section/web-item".into()),
                 kind: "item".into(),
                 body: "Edited on the web UI".into(),
-                revision: 1,
+                base_revision: 0,
             },
         )
         .unwrap();
@@ -1515,7 +1526,7 @@ sections:
                 path: None,
                 kind: "spin-off".into(),
                 body: "Web spin-off before finish".into(),
-                revision: 1,
+                base_revision: 0,
             },
         )
         .unwrap();
@@ -1660,6 +1671,15 @@ fn f88_cli_import_skips_newer_server_edits_and_exits_nonzero_on_item_failure() {
     )
     .unwrap();
 
+    // A conflict on its own is reported and exits non-zero.
+    let (code, out, _) = run_meeting(
+        &server.base_url,
+        &config_dir,
+        &["meeting", "import", workspace.to_str().unwrap()],
+    );
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("Skipped meeting type standup"), "{out}");
+
     // Add a broken YAML file to test non-zero exit on item failure.
     std::fs::write(meetings.join("broken.yaml"), ":::bad yaml[[[").unwrap();
 
@@ -1675,7 +1695,10 @@ fn f88_cli_import_skips_newer_server_edits_and_exits_nonzero_on_item_failure() {
     );
     let report: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(report["typesImported"], 0);
-    assert_eq!(report["skippedConflicts"][0]["item"], "standup");
+    assert_eq!(
+        report["skippedConflicts"][0]["item"],
+        "meeting type standup"
+    );
     assert_eq!(report["failedTypes"][0]["item"], "broken.yaml");
     assert_eq!(
         api.get_meeting_type("standup").unwrap().meeting_type.title,
@@ -1703,4 +1726,86 @@ fn f88_cli_import_skips_newer_server_edits_and_exits_nonzero_on_item_failure() {
         api.get_meeting_type("standup").unwrap().meeting_type.title,
         "Daily Standup"
     );
+}
+
+#[test]
+fn a_refused_note_is_listed_with_its_text() {
+    let server = MeetingMockServer::start();
+    let config_dir = crate::support::temp_config_dir();
+    let ctx = done_when::context::Context::new(&server.base_url, config_dir.to_path_buf())
+        .with_api_url(Some(server.base_url.clone()))
+        .with_owner_token(Some(OWNER_TOKEN.to_owned()));
+    seed_offline_run(&ctx.meeting_db_path().unwrap());
+    let mut sync = ctx.meeting_sync_client().unwrap();
+    server.fail_route(
+        "PUT",
+        "/api/v1/meeting-runs/run-offline/notes/n1",
+        422,
+        "invalid_note",
+        "refused",
+    );
+    sync.save_note("run-offline", "n1", None, "item", "words to keep")
+        .unwrap();
+    drop(sync);
+
+    let (code, out, err) = run_meeting(
+        &server.base_url,
+        &config_dir,
+        &["meeting", "outbox", "list"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("words to keep"), "{out}");
+}
+
+/// A run started while the server was unreachable.
+fn seed_offline_run(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let store = done_when_client::LocalStore::open(path).unwrap();
+    let api = done_when_client::MeetingApiClient::new("http://127.0.0.1:1", None, None);
+    let start = Utc::now();
+    done_when_client::SyncClient::new(store, api)
+        .start_run(done_when_client::CreateRunRequest {
+            id: "run-offline".into(),
+            template_id: "standup".into(),
+            template_hash: String::new(),
+            resolved_template_yaml: STANDUP_YAML.into(),
+            started_at: start,
+            duration_minutes: 15,
+            initial_event_id: "run-offline-ev".into(),
+            initial_path: "go-around/alice".into(),
+            initial_timestamp: Some(start),
+        })
+        .unwrap();
+}
+
+#[test]
+fn work_without_an_owner_is_reported_and_only_sent_after_it_is_claimed() {
+    let server = MeetingMockServer::start();
+    let config_dir = crate::support::temp_config_dir();
+    let legacy = config_dir.join("meetings.db");
+    seed_offline_run(&legacy);
+
+    let (code, out, err) = run_meeting(&server.base_url, &config_dir, &["meeting", "sync"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(err.contains("done-when meeting claim"), "{out}\n{err}");
+    let (_, _, err) = run_meeting(&server.base_url, &config_dir, &["meeting", "types"]);
+    assert!(err.contains("done-when meeting claim"), "{err}");
+
+    // No answer to the question changes nothing.
+    let (code, _, err) = run_meeting(&server.base_url, &config_dir, &["meeting", "claim"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(legacy.is_file());
+
+    let (code, out, err) = run_meeting(
+        &server.base_url,
+        &config_dir,
+        &["meeting", "claim", "--yes"],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(!legacy.exists());
+    let api =
+        done_when_client::MeetingApiClient::new(&server.base_url, None, Some(OWNER_TOKEN.into()));
+    assert!(api.get_run("run-offline", None).is_ok());
+    let (code, _, err) = run_meeting(&server.base_url, &config_dir, &["meeting", "sync"]);
+    assert_eq!(code, 0, "{err}");
 }

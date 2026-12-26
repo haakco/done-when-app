@@ -1,0 +1,180 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "name": "nothing changed",
+      "base": "one two",
+      "local": "one two",
+      "remote": "one two",
+      "expected": "one two"
+    },
+    {
+      "name": "only this device changed",
+      "base": "one two",
+      "local": "one two three",
+      "remote": "one two",
+      "expected": "one two three"
+    },
+    {
+      "name": "only the other device changed",
+      "base": "one two",
+      "local": "one two",
+      "remote": "zero two",
+      "expected": "zero two"
+    },
+    {
+      "name": "both made the same change",
+      "base": "one two",
+      "local": "one three",
+      "remote": "one three",
+      "expected": "one three"
+    },
+    {
+      "name": "edits in different places combine",
+      "base": "The quick fox jumps",
+      "local": "The slow fox jumps",
+      "remote": "The quick fox jumps high",
+      "expected": "The slow fox jumps high"
+    },
+    {
+      "name": "one word edit plus an appended line",
+      "base": "Ship on Friday after review",
+      "local": "Ship on Monday after review",
+      "remote": "Ship on Friday after review\nTell support",
+      "expected": "Ship on Monday after review\nTell support"
+    },
+    {
+      "name": "both append: the saved text comes first",
+      "base": "Start",
+      "local": "Start alpha beta",
+      "remote": "Start gamma delta",
+      "expected": "Start gamma delta alpha beta"
+    },
+    {
+      "name": "both start an empty note: separate lines",
+      "base": "",
+      "local": "Mine first",
+      "remote": "Theirs first",
+      "expected": "Theirs first\nMine first"
+    },
+    {
+      "name": "both append with the same opening words",
+      "base": "Start",
+      "local": "Start see notes today",
+      "remote": "Start see notes tomorrow",
+      "expected": "Start see notes tomorrow see notes today"
+    },
+    {
+      "name": "two different first lines that open with the same word",
+      "base": "",
+      "local": "Device A edit",
+      "remote": "Device B edit",
+      "expected": "Device B edit\nDevice A edit"
+    },
+    {
+      "name": "both keep typing after a saved trailing space",
+      "base": "Start ",
+      "local": "Start mine now",
+      "remote": "Start  theirs",
+      "expected": "Start  theirs mine now"
+    },
+    {
+      "name": "a typed space survives the other text",
+      "base": "Start",
+      "local": "Start ",
+      "remote": "Start theirs",
+      "expected": "Start theirs "
+    },
+    {
+      "name": "a space before a word that the other device is finishing",
+      "base": "Start alph",
+      "local": "Start  alph",
+      "remote": "Start alpha",
+      "expected": "Start  alpha"
+    },
+    {
+      "name": "half an emoji is never a match",
+      "base": "b😀",
+      "local": "b😁",
+      "remote": "bb😀",
+      "expected": "bb😀 [or: b😁]"
+    },
+    {
+      "name": "one insertion continues the other: kept once",
+      "base": "Start",
+      "local": "Start alpha beta",
+      "remote": "Start alpha",
+      "expected": "Start alpha beta"
+    },
+    {
+      "name": "finishing a half typed word next to appended text",
+      "base": "Agree the pl",
+      "local": "Agree the plan",
+      "remote": "Agree the pl with Blair",
+      "expected": "Agree the plan with Blair"
+    },
+    {
+      "name": "continuing in the middle of the merged text",
+      "base": "Start gamma delta alph",
+      "local": "Start gamma delta alpha beta",
+      "remote": "Start gamma delta alph epsilon",
+      "expected": "Start gamma delta alpha beta epsilon"
+    },
+    {
+      "name": "both replace the same word: both kept once",
+      "base": "Meet on Friday please",
+      "local": "Meet on Monday please",
+      "remote": "Meet on Tuesday please",
+      "expected": "Meet on Tuesday [or: Monday] please"
+    },
+    {
+      "name": "overlapping replacements keep both versions of the overlap",
+      "base": "a b c d e",
+      "local": "a X Y d e",
+      "remote": "a b Z W e",
+      "expected": "a b Z W [or: X Y d] e"
+    },
+    {
+      "name": "this device deletes, the other appends",
+      "base": "one two three",
+      "local": "one",
+      "remote": "one two three four",
+      "expected": "one four"
+    },
+    {
+      "name": "an edit beats a deletion: other device edits",
+      "base": "one two three",
+      "local": "one",
+      "remote": "one two THREE",
+      "expected": "one two THREE"
+    },
+    {
+      "name": "an edit beats a deletion: this device edits",
+      "base": "one two three",
+      "local": "one TWO three",
+      "remote": "one",
+      "expected": "one TWO three"
+    },
+    {
+      "name": "this device clears the note while the other appends",
+      "base": "one two",
+      "local": "",
+      "remote": "one two three",
+      "expected": " three"
+    },
+    {
+      "name": "line breaks are kept",
+      "base": "one\n\ntwo\n",
+      "local": "one\n\ntwo\nthree\n",
+      "remote": "zero\n\ntwo\n",
+      "expected": "zero\n\ntwo\nthree\n"
+    },
+    {
+      "name": "other scripts and emoji",
+      "base": "Plan 日本 🚀",
+      "local": "Plan 日本 🚀 now",
+      "remote": "Big 日本 🚀",
+      "expected": "Big 日本 🚀 now"
+    }
+  ]
+}

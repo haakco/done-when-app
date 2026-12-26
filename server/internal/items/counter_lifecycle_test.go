@@ -153,21 +153,12 @@ func TestAlertIsSavedWithItsReadingAndSentAfterARestart(t *testing.T) {
 	}
 	sent := &recordingDispatcher{itemUUID: counter.Item.Item.ItemUUID}
 	env.svc.SetAlertDispatcher(sent)
-	sweep := func() {
-		if _, err := env.svc.RequeuePendingAlerts(t.Context(), env.svc.Now()); err != nil {
-			t.Fatalf("requeue: %v", err)
-		}
-		if err := env.svc.DrainAlerts(t.Context()); err != nil {
-			t.Fatalf("drain: %v", err)
-		}
+	if _, err := env.svc.DeliverDueAlerts(t.Context()); err != nil {
+		t.Fatalf("deliver 1: %v", err)
 	}
-	sweep()
-	if len(sent.jobs) != 0 {
-		t.Fatal("a fresh delivery may still be in flight and must not be sent twice")
+	if _, err := env.svc.DeliverDueAlerts(t.Context()); err != nil {
+		t.Fatalf("deliver 2: %v", err)
 	}
-	env.nowNano.Add(int64(16 * time.Minute))
-	sweep()
-	sweep()
 	if len(sent.jobs) != 1 || sent.jobs[0].RecipientEmail != "a@example.com" {
 		t.Fatalf("pending delivery must be sent once, got %+v", sent.jobs)
 	}
@@ -190,7 +181,7 @@ func TestFailedRecomputeDropsStaleForecast(t *testing.T) {
 	if rec := doReq(t, broken, http.MethodPatch, "/api/v1/app/item", items.UpdateSettingsRequest{Project: &items.UpdateProjectRequest{DeliveryTargetDate: &date}}, bearer(counter.OwnerToken, "")); rec.Code != http.StatusOK {
 		t.Fatalf("patch date: %d %s", rec.Code, rec.Body.String())
 	}
-	mustDo(t, env, http.MethodGet, "/api/v1/app/forecast/latest", nil, bearer(counter.OwnerToken, ""), http.StatusNotFound)
+	mustDo(t, env, http.MethodGet, "/api/v1/app/forecast/latest", nil, bearer(counter.OwnerToken, ""), http.StatusNoContent)
 }
 
 func TestCSVRejectsUnquotedThousands(t *testing.T) {

@@ -1,34 +1,42 @@
 //! Local-first sync engine combining `LocalStore` and `MeetingApiClient` with a FIFO outbox.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use done_when_core::merge_note;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::api::{MeetingApiClient, UNKNOWN_ANSWER_CODE};
+use crate::api::{LIMIT_REACHED_CODE, MeetingApiClient, UNKNOWN_ANSWER_CODE};
 use crate::dto::{
     AppendEventItem, AppendEventsRequest, CreateRunRequest, FinishRunRequest, FinishSummary,
     LibraryView, MeetingRun, MeetingType, MeetingTypeSummary, RatingUpdate, RealtimeGrantResponse,
-    RollCallData, RunNote, RunRating, RunRollCall, RunSnapshot, SaveMeetingTypeRequest,
+    RollCallData, RunNote, RunRating, RunRollCall, RunSnapshot, RunSummary, SaveMeetingTypeRequest,
     TimingEvent, UpdateBoundsRequest, UpdateRatingsRequest, UpsertNoteRequest,
     UpsertRollCallRequest,
 };
-use crate::error::{ClientError, ClientResult, CurrentRow};
+use crate::error::{ClientError, ClientResult};
 use crate::local_store::{
-    LocalRunSnapshot, LocalStore, OutboxOp, OutboxOpKind, OutboxOpStatus, delete_meeting_type_conn,
-    delete_note_conn, delete_op_conn, delete_rating_conn, delete_roll_call_conn, delete_run_conn,
-    delete_run_ops_conn, enqueue_op_conn, get_meeting_type_conn, get_note_conn, get_op_conn,
-    get_roll_call_conn, get_run_conn, mark_meeting_type_deleted_conn, replace_ratings_conn,
-    set_last_pulled_seq_conn, set_latest_run_id_conn, set_op_payload_conn, unsent_kinds_conn,
-    unsent_ops_conn, upsert_event_conn, upsert_meeting_type_conn, upsert_note_conn,
-    upsert_rating_conn, upsert_roll_call_conn, upsert_run_conn,
+    LocalRunSnapshot, LocalStore, OutboxOp, OutboxOpKind, OutboxOpStatus, SentOp,
+    all_unsent_ops_conn, delete_meeting_type_conn, delete_note_conn, delete_op_conn,
+    delete_rating_conn, delete_roll_call_conn, delete_run_conn, enqueue_op_conn,
+    get_meeting_type_conn, get_note_conn, get_op_conn, get_roll_call_conn, get_run_conn,
+    has_unsent_op_conn, mark_meeting_type_deleted_conn, op_payload_conn, replace_ratings_conn,
+    requeue_op_conn, set_last_pulled_seq_conn, set_latest_run_id_conn, set_op_payload_conn,
+    set_pulled_change_seq_conn, set_run_change_seq_conn, unsent_ops_conn, upsert_event_conn,
+    upsert_meeting_type_conn, upsert_note_if_newer_conn, upsert_rating_conn,
+    upsert_roll_call_if_newer_conn, upsert_run_conn, withdraw_run_ops_conn, write_note_conn,
+    write_roll_call_conn,
 };
+use crate::merge::merge_roll_calls;
 
-/// How often one operation may be rewritten to follow the server before it is parked.
+/// How many of the most recent runs a sync keeps ready for offline use.
+const OFFLINE_RUN_LIMIT: usize = 20;
+/// How often one flush merges and resends the same edit before leaving it for the next sync.
+const MAX_MERGES_PER_FLUSH: usize = 5;
 /// Longest meeting note the server stores.
 const MAX_NOTE_BYTES: usize = 512 * 1024;
-const MAX_REWRITES: u32 = 3;
+const BUSY_FLUSH_MESSAGE: &str = "another Done When process is sending changes; try again shortly";
 
 /// Result of replaying pending operations from `outbox_ops`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,20 +76,38 @@ struct AppendEventsPayload {
     req: AppendEventsRequest,
 }
 
+/// A queued note edit. Never more than one per note: later edits replace its text. The base
+/// revision is not stored here; it is the local row's revision at the moment of sending.
 #[derive(Debug, Serialize, Deserialize)]
 struct UpsertNotePayload {
     run_id: String,
     note_id: String,
-    req: UpsertNoteRequest,
+    req: NoteEdit,
+    /// Text the server held when this edit began; empty when it had none.
+    #[serde(default)]
+    base_body: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+struct NoteEdit {
+    path: Option<String>,
+    kind: String,
+    body: String,
+}
+
+/// A queued roll-call edit, with the same one-per-run rule as [`UpsertNotePayload`].
+#[derive(Debug, Serialize, Deserialize)]
 struct UpsertRollCallPayload {
     run_id: String,
-    req: UpsertRollCallRequest,
-    /// The server holds another roll call; this copy waits for the person to choose.
+    req: RollCallEdit,
+    /// Roll call the server held when this edit began.
     #[serde(default)]
-    conflict: bool,
+    base_data: Option<RollCallData>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RollCallEdit {
+    data: RollCallData,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -94,13 +120,6 @@ struct UpdateRatingsPayload {
 struct FinishRunPayload {
     run_id: String,
     req: FinishRunRequest,
-}
-
-/// What became of one operation sent to the server.
-enum Replay {
-    Done,
-    /// The operation was rewritten to follow the server's row and must be sent again.
-    Rewritten,
 }
 
 /// Offline-capable client that persists every mutation locally and replays FIFO to the server.
@@ -123,6 +142,10 @@ impl SyncClient {
         &self.store
     }
 
+    pub(crate) fn store_mut(&mut self) -> &mut LocalStore {
+        &mut self.store
+    }
+
     /// What the most recent attempt to send queued changes achieved. A saving method succeeds
     /// once the change is stored on this device; this says whether it also reached the server.
     pub fn last_flush(&self) -> Option<&FlushReport> {
@@ -139,10 +162,22 @@ impl SyncClient {
         title: &str,
         yaml_content: &str,
     ) -> ClientResult<MeetingType> {
+        let saved = self.save_meeting_type_local(id, title, yaml_content)?;
+        self.try_flush();
+        Ok(self.store.get_meeting_type(id)?.unwrap_or(saved))
+    }
+
+    /// Save a meeting type locally and queue it without network I/O.
+    pub(crate) fn save_meeting_type_local(
+        &mut self,
+        id: &str,
+        title: &str,
+        yaml_content: &str,
+    ) -> ClientResult<MeetingType> {
         let now = self.api.server_now();
         let mt = self.store.transaction(|tx| {
             let existing = get_meeting_type_conn(tx, id)?;
-            let last_unsent = unsent_ops_conn(tx, 0)?
+            let last_unsent = all_unsent_ops_conn(tx, 0)?
                 .into_iter()
                 .rfind(|op| op.targets_type(id));
             let mt = MeetingType {
@@ -182,23 +217,37 @@ impl SyncClient {
             enqueue_op_conn(tx, None, OutboxOpKind::SaveMeetingType, &payload, now)?;
             Ok(mt)
         })?;
-        self.try_flush();
-        Ok(self.store.get_meeting_type(id)?.unwrap_or(mt))
+        Ok(mt)
     }
 
     pub fn delete_meeting_type(&mut self, id: &str) -> ClientResult<()> {
+        self.delete_meeting_type_local(id)?;
+        self.try_flush();
+        Ok(())
+    }
+
+    /// Delete a meeting type locally and queue it without network I/O.
+    pub(crate) fn delete_meeting_type_local(&mut self, id: &str) -> ClientResult<()> {
         let now = self.api.server_now();
         let payload = to_json(&IdPayload { id: id.to_owned() })?;
         self.store.transaction(|tx| {
             mark_meeting_type_deleted_conn(tx, id, now)?;
             enqueue_op_conn(tx, None, OutboxOpKind::DeleteMeetingType, &payload, now)?;
             Ok(())
-        })?;
-        self.try_flush();
-        Ok(())
+        })
     }
 
     pub fn start_run(&mut self, req: CreateRunRequest) -> ClientResult<LocalRunSnapshot> {
+        let started = self.start_run_local(req)?;
+        self.try_flush();
+        Ok(self.store.load_run(&started.run.id)?.unwrap_or(started))
+    }
+
+    /// Start a run locally and queue it without network I/O.
+    pub(crate) fn start_run_local(
+        &mut self,
+        req: CreateRunRequest,
+    ) -> ClientResult<LocalRunSnapshot> {
         let now = self.api.server_now();
         let init_ts = req.initial_timestamp.unwrap_or(req.started_at);
         let template_hash = if req.template_hash.trim().is_empty() {
@@ -237,17 +286,28 @@ impl SyncClient {
             enqueue_op_conn(tx, Some(&run.id), OutboxOpKind::CreateRun, &payload, now)?;
             Ok(())
         })?;
-        self.try_flush();
-        Ok(self.store.load_run(&run.id)?.unwrap_or(LocalRunSnapshot {
+        Ok(LocalRunSnapshot {
             run,
             events: vec![init_event],
             notes: Vec::new(),
             roll_call: None,
             ratings: Vec::new(),
-        }))
+        })
     }
 
     pub fn update_bounds(
+        &mut self,
+        run_id: &str,
+        started_at: DateTime<Utc>,
+        duration_minutes: i32,
+    ) -> ClientResult<MeetingRun> {
+        let updated = self.update_bounds_local(run_id, started_at, duration_minutes)?;
+        self.try_flush();
+        Ok(self.store.get_run(run_id)?.unwrap_or(updated))
+    }
+
+    /// Change a run's planned times locally and queue it without network I/O.
+    pub(crate) fn update_bounds_local(
         &mut self,
         run_id: &str,
         started_at: DateTime<Utc>,
@@ -262,7 +322,7 @@ impl SyncClient {
             run_id: run_id.to_owned(),
             req: req.clone(),
         })?;
-        let updated = self.store.transaction(|tx| {
+        self.store.transaction(|tx| {
             let mut run = require_open_run(tx, run_id)?;
             run.started_at = req.started_at;
             run.duration_minutes = req.duration_minutes;
@@ -270,9 +330,7 @@ impl SyncClient {
             upsert_run_conn(tx, &run)?;
             enqueue_op_conn(tx, Some(run_id), OutboxOpKind::UpdateBounds, &payload, now)?;
             Ok(run)
-        })?;
-        self.try_flush();
-        Ok(self.store.get_run(run_id)?.unwrap_or(updated))
+        })
     }
 
     /// Record timing events locally in SQLite and enqueue them in the outbox without
@@ -328,15 +386,11 @@ impl SyncClient {
     }
 
     /// Persist a note locally in SQLite and enqueue it in the outbox without network I/O.
-    ///
-    /// `edited_from` is the revision whose text the person started from (`0` for a new note).
-    /// When the stored note has moved on since, the text is saved as a second note, so neither
-    /// version is lost.
+    /// Notes stay editable after a run is finished.
     pub fn save_note_local(
         &mut self,
         run_id: &str,
         note_id: &str,
-        edited_from: i64,
         path: Option<String>,
         kind: &str,
         body: &str,
@@ -354,31 +408,41 @@ impl SyncClient {
         }
         let now = self.api.server_now();
         self.store.transaction(|tx| {
-            require_open_run(tx, run_id)?;
-            let stored = get_note_conn(tx, note_id)?.map_or(0, |note| note.revision);
-            let last_unsent = unsent_ops_conn(tx, 0)?
-                .into_iter()
-                .rfind(|op| op.targets_note(run_id, note_id));
-            let (id, revision) = if stored != edited_from {
-                (second_note_id(note_id, &format!("{now}{body}")), 1)
-            } else if last_unsent.is_some_and(|op| op.status == OutboxOpStatus::Parked) {
-                (note_id.to_owned(), stored)
-            } else {
-                (note_id.to_owned(), stored + 1)
-            };
+            require_run(tx, run_id)?;
+            let existing = get_note_conn(tx, note_id)?;
             let note = RunNote {
-                id,
+                id: note_id.to_owned(),
                 run_id: run_id.to_owned(),
-                path,
+                path: path.clone(),
                 kind: kind.to_owned(),
                 body: body.to_owned(),
-                revision,
-                created_at: now,
+                revision: existing.as_ref().map_or(0, |n| n.revision),
+                created_at: existing.as_ref().map_or(now, |n| n.created_at),
                 updated_at: now,
             };
-            upsert_note_conn(tx, &note)?;
-            let payload = to_json(&note_payload(&note))?;
-            enqueue_op_conn(tx, Some(run_id), OutboxOpKind::UpsertNote, &payload, now)?;
+            write_note_conn(tx, &note)?;
+            let queued = unsent_note_op(tx, run_id, note_id, 0)?;
+            let base_body = match (&queued, existing) {
+                (Some((_, queued)), _) => queued.base_body.clone(),
+                (None, Some(synced)) if synced.revision > 0 => synced.body,
+                (None, _) => String::new(),
+            };
+            let payload = to_json(&UpsertNotePayload {
+                run_id: run_id.to_owned(),
+                note_id: note_id.to_owned(),
+                req: NoteEdit {
+                    path,
+                    kind: kind.to_owned(),
+                    body: body.to_owned(),
+                },
+                base_body,
+            })?;
+            match queued {
+                Some((seq, _)) => requeue_op_conn(tx, seq, &payload)?,
+                None => {
+                    enqueue_op_conn(tx, Some(run_id), OutboxOpKind::UpsertNote, &payload, now)?;
+                }
+            }
             Ok(note)
         })
     }
@@ -391,10 +455,9 @@ impl SyncClient {
         kind: &str,
         body: &str,
     ) -> ClientResult<RunNote> {
-        let current = get_note_conn(self.store.conn(), note_id)?.map_or(0, |note| note.revision);
-        let note = self.save_note_local(run_id, note_id, current, path, kind, body)?;
+        let note = self.save_note_local(run_id, note_id, path, kind, body)?;
         self.try_flush();
-        Ok(get_note_conn(self.store.conn(), &note.id)?.unwrap_or(note))
+        Ok(self.store.get_note(&note.id)?.unwrap_or(note))
     }
 
     pub fn save_roll_call(
@@ -402,53 +465,67 @@ impl SyncClient {
         run_id: &str,
         data: RollCallData,
     ) -> ClientResult<RunRollCall> {
+        let saved = self.save_roll_call_local(run_id, data)?;
+        self.try_flush();
+        Ok(self.store.get_roll_call(run_id)?.unwrap_or(saved))
+    }
+
+    /// Save attendance locally and queue it without network I/O.
+    pub(crate) fn save_roll_call_local(
+        &mut self,
+        run_id: &str,
+        data: RollCallData,
+    ) -> ClientResult<RunRollCall> {
         let now = self.api.server_now();
-        let rc = self.store.transaction(|tx| {
+        self.store.transaction(|tx| {
             require_open_run(tx, run_id)?;
-            let stored = get_roll_call_conn(tx, run_id)?.map_or(0, |r| r.revision);
-            let last_unsent = unsent_ops_conn(tx, 0)?
-                .into_iter()
-                .rfind(|op| op.targets_roll_call(run_id));
-            let is_parked = last_unsent
-                .as_ref()
-                .is_some_and(|op| op.status == OutboxOpStatus::Parked);
+            let existing = get_roll_call_conn(tx, run_id)?;
             let rc = RunRollCall {
                 run_id: run_id.to_owned(),
                 data: data.clone(),
-                revision: if is_parked { stored } else { stored + 1 },
+                revision: existing.as_ref().map_or(0, |r| r.revision),
                 updated_at: now,
             };
-            upsert_roll_call_conn(tx, &rc)?;
-            if let Some(op) = &last_unsent {
-                let mut waiting: UpsertRollCallPayload = from_json(&op.payload_json)?;
-                if waiting.conflict {
-                    waiting.req.data = data;
-                    set_op_payload_conn(tx, op.seq, &to_json(&waiting)?)?;
-                    return Ok(rc);
-                }
-            }
+            write_roll_call_conn(tx, &rc)?;
+            let queued = unsent_roll_call_op(tx, run_id, 0)?;
+            let base_data = match (&queued, existing) {
+                (Some((_, queued)), _) => queued.base_data.clone(),
+                (None, Some(synced)) if synced.revision > 0 => Some(synced.data),
+                (None, _) => None,
+            };
             let payload = to_json(&UpsertRollCallPayload {
                 run_id: run_id.to_owned(),
-                req: UpsertRollCallRequest {
-                    data,
-                    revision: rc.revision,
-                },
-                conflict: false,
+                req: RollCallEdit { data },
+                base_data,
             })?;
-            enqueue_op_conn(
-                tx,
-                Some(run_id),
-                OutboxOpKind::UpsertRollCall,
-                &payload,
-                now,
-            )?;
+            match queued {
+                Some((seq, _)) => requeue_op_conn(tx, seq, &payload)?,
+                None => {
+                    enqueue_op_conn(
+                        tx,
+                        Some(run_id),
+                        OutboxOpKind::UpsertRollCall,
+                        &payload,
+                        now,
+                    )?;
+                }
+            }
             Ok(rc)
-        })?;
-        self.try_flush();
-        Ok(self.store.get_roll_call(run_id)?.unwrap_or(rc))
+        })
     }
 
     pub fn save_ratings(
+        &mut self,
+        run_id: &str,
+        updates: Vec<RatingUpdate>,
+    ) -> ClientResult<Vec<RunRating>> {
+        self.save_ratings_local(run_id, updates)?;
+        self.try_flush();
+        self.store.list_ratings(run_id)
+    }
+
+    /// Save ratings locally and queue them without network I/O.
+    pub(crate) fn save_ratings_local(
         &mut self,
         run_id: &str,
         updates: Vec<RatingUpdate>,
@@ -485,7 +562,6 @@ impl SyncClient {
             enqueue_op_conn(tx, Some(run_id), OutboxOpKind::UpdateRatings, &payload, now)?;
             Ok(())
         })?;
-        self.try_flush();
         self.store.list_ratings(run_id)
     }
 
@@ -506,8 +582,7 @@ impl SyncClient {
             },
         })?;
         let updated = self.store.transaction(|tx| {
-            let mut run = get_run_conn(tx, run_id)?
-                .ok_or_else(|| ClientError::NotFound(format!("run {run_id} not found locally")))?;
+            let mut run = require_run(tx, run_id)?;
             if run.completed_at.is_none() {
                 run.completed_at = Some(done_at);
                 run.finish_summary = Some(summary);
@@ -533,18 +608,25 @@ impl SyncClient {
 
     /// Deletes a run here and queues its deletion. Its other unsent changes go with it.
     pub fn delete_run(&mut self, run_id: &str) -> ClientResult<()> {
+        self.delete_run_local(run_id)?;
+        self.try_flush();
+        Ok(())
+    }
+
+    /// Delete a run locally and queue it without network I/O.
+    pub(crate) fn delete_run_local(&mut self, run_id: &str) -> ClientResult<()> {
         let now = self.api.server_now();
         let payload = to_json(&IdPayload {
             id: run_id.to_owned(),
         })?;
         self.store.transaction(|tx| {
             delete_run_conn(tx, run_id)?;
-            delete_run_ops_conn(tx, run_id)?;
+            // Nothing queued for a deleted run matters any more, and a refused change among it
+            // must not hold back the deletion.
+            withdraw_run_ops_conn(tx, run_id)?;
             enqueue_op_conn(tx, Some(run_id), OutboxOpKind::DeleteRun, &payload, now)?;
             Ok(())
-        })?;
-        self.try_flush();
-        Ok(())
+        })
     }
 
     /// Sends queued changes after a local save. A failure stays readable in [`Self::last_flush`]:
@@ -563,73 +645,144 @@ impl SyncClient {
     }
 
     /// Replay queued operations in FIFO `seq ASC` order, one process at a time per database.
-    /// Refusals by Done When park the failing operation (holding back later ones for the same
-    /// run) while other runs continue. Transient, network and sign-in errors stop the flush.
+    /// Permanent refusals by Done When park the failing operation, which holds back the
+    /// operations that depend on it (see [`Blocked`]) while everything else still goes out.
+    /// Transient, network and sign-in errors stop immediately.
     pub fn flush_outbox(&mut self) -> ClientResult<FlushReport> {
-        let mut report = FlushReport {
-            flushed: 0,
-            remaining: 0,
-            parked: 0,
-            online: true,
-            needs_sign_in: false,
-            last_error: None,
+        let Some(_lock) = self.store.lock_flush()? else {
+            return self.finish_flush(0, true, false, Some(BUSY_FLUSH_MESSAGE.to_owned()));
         };
-        match self.store.lock_flush()? {
-            Some(_lock) => self.replay_pending(&mut report)?,
-            None => report.last_error = Some(BUSY_FLUSH_MESSAGE.to_owned()),
+        let mut blocked = Blocked::default();
+        for op in self.store.list_parked_ops()? {
+            blocked.add(&op);
         }
-        report.remaining = self.store.pending_outbox_count()?;
-        report.parked = self.store.parked_outbox_count()?;
+        let mut merges: HashMap<i64, usize> = HashMap::new();
+        let mut after_seq = 0;
+        let mut flushed = 0usize;
+        let mut last_error: Option<String> = None;
+
+        while let Some(op) = self.store.next_pending_op(after_seq)? {
+            if blocked.holds_back(&op) {
+                after_seq = op.seq;
+                continue;
+            }
+            let err = match self.replay_op(&op) {
+                Ok(settled) => {
+                    if settled {
+                        flushed += 1;
+                        after_seq = op.seq;
+                    }
+                    continue;
+                }
+                Err(err) => err,
+            };
+            let tries = merges.entry(op.seq).or_default();
+            *tries += 1;
+            if *tries <= MAX_MERGES_PER_FLUSH && self.merge_conflict(&op, &err)? {
+                continue;
+            }
+            let msg = err.to_string();
+            if is_permanent_refusal(&err) {
+                self.store.park_outbox_op(op.seq, &msg)?;
+                if let Some(parked) = get_op_conn(self.store.conn(), op.seq)? {
+                    blocked.add(&parked);
+                } else {
+                    blocked.add(&op);
+                }
+                after_seq = op.seq;
+                last_error = Some(msg);
+                continue;
+            }
+            self.store.record_outbox_failure(op.seq, &msg)?;
+            let needs_sign_in = matches!(
+                err,
+                ClientError::Unauthorized(_)
+                    | ClientError::SignIn(_)
+                    | ClientError::AccountChanged
+            );
+            return self.finish_flush(flushed, !err.is_network(), needs_sign_in, Some(msg));
+        }
+        self.finish_flush(flushed, true, false, last_error)
+    }
+
+    fn finish_flush(
+        &mut self,
+        flushed: usize,
+        online: bool,
+        needs_sign_in: bool,
+        last_error: Option<String>,
+    ) -> ClientResult<FlushReport> {
+        let report = FlushReport {
+            flushed,
+            remaining: self.store.pending_outbox_count()?,
+            parked: self.store.parked_outbox_count()?,
+            online,
+            needs_sign_in,
+            last_error,
+        };
         self.last_flush = Some(report.clone());
         Ok(report)
     }
 
-    fn replay_pending(&mut self, report: &mut FlushReport) -> ClientResult<()> {
-        let mut blocked_runs = self.store.blocked_run_ids()?;
-        let mut after_seq = 0;
-        let mut rewrites = 0;
-
-        while let Some(op) = self.store.next_pending_op(after_seq)? {
-            if let Some(run_id) = op.run_id.as_deref()
-                && blocked_runs.contains(run_id)
-            {
-                after_seq = op.seq;
-                continue;
-            }
-            match self.replay_op(&op) {
-                Ok(Replay::Rewritten) if rewrites < MAX_REWRITES => {
-                    rewrites += 1;
-                    continue;
-                }
-                Ok(Replay::Rewritten) => {
-                    let message = "the server keeps changing this entry".to_owned();
-                    self.store.park_outbox_op(op.seq, &message)?;
-                    report.last_error = Some(message);
-                }
-                Ok(Replay::Done) => {
-                    self.store.remove_sent_op(&op)?;
-                    report.flushed += 1;
-                }
-                Err(err) if must_park(&err) => {
-                    let message = err.to_string();
-                    self.store.park_outbox_op(op.seq, &message)?;
-                    blocked_runs = self.store.blocked_run_ids()?;
-                    report.last_error = Some(message);
-                }
-                Err(err) => {
-                    let message = err.to_string();
-                    self.store.record_outbox_failure(op.seq, &message)?;
-                    report.online = !err.is_network();
-                    report.needs_sign_in =
-                        matches!(err, ClientError::Unauthorized(_) | ClientError::SignIn(_));
-                    report.last_error = Some(message);
-                    return Ok(());
-                }
-            }
-            after_seq = op.seq;
-            rewrites = 0;
+    /// Folds the server's newer row into the queued edit and stores the result before it is
+    /// sent again, so a lost reply is recognised as already saved. Returns whether `err` was
+    /// such a conflict.
+    fn merge_conflict(&mut self, op: &OutboxOp, err: &ClientError) -> ClientResult<bool> {
+        match err {
+            ClientError::NoteConflict(remote) => self.merge_note(op.seq, remote)?,
+            ClientError::RollCallConflict(remote) => self.merge_roll_call(op.seq, remote)?,
+            _ => return Ok(false),
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn merge_note(&mut self, seq: i64, remote: &RunNote) -> ClientResult<()> {
+        self.store.transaction(|tx| {
+            let Some(raw) = op_payload_conn(tx, seq)? else {
+                return Ok(());
+            };
+            let mut payload: UpsertNotePayload = from_json(&raw)?;
+            payload.req.body = merge_note(&payload.base_body, &payload.req.body, &remote.body);
+            payload.base_body.clone_from(&remote.body);
+            requeue_op_conn(tx, seq, &to_json(&payload)?)?;
+            if get_run_conn(tx, &payload.run_id)?.is_some() {
+                write_note_conn(
+                    tx,
+                    &RunNote {
+                        id: payload.note_id,
+                        run_id: payload.run_id,
+                        path: payload.req.path,
+                        kind: payload.req.kind,
+                        body: payload.req.body,
+                        ..remote.clone()
+                    },
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn merge_roll_call(&mut self, seq: i64, remote: &RunRollCall) -> ClientResult<()> {
+        self.store.transaction(|tx| {
+            let Some(raw) = op_payload_conn(tx, seq)? else {
+                return Ok(());
+            };
+            let mut payload: UpsertRollCallPayload = from_json(&raw)?;
+            payload.req.data =
+                merge_roll_calls(payload.base_data.as_ref(), &remote.data, &payload.req.data);
+            payload.base_data = Some(remote.data.clone());
+            requeue_op_conn(tx, seq, &to_json(&payload)?)?;
+            if get_run_conn(tx, &payload.run_id)?.is_some() {
+                write_roll_call_conn(
+                    tx,
+                    &RunRollCall {
+                        data: payload.req.data,
+                        ..remote.clone()
+                    },
+                )?;
+            }
+            Ok(())
+        })
     }
 
     pub fn list_parked_ops(&self) -> ClientResult<Vec<OutboxOp>> {
@@ -665,83 +818,89 @@ impl SyncClient {
         Ok(())
     }
 
-    fn replay_op(&mut self, op: &OutboxOp) -> ClientResult<Replay> {
+    /// Sends one operation and stores the server's answer. Returns `false` when the operation
+    /// was edited while it was being sent and must go out again.
+    fn replay_op(&mut self, op: &OutboxOp) -> ClientResult<bool> {
         match op.op_kind {
-            OutboxOpKind::SaveMeetingType => return self.replay_meeting_type(op),
-            OutboxOpKind::UpsertNote => return self.replay_note(op),
-            OutboxOpKind::UpsertRollCall => return self.replay_roll_call(op),
+            OutboxOpKind::SaveMeetingType => self.replay_meeting_type(op),
             OutboxOpKind::DeleteMeetingType => {
                 let payload: IdPayload = from_json(&op.payload_json)?;
-                ok_if_missing(self.api.delete_meeting_type(&payload.id))?;
-            }
-            OutboxOpKind::DeleteRun => {
-                let payload: IdPayload = from_json(&op.payload_json)?;
-                ok_if_missing(self.api.delete_run(&payload.id))?;
+                accept_missing(self.api.delete_meeting_type(&payload.id))?;
+                self.store.complete_op(op, |_, _| Ok(()))
             }
             OutboxOpKind::CreateRun => {
                 let req: CreateRunRequest = from_json(&op.payload_json)?;
-                match self.api.create_run(&req) {
-                    Ok(resp) => {
-                        self.apply_run(&resp.run, op.seq)?;
-                        self.apply_run_answer(&req.id, 0, resp.server_time, |tx| {
-                            resp.events
-                                .iter()
-                                .try_for_each(|ev| upsert_event_conn(tx, ev))
-                        })?;
-                    }
-                    Err(ClientError::Conflict { .. }) => {
+                let (run, events) = match self.api.create_run(&req) {
+                    Ok(resp) => (resp.run, resp.events),
+                    Err(ClientError::Conflict(_)) => {
                         let snap = self.api.get_run(&req.id, Some(0))?;
-                        self.apply_snapshot(&snap, None)?;
+                        (snap.run, snap.events)
                     }
-                    Err(e) => return Err(e),
-                }
+                    Err(err) => return Err(err),
+                };
+                self.complete_run_op(op, &req.id, |tx| {
+                    merge_server_run(tx, &run, op.seq)?;
+                    upsert_events(tx, &events)
+                })
             }
             OutboxOpKind::UpdateBounds => {
                 let payload: UpdateBoundsPayload = from_json(&op.payload_json)?;
                 let resp = self.api.update_bounds(&payload.run_id, &payload.req)?;
-                self.apply_run(&resp.run, op.seq)?;
-            }
-            OutboxOpKind::FinishRun => {
-                let payload: FinishRunPayload = from_json(&op.payload_json)?;
-                let resp = self.api.finish_run(&payload.run_id, &payload.req)?;
-                self.apply_run(&resp.run, op.seq)?;
+                self.complete_run_op(op, &payload.run_id, |tx| {
+                    merge_server_run(tx, &resp.run, op.seq)?;
+                    Ok(())
+                })
             }
             OutboxOpKind::AppendEvents => {
                 let payload: AppendEventsPayload = from_json(&op.payload_json)?;
                 let resp = self.api.append_events(&payload.run_id, &payload.req)?;
-                self.apply_run_answer(&payload.run_id, resp.change_seq, resp.server_time, |tx| {
-                    resp.events
-                        .iter()
-                        .try_for_each(|ev| upsert_event_conn(tx, ev))
-                })?;
+                self.complete_run_op(op, &payload.run_id, |tx| {
+                    upsert_events(tx, &resp.events)?;
+                    set_run_change_seq_conn(tx, &payload.run_id, resp.change_seq, resp.server_time)
+                })
             }
+            OutboxOpKind::UpsertNote => self.replay_note(op),
+            OutboxOpKind::UpsertRollCall => self.replay_roll_call(op),
             OutboxOpKind::UpdateRatings => {
                 let payload: UpdateRatingsPayload = from_json(&op.payload_json)?;
-                let run_id = &payload.run_id;
-                let resp = self.api.update_ratings(run_id, &payload.req)?;
-                self.apply_run_answer(run_id, resp.change_seq, resp.server_time, |tx| {
-                    if unsent_kinds_conn(tx, run_id, op.seq)?.contains(&OutboxOpKind::UpdateRatings)
-                    {
-                        return Ok(());
+                let resp = self.api.update_ratings(&payload.run_id, &payload.req)?;
+                self.complete_run_op(op, &payload.run_id, |tx| {
+                    set_run_change_seq_conn(
+                        tx,
+                        &payload.run_id,
+                        resp.change_seq,
+                        resp.server_time,
+                    )?;
+                    if !has_unsent_op_conn(tx, &payload.run_id, op.op_kind, op.seq)? {
+                        replace_ratings_conn(tx, &payload.run_id, &resp.ratings)?;
                     }
-                    replace_ratings_conn(tx, run_id, &resp.ratings)
-                })?;
+                    Ok(())
+                })
+            }
+            OutboxOpKind::FinishRun => {
+                let payload: FinishRunPayload = from_json(&op.payload_json)?;
+                let resp = self.api.finish_run(&payload.run_id, &payload.req)?;
+                self.complete_run_op(op, &payload.run_id, |tx| {
+                    merge_server_run(tx, &resp.run, op.seq)?;
+                    Ok(())
+                })
+            }
+            OutboxOpKind::DeleteRun => {
+                let payload: IdPayload = from_json(&op.payload_json)?;
+                accept_missing(self.api.delete_run(&payload.id))?;
+                self.store.complete_op(op, |_, _| Ok(()))
             }
         }
-        Ok(Replay::Done)
     }
 
-    fn replay_meeting_type(&mut self, op: &OutboxOp) -> ClientResult<Replay> {
+    fn replay_meeting_type(&mut self, op: &OutboxOp) -> ClientResult<bool> {
         let payload: SaveMeetingTypePayload = from_json(&op.payload_json)?;
         let (message, server) = match self.api.save_meeting_type(&payload.id, &payload.req) {
             Ok(resp) => {
-                self.accept_meeting_type(op, &payload.id, &resp.meeting_type)?;
-                return Ok(Replay::Done);
+                return self.accept_meeting_type(op, &payload.id, &resp.meeting_type);
             }
-            Err(ClientError::Conflict { message, current }) => match current.as_deref() {
-                Some(CurrentRow::MeetingType(mt)) => (message, Some(mt.clone())),
-                _ => (message, None),
-            },
+            Err(ClientError::MeetingTypeConflict { message, current }) => (message, Some(*current)),
+            Err(ClientError::Conflict(message)) => (message, None),
             Err(err) => return Err(err),
         };
         // The answer to an earlier send was lost, or the other device saved the same content.
@@ -749,23 +908,19 @@ impl SyncClient {
             && mt.title == payload.req.title
             && mt.yaml_content == payload.req.yaml_content
         {
-            self.accept_meeting_type(op, &payload.id, mt)?;
-            return Ok(Replay::Done);
+            return self.accept_meeting_type(op, &payload.id, mt);
         }
         let server_version = server.map_or(0, |mt| mt.version);
         if self.hold_meeting_type(op, payload, server_version)? {
-            return Ok(Replay::Done);
+            return self.store.complete_op(op, |_, _| Ok(()));
         }
         let holds = match server_version {
             0 => "it no longer exists on the server".to_owned(),
             version => format!("the server now holds version {version}"),
         };
-        Err(ClientError::Conflict {
-            message: format!(
-                "{message}: {holds}. This device's copy is kept: retry the change to replace the server's, or discard it"
-            ),
-            current: None,
-        })
+        Err(ClientError::Conflict(format!(
+            "{message}: {holds}. This device's copy is kept: retry the change to replace the server's, or discard it"
+        )))
     }
 
     /// Stores the server's accepted copy, drops older refused saves it replaces, and lets the
@@ -775,10 +930,10 @@ impl SyncClient {
         op: &OutboxOp,
         id: &str,
         mt: &MeetingType,
-    ) -> ClientResult<()> {
-        self.store.transaction(|tx| {
+    ) -> ClientResult<bool> {
+        self.store.complete_op(op, |tx, _| {
             let mut later = None;
-            for other in unsent_ops_conn(tx, 0)? {
+            for other in all_unsent_ops_conn(tx, 0)? {
                 if !other.targets_type(id) || other.seq == op.seq {
                     continue;
                 }
@@ -811,7 +966,7 @@ impl SyncClient {
         server_version: i64,
     ) -> ClientResult<bool> {
         self.store.transaction(|tx| {
-            let later: Vec<OutboxOp> = unsent_ops_conn(tx, op.seq)?
+            let later: Vec<OutboxOp> = all_unsent_ops_conn(tx, op.seq)?
                 .into_iter()
                 .filter(|other| other.targets_type(&payload.id))
                 .collect();
@@ -832,164 +987,6 @@ impl SyncClient {
         })
     }
 
-    fn replay_note(&mut self, op: &OutboxOp) -> ClientResult<Replay> {
-        let payload: UpsertNotePayload = from_json(&op.payload_json)?;
-        let (run_id, note_id) = (&payload.run_id, &payload.note_id);
-        match self.api.upsert_note(run_id, note_id, &payload.req) {
-            Ok(resp) => {
-                self.apply_run_answer(run_id, resp.change_seq, resp.server_time, |tx| {
-                    upsert_note_unless_edited(tx, op, &resp.note)
-                })?;
-                self.store.transaction(|tx| {
-                    drop_replaced_notes(tx, op, &payload)?;
-                    renumber_notes(tx, op.seq, &payload, note_id, resp.note.revision + 1)
-                })?;
-                Ok(Replay::Done)
-            }
-            Err(ClientError::Conflict { message, current }) => match current.as_deref() {
-                Some(CurrentRow::Note(server)) => {
-                    self.keep_both_notes(op, &payload, server)?;
-                    Ok(Replay::Rewritten)
-                }
-                _ => Err(ClientError::Conflict {
-                    message,
-                    current: None,
-                }),
-            },
-            Err(err) => Err(err),
-        }
-    }
-
-    /// The server's note is not the one this edit started from: the server's text stays under
-    /// its id, and this device's text, with every later edit of it, becomes a second note.
-    fn keep_both_notes(
-        &mut self,
-        op: &OutboxOp,
-        payload: &UpsertNotePayload,
-        server: &RunNote,
-    ) -> ClientResult<()> {
-        let (run_id, note_id) = (&payload.run_id, &payload.note_id);
-        let id = match server.revision {
-            // Nothing is stored there: only the numbering was off.
-            0 => note_id.clone(),
-            _ => second_note_id(note_id, &format!("{}{}", op.seq, op.created_at)),
-        };
-        self.store.transaction(|tx| {
-            let mut own = payload.req.clone();
-            own.revision = 1;
-            set_op_payload_conn(
-                tx,
-                op.seq,
-                &to_json(&UpsertNotePayload {
-                    run_id: run_id.clone(),
-                    note_id: id.clone(),
-                    req: own,
-                })?,
-            )?;
-            renumber_notes(tx, op.seq, payload, &id, 2)?;
-            if id == *note_id || get_run_conn(tx, run_id)?.is_none() {
-                return Ok(());
-            }
-            if let Some(local) = get_note_conn(tx, note_id)? {
-                upsert_note_conn(tx, &RunNote { id, ..local })?;
-            }
-            upsert_note_conn(tx, server)
-        })
-    }
-
-    fn replay_roll_call(&mut self, op: &OutboxOp) -> ClientResult<Replay> {
-        let payload: UpsertRollCallPayload = from_json(&op.payload_json)?;
-        let run_id = payload.run_id.clone();
-        let (message, server) = match self.api.upsert_roll_call(&run_id, &payload.req) {
-            Ok(resp) => {
-                self.apply_run_answer(&run_id, resp.change_seq, resp.server_time, |tx| {
-                    match next_roll_call(tx, op)? {
-                        None => upsert_roll_call_conn(tx, &resp.roll_call),
-                        Some((next, mut later)) => {
-                            later.req.revision = resp.roll_call.revision + 1;
-                            set_op_payload_conn(tx, next, &to_json(&later)?)
-                        }
-                    }
-                })?;
-                return Ok(Replay::Done);
-            }
-            Err(ClientError::Conflict { message, current }) => match current.as_deref() {
-                Some(CurrentRow::RollCall(server)) => (message, server.revision),
-                _ => {
-                    return Err(ClientError::Conflict {
-                        message,
-                        current: None,
-                    });
-                }
-            },
-            Err(err) => return Err(err),
-        };
-        self.hold_roll_call(op, payload, server)?;
-        if server == 0 {
-            return Ok(Replay::Rewritten);
-        }
-        Err(ClientError::Conflict {
-            message: format!(
-                "{message}: the roll call was changed on another device. This device's copy is kept: retry the change to replace the other one, or discard it"
-            ),
-            current: None,
-        })
-    }
-
-    /// Folds later roll calls into the refused one and rebases it on the server's revision, so
-    /// only the person's explicit retry can replace the other device's roll call.
-    fn hold_roll_call(
-        &mut self,
-        op: &OutboxOp,
-        mut payload: UpsertRollCallPayload,
-        server_revision: i64,
-    ) -> ClientResult<()> {
-        self.store.transaction(|tx| {
-            while let Some((seq, later)) = next_roll_call(tx, op)? {
-                payload.req.data = later.req.data;
-                delete_op_conn(tx, seq)?;
-            }
-            payload.req.revision = server_revision + 1;
-            payload.conflict = server_revision > 0;
-            set_op_payload_conn(tx, op.seq, &to_json(&payload)?)
-        })
-    }
-
-    /// Applies an answer about one part of a run. The run may have been deleted here while the
-    /// request was under way, and a newer snapshot may have arrived; neither is overwritten.
-    fn apply_run_answer(
-        &mut self,
-        run_id: &str,
-        change_seq: i64,
-        server_time: DateTime<Utc>,
-        apply: impl FnOnce(&rusqlite::Transaction<'_>) -> ClientResult<()>,
-    ) -> ClientResult<()> {
-        self.store.transaction(|tx| {
-            let Some(mut run) = get_run_conn(tx, run_id)? else {
-                return Ok(());
-            };
-            if change_seq != 0 && change_seq < run.change_seq {
-                return Ok(());
-            }
-            apply(tx)?;
-            run.change_seq = run.change_seq.max(change_seq);
-            run.updated_at = server_time;
-            upsert_run_conn(tx, &run)
-        })
-    }
-
-    /// Applies the server's run row returned for the operation `seq`.
-    fn apply_run(&mut self, server_run: &MeetingRun, seq: i64) -> ClientResult<()> {
-        self.store.transaction(|tx| {
-            if get_run_conn(tx, &server_run.id)?.is_none() {
-                return Ok(());
-            }
-            let unsent = unsent_kinds_conn(tx, &server_run.id, seq)?;
-            merge_run(tx, server_run, &unsent)?;
-            Ok(())
-        })
-    }
-
     /// Whether this device's current run has not reached the server yet. The server then cannot
     /// know about it, so its own latest run must not take its place.
     pub fn current_run_is_unsent(&self) -> ClientResult<bool> {
@@ -999,9 +996,101 @@ impl SyncClient {
         }
     }
 
-    /// Fetch the library overview from the server and update the cached latest run ID.
+    /// Settles a run operation, storing the answer only while the run still exists locally: it
+    /// may have been deleted here before or while the operation was sent.
+    fn complete_run_op(
+        &mut self,
+        op: &OutboxOp,
+        run_id: &str,
+        apply: impl FnOnce(&rusqlite::Connection) -> ClientResult<()>,
+    ) -> ClientResult<bool> {
+        self.store.complete_op(op, |tx, _| {
+            if get_run_conn(tx, run_id)?.is_some() {
+                apply(tx)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn replay_note(&mut self, op: &OutboxOp) -> ClientResult<bool> {
+        let payload: UpsertNotePayload = from_json(&op.payload_json)?;
+        let (run_id, note_id) = (&payload.run_id, &payload.note_id);
+        if unsent_note_op(self.store.conn(), run_id, note_id, op.seq)?.is_some() {
+            return self.store.complete_op(op, |_, _| Ok(()));
+        }
+        let base_revision = self.store.get_note(note_id)?.map_or(0, |n| n.revision);
+        let resp = self.api.upsert_note(
+            run_id,
+            note_id,
+            &UpsertNoteRequest {
+                path: payload.req.path.clone(),
+                kind: payload.req.kind.clone(),
+                body: payload.req.body.clone(),
+                base_revision,
+            },
+        )?;
+        self.store.complete_op(op, |tx, sent| {
+            if get_run_conn(tx, run_id)?.is_none() {
+                return Ok(());
+            }
+            set_run_change_seq_conn(tx, run_id, resp.change_seq, resp.server_time)?;
+            if sent != SentOp::EditedSince {
+                return write_note_conn(tx, &resp.note);
+            }
+            if let Some(mut local) = get_note_conn(tx, note_id)? {
+                local.revision = resp.note.revision;
+                write_note_conn(tx, &local)?;
+            }
+            if let Some(raw) = op_payload_conn(tx, op.seq)? {
+                let mut newer: UpsertNotePayload = from_json(&raw)?;
+                newer.base_body.clone_from(&resp.note.body);
+                requeue_op_conn(tx, op.seq, &to_json(&newer)?)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn replay_roll_call(&mut self, op: &OutboxOp) -> ClientResult<bool> {
+        let payload: UpsertRollCallPayload = from_json(&op.payload_json)?;
+        let run_id = &payload.run_id;
+        if unsent_roll_call_op(self.store.conn(), run_id, op.seq)?.is_some() {
+            return self.store.complete_op(op, |_, _| Ok(()));
+        }
+        let base_revision = self.store.get_roll_call(run_id)?.map_or(0, |r| r.revision);
+        let resp = self.api.upsert_roll_call(
+            run_id,
+            &UpsertRollCallRequest {
+                data: payload.req.data.clone(),
+                base_revision,
+            },
+        )?;
+        self.store.complete_op(op, |tx, sent| {
+            if get_run_conn(tx, run_id)?.is_none() {
+                return Ok(());
+            }
+            set_run_change_seq_conn(tx, run_id, resp.change_seq, resp.server_time)?;
+            if sent != SentOp::EditedSince {
+                return write_roll_call_conn(tx, &resp.roll_call);
+            }
+            if let Some(mut local) = get_roll_call_conn(tx, run_id)? {
+                local.revision = resp.roll_call.revision;
+                write_roll_call_conn(tx, &local)?;
+            }
+            if let Some(raw) = op_payload_conn(tx, op.seq)? {
+                let mut newer: UpsertRollCallPayload = from_json(&raw)?;
+                newer.base_data = Some(resp.roll_call.data.clone());
+                requeue_op_conn(tx, op.seq, &to_json(&newer)?)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Fetch the library overview and keep its meeting types and most recent runs ready for
+    /// offline use. Only what changed since the last pull is downloaded.
     pub fn pull_library(&mut self) -> ClientResult<LibraryView> {
         let view = self.api.get_library()?;
+        self.pull_types(&view)?;
+        self.pull_recent_runs(&view)?;
         if let Some(latest) = &view.latest_run_id
             && !self.current_run_is_unsent()?
             && self.store.get_run(latest)?.is_some()
@@ -1009,6 +1098,74 @@ impl SyncClient {
             self.store.set_latest_run_id(Some(latest))?;
         }
         Ok(view)
+    }
+
+    fn pull_types(&mut self, view: &LibraryView) -> ClientResult<()> {
+        for summary in &view.types {
+            let local = self.store.get_meeting_type(&summary.id)?;
+            let is_current = local.as_ref().is_some_and(|local| {
+                local.version == summary.version
+                    && local.content_hash == summary.content_hash
+                    && local.title == summary.title
+                    && local.deleted_at.is_some() == summary.deleted
+            });
+            // A type that only survives in old runs has no content to fetch.
+            if is_current
+                || summary.content_hash.is_empty()
+                || self.store.has_unsent_meeting_type_op(&summary.id)?
+            {
+                continue;
+            }
+            if summary.deleted {
+                self.store
+                    .mark_meeting_type_deleted(&summary.id, view.server_time)?;
+                continue;
+            }
+            accept_missing(self.pull_meeting_type(&summary.id).map(|_| ()))?;
+        }
+        if view.lists_every_type() {
+            let listed: HashSet<&str> = view.types.iter().map(|t| t.id.as_str()).collect();
+            for local in self.store.list_meeting_types()? {
+                if !listed.contains(local.id.as_str())
+                    && !self.store.has_unsent_meeting_type_op(&local.id)?
+                {
+                    self.store
+                        .mark_meeting_type_deleted(&local.id, view.server_time)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pull_recent_runs(&mut self, view: &LibraryView) -> ClientResult<()> {
+        let mut listed: HashMap<&str, &RunSummary> = HashMap::new();
+        for run in view
+            .current
+            .iter()
+            .chain(&view.unfinished)
+            .chain(&view.completed)
+        {
+            listed.insert(&run.id, run);
+        }
+        let mut recent: Vec<&RunSummary> = listed.values().copied().collect();
+        recent.sort_by_key(|run| std::cmp::Reverse(run.started_at));
+        for run in recent.into_iter().take(OFFLINE_RUN_LIMIT) {
+            if self.store.pulled_change_seq(&run.id)? != run.change_seq
+                && !self.store.has_unsent_op(&run.id, OutboxOpKind::DeleteRun)?
+            {
+                accept_missing(self.pull_run(&run.id).map(|_| ()))?;
+            }
+        }
+        if view.lists_every_run() {
+            for local in self.store.list_runs()? {
+                if !listed.contains_key(local.id.as_str())
+                    && !self.store.has_unsent_run_ops(&local.id)?
+                {
+                    self.store.delete_run(&local.id)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Fetch the latest meeting type from the server without overwriting unsent local mutations.
@@ -1033,52 +1190,52 @@ impl SyncClient {
         let last_pulled = self.store.last_pulled_seq(run_id)?;
         let since_seq = (last_pulled > 0).then_some(last_pulled);
         let snap = self.api.get_run(run_id, since_seq)?;
-        let pulled_max = snap
-            .events
-            .iter()
-            .map(|e| e.seq)
-            .max()
-            .unwrap_or(last_pulled)
-            .max(last_pulled);
-        self.apply_snapshot(&snap, Some(pulled_max))?;
+        self.apply_snapshot(&snap, newest_seq(&snap, last_pulled))?;
         self.store
             .load_run(run_id)?
             .ok_or_else(|| ClientError::NotFound(format!("run {run_id} missing after pull")))
     }
 
+    /// Stores a snapshot the page fetched. One that starts after a gap is left for the next pull.
+    pub(crate) fn cache_snapshot(
+        &mut self,
+        snap: &RunSnapshot,
+        since_seq: i64,
+    ) -> ClientResult<()> {
+        let last_pulled = self.store.last_pulled_seq(&snap.run.id)?;
+        if since_seq > last_pulled {
+            return Ok(());
+        }
+        self.apply_snapshot(snap, newest_seq(snap, last_pulled))
+    }
+
     /// Applies a pulled snapshot without touching anything still unsent. One that is older than
     /// what is stored is ignored: a slow answer must never undo a newer one.
-    fn apply_snapshot(&mut self, snap: &RunSnapshot, pulled_seq: Option<i64>) -> ClientResult<()> {
+    fn apply_snapshot(&mut self, snap: &RunSnapshot, pulled_seq: i64) -> ClientResult<()> {
         let run_id = &snap.run.id;
         self.store.transaction(|tx| {
-            let unsent = unsent_kinds_conn(tx, run_id, 0)?;
-            if unsent.contains(&OutboxOpKind::DeleteRun) || !merge_run(tx, &snap.run, &unsent)? {
+            if has_unsent_op_conn(tx, run_id, OutboxOpKind::DeleteRun, 0)? {
                 return Ok(());
             }
-            for ev in &snap.events {
-                upsert_event_conn(tx, ev)?;
+            if !merge_server_run(tx, &snap.run, 0)? {
+                return Ok(());
             }
-            let unsent_ops = unsent_ops_conn(tx, 0)?;
+            upsert_events(tx, &snap.events)?;
             for note in &snap.notes {
-                if !unsent_ops
-                    .iter()
-                    .any(|op| op.targets_note(run_id, &note.id))
-                {
-                    upsert_note_conn(tx, note)?;
+                if unsent_note_op(tx, run_id, &note.id, 0)?.is_none() {
+                    upsert_note_if_newer_conn(tx, note)?;
                 }
             }
-            if !unsent.contains(&OutboxOpKind::UpsertRollCall)
-                && let Some(rc) = &snap.roll_call
+            if let Some(roll_call) = &snap.roll_call
+                && unsent_roll_call_op(tx, run_id, 0)?.is_none()
             {
-                upsert_roll_call_conn(tx, rc)?;
+                upsert_roll_call_if_newer_conn(tx, roll_call)?;
             }
-            if !unsent.contains(&OutboxOpKind::UpdateRatings) {
+            if !has_unsent_op_conn(tx, run_id, OutboxOpKind::UpdateRatings, 0)? {
                 replace_ratings_conn(tx, run_id, &snap.ratings)?;
             }
-            match pulled_seq {
-                Some(seq) if seq > 0 => set_last_pulled_seq_conn(tx, run_id, seq),
-                _ => Ok(()),
-            }
+            set_last_pulled_seq_conn(tx, run_id, pulled_seq)?;
+            set_pulled_change_seq_conn(tx, run_id, snap.run.change_seq)
         })
     }
 
@@ -1107,16 +1264,17 @@ impl SyncClient {
     }
 }
 
-const BUSY_FLUSH_MESSAGE: &str = "another Done When process is sending changes; try again shortly";
-
 /// Whether an operation can only succeed after the person acts: Done When itself refused it, or
 /// this device cannot read it. An error from anything in between (a proxy, a sign-in portal)
 /// says nothing about the change, so it stays queued.
-fn must_park(err: &ClientError) -> bool {
+fn is_permanent_refusal(err: &ClientError) -> bool {
     match err {
-        ClientError::NotFound(_) | ClientError::Conflict { .. } | ClientError::RunFinished(_) => {
-            true
-        }
+        // Merged and resent; only a run of simultaneous edits leaves one for the next sync.
+        ClientError::NoteConflict(_) | ClientError::RollCallConflict(_) => false,
+        ClientError::NotFound(_)
+        | ClientError::Conflict(_)
+        | ClientError::MeetingTypeConflict { .. }
+        | ClientError::RunFinished(_) => true,
         ClientError::Http { status: 413, .. } => true,
         ClientError::Http { status, code, .. } => {
             (400..500).contains(status) && !err.is_network() && code != UNKNOWN_ANSWER_CODE
@@ -1130,39 +1288,56 @@ fn must_park(err: &ClientError) -> bool {
     }
 }
 
-fn ok_if_missing(result: ClientResult<()>) -> ClientResult<()> {
+/// Runs whose refused (parked) operations hold back later ones. A note or roll call depends only
+/// on its run existing, and events refused because the meeting hit its limit never stop finishing.
+#[derive(Debug, Default)]
+struct Blocked {
+    runs: HashSet<String>,
+    uncreated_runs: HashSet<String>,
+}
+
+impl Blocked {
+    fn add(&mut self, op: &OutboxOp) {
+        let Some(run_id) = &op.run_id else {
+            return;
+        };
+        if op.op_kind == OutboxOpKind::CreateRun {
+            self.uncreated_runs.insert(run_id.clone());
+        }
+        let is_limit_reached = op
+            .last_error
+            .as_deref()
+            .is_some_and(|err| err.contains(LIMIT_REACHED_CODE));
+        if !matches!(
+            op.op_kind,
+            OutboxOpKind::UpsertNote | OutboxOpKind::UpsertRollCall
+        ) && !is_limit_reached
+        {
+            self.runs.insert(run_id.clone());
+        }
+    }
+
+    fn holds_back(&self, op: &OutboxOp) -> bool {
+        let Some(run_id) = &op.run_id else {
+            return false;
+        };
+        match op.op_kind {
+            OutboxOpKind::UpsertNote => self.uncreated_runs.contains(run_id),
+            _ => self.runs.contains(run_id),
+        }
+    }
+}
+
+fn newest_seq(snap: &RunSnapshot, at_least: i64) -> i64 {
+    snap.events.iter().map(|ev| ev.seq).fold(at_least, i64::max)
+}
+
+/// Treats "already gone" as success for deletions and refreshes.
+fn accept_missing(result: ClientResult<()>) -> ClientResult<()> {
     match result {
         Err(ClientError::NotFound(_)) => Ok(()),
         other => other,
     }
-}
-
-/// Merges a server run into the local row, keeping what unsent operations own. Returns `false`
-/// when the server's row is older than the stored one.
-fn merge_run(
-    conn: &rusqlite::Connection,
-    server_run: &MeetingRun,
-    unsent: &HashSet<OutboxOpKind>,
-) -> ClientResult<bool> {
-    let mut merged = server_run.clone();
-    if let Some(local) = get_run_conn(conn, &server_run.id)? {
-        if server_run.change_seq < local.change_seq {
-            return Ok(false);
-        }
-        if unsent.contains(&OutboxOpKind::UpdateBounds) {
-            merged.started_at = local.started_at;
-            merged.duration_minutes = local.duration_minutes;
-        }
-        if unsent.contains(&OutboxOpKind::FinishRun) && local.completed_at.is_some() {
-            merged.completed_at = local.completed_at;
-            merged.finish_summary = local.finish_summary;
-        }
-        if unsent.contains(&OutboxOpKind::AppendEvents) {
-            merged.active_path = local.active_path;
-        }
-    }
-    upsert_run_conn(conn, &merged)?;
-    Ok(true)
 }
 
 /// Version the server will hold when a new save of this agenda is sent: queued saves count up
@@ -1186,93 +1361,10 @@ fn base_type_version(
     }
 }
 
-fn note_payload(note: &RunNote) -> UpsertNotePayload {
-    UpsertNotePayload {
-        run_id: note.run_id.clone(),
-        note_id: note.id.clone(),
-        req: UpsertNoteRequest {
-            path: note.path.clone(),
-            kind: note.kind.clone(),
-            body: note.body.clone(),
-            revision: note.revision,
-        },
-    }
-}
-
-/// Id of the second note that keeps this device's text beside the server's.
-fn second_note_id(note_id: &str, salt: &str) -> String {
-    let digest = sha256_hex(&format!("{note_id}\0{salt}"));
-    format!("note-{}", &digest[..32])
-}
-
-fn upsert_note_unless_edited(
-    conn: &rusqlite::Connection,
-    op: &OutboxOp,
-    note: &RunNote,
-) -> ClientResult<()> {
-    let edited = unsent_ops_conn(conn, op.seq)?
-        .iter()
-        .any(|other| other.targets_note(&note.run_id, &note.id));
-    if edited {
-        return Ok(());
-    }
-    upsert_note_conn(conn, note)
-}
-
-/// Drops refused earlier texts of a note once a newer one is stored on the server.
-fn drop_replaced_notes(
-    conn: &rusqlite::Connection,
-    op: &OutboxOp,
-    payload: &UpsertNotePayload,
-) -> ClientResult<()> {
-    for other in unsent_ops_conn(conn, 0)? {
-        if other.seq < op.seq && other.targets_note(&payload.run_id, &payload.note_id) {
-            delete_op_conn(conn, other.seq)?;
-        }
-    }
-    Ok(())
-}
-
-/// Points every edit of the note queued after `after_seq` at `id`, numbered from `revision`.
-fn renumber_notes(
-    conn: &rusqlite::Connection,
-    after_seq: i64,
-    payload: &UpsertNotePayload,
-    id: &str,
-    mut revision: i64,
-) -> ClientResult<()> {
-    for other in unsent_ops_conn(conn, after_seq)? {
-        if !other.targets_note(&payload.run_id, &payload.note_id) {
-            continue;
-        }
-        let mut later: UpsertNotePayload = from_json(&other.payload_json)?;
-        later.note_id = id.to_owned();
-        later.req.revision = revision;
-        set_op_payload_conn(conn, other.seq, &to_json(&later)?)?;
-        revision += 1;
-    }
-    Ok(())
-}
-
-/// The next roll call queued after `op` for the same run.
-fn next_roll_call(
-    conn: &rusqlite::Connection,
-    op: &OutboxOp,
-) -> ClientResult<Option<(i64, UpsertRollCallPayload)>> {
-    let Some(run_id) = op.run_id.as_deref() else {
-        return Ok(None);
-    };
-    unsent_ops_conn(conn, op.seq)?
-        .into_iter()
-        .find(|other| other.targets_roll_call(run_id))
-        .map(|other| Ok((other.seq, from_json(&other.payload_json)?)))
-        .transpose()
-}
-
 /// Removes the local copy a discarded change left behind, unless a later change builds on it.
 /// A change this device cannot read left no copy it can name.
 fn forget_discarded_copy(conn: &rusqlite::Connection, op: &OutboxOp) -> ClientResult<()> {
-    let unsent = unsent_ops_conn(conn, 0)?;
+    let unsent = all_unsent_ops_conn(conn, 0)?;
     let has_later = |targets: &dyn Fn(&OutboxOp) -> bool| unsent.iter().any(targets);
     match op.op_kind {
         OutboxOpKind::SaveMeetingType => {
@@ -1303,9 +1395,78 @@ fn forget_discarded_copy(conn: &rusqlite::Connection, op: &OutboxOp) -> ClientRe
     Ok(())
 }
 
+fn unsent_note_op(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    note_id: &str,
+    after_seq: i64,
+) -> ClientResult<Option<(i64, UpsertNotePayload)>> {
+    for (seq, raw) in unsent_ops_conn(conn, Some(run_id), OutboxOpKind::UpsertNote, after_seq)?
+        .into_iter()
+        .rev()
+    {
+        let payload: UpsertNotePayload = from_json(&raw)?;
+        if payload.note_id == note_id {
+            return Ok(Some((seq, payload)));
+        }
+    }
+    Ok(None)
+}
+
+fn unsent_roll_call_op(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    after_seq: i64,
+) -> ClientResult<Option<(i64, UpsertRollCallPayload)>> {
+    unsent_ops_conn(conn, Some(run_id), OutboxOpKind::UpsertRollCall, after_seq)?
+        .pop()
+        .map(|(seq, raw)| Ok((seq, from_json(&raw)?)))
+        .transpose()
+}
+
+pub(crate) fn upsert_events(
+    conn: &rusqlite::Connection,
+    events: &[TimingEvent],
+) -> ClientResult<()> {
+    events.iter().try_for_each(|ev| upsert_event_conn(conn, ev))
+}
+
+/// Stores a server `MeetingRun` without overwriting fields that unsent operations queued after
+/// `after_seq` still own. Returns `false` when the server's row is older than the stored one.
+pub(crate) fn merge_server_run(
+    conn: &rusqlite::Connection,
+    server_run: &MeetingRun,
+    after_seq: i64,
+) -> ClientResult<bool> {
+    let unsent = |kind| has_unsent_op_conn(conn, &server_run.id, kind, after_seq);
+    let mut merged = server_run.clone();
+    if let Some(local) = get_run_conn(conn, &server_run.id)? {
+        if server_run.change_seq < local.change_seq {
+            return Ok(false);
+        }
+        if unsent(OutboxOpKind::UpdateBounds)? {
+            merged.started_at = local.started_at;
+            merged.duration_minutes = local.duration_minutes;
+        }
+        if unsent(OutboxOpKind::FinishRun)? && local.completed_at.is_some() {
+            merged.completed_at = local.completed_at;
+            merged.finish_summary = local.finish_summary;
+        }
+        if unsent(OutboxOpKind::AppendEvents)? {
+            merged.active_path = local.active_path;
+        }
+    }
+    upsert_run_conn(conn, &merged)?;
+    Ok(true)
+}
+
+fn require_run(conn: &rusqlite::Connection, run_id: &str) -> ClientResult<MeetingRun> {
+    get_run_conn(conn, run_id)?
+        .ok_or_else(|| ClientError::NotFound(format!("run {run_id} not found locally")))
+}
+
 fn require_open_run(conn: &rusqlite::Connection, run_id: &str) -> ClientResult<MeetingRun> {
-    let run = get_run_conn(conn, run_id)?
-        .ok_or_else(|| ClientError::NotFound(format!("run {run_id} not found locally")))?;
+    let run = require_run(conn, run_id)?;
     if run.completed_at.is_some() {
         return Err(ClientError::RunFinished(format!(
             "run {run_id} is already completed"

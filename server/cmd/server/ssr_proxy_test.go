@@ -7,8 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -224,8 +223,8 @@ func TestSSRProxyUnreachableAnd5xxReturnCleanHTMLAndRobotsTxt(t *testing.T) {
 		t.Fatalf("GET /robots.txt body = %q, want robots rules", robotsRec.Body.String())
 	}
 
-	// Upstream returning 502/503/504 also serves clean HTML fallback instead of raw upstream error.
-	for _, code := range []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+	// Upstream returning 500/502/503/504 also serves clean HTML fallback instead of raw upstream error.
+	for _, code := range []int{http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
 		errUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(code)
@@ -296,44 +295,90 @@ func TestSSRProxyHungUpstreamTimesOutQuicklyAndServesHTML(t *testing.T) {
 	}
 }
 
-func TestSSRProxyServesStaticSPAShellWhenConfiguredAndSSRDown(t *testing.T) {
+func TestSSRProxySetsFramingProtectionExceptOnModelEmbed(t *testing.T) {
 	t.Parallel()
 
-	staticDir := t.TempDir()
-	clientDir := filepath.Join(staticDir, "client")
-	if err := os.MkdirAll(clientDir, 0o755); err != nil {
-		t.Fatalf("mkdir static client dir: %v", err)
-	}
-	const wantShell = "<!doctype html><html><body><div id=\"root\">Static SPA Shell</div></body></html>"
-	if err := os.WriteFile(filepath.Join(clientDir, "index.html"), []byte(wantShell), 0o644); err != nil {
-		t.Fatalf("write static index.html: %v", err)
-	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, "<html>ok</html>")
+	}))
+	t.Cleanup(upstream.Close)
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closed.Close()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	closedUpstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	closedURL := closedUpstream.URL
-	closedUpstream.Close()
+	for name, upstreamURL := range map[string]string{"rendered": upstream.URL, "fallback": closed.URL} {
+		handler, err := buildSSRProxyHandler(upstreamURL, logger)
+		if err != nil {
+			t.Fatalf("buildSSRProxyHandler: %v", err)
+		}
+		for reqPath, framed := range map[string]bool{
+			"/":                               false,
+			"/mine":                           false,
+			"/m/token":                        false,
+			"/embed/model/token":              true,
+			"/embed/model/token/":             true,
+			"/embed/model/":                   false,
+			"/embed/model/../../mine":         false,
+			"/embed/model/%2e%2e/%2e%2e/mine": false,
+		} {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, reqPath, nil))
+			wantFrame, wantCSP := "DENY", "frame-ancestors 'none'"
+			if framed {
+				wantFrame, wantCSP = "", ""
+			}
+			if got := rec.Header().Get("X-Frame-Options"); got != wantFrame {
+				t.Errorf("%s GET %s X-Frame-Options = %q, want %q", name, reqPath, got, wantFrame)
+			}
+			if got := rec.Header().Get("Content-Security-Policy"); got != wantCSP {
+				t.Errorf("%s GET %s Content-Security-Policy = %q, want %q", name, reqPath, got, wantCSP)
+			}
+		}
+	}
+}
 
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	ssrProxy, err := buildSSRProxyHandlerWithOptions(closedURL, logger, ssrProxyOptions{
-		StaticFallbackDir: staticDir,
-	})
+func TestSSRProxyFinishesSlowDownloadsAndCutsStalledOnes(t *testing.T) {
+	t.Parallel()
+
+	const chunks, chunkSize = 8, 1000
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(chunks*chunkSize))
+		for i := range chunks {
+			if r.URL.Path == "/assets/stalled.js" && i == 1 {
+				<-r.Context().Done()
+				return
+			}
+			_, _ = w.Write(bytes.Repeat([]byte("x"), chunkSize))
+			_ = http.NewResponseController(w).Flush()
+			time.Sleep(100 * time.Millisecond)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	proxy, err := buildSSRProxyHandlerWithOptions(upstream.URL, logger, ssrProxyOptions{RequestTimeout: 400 * time.Millisecond})
 	if err != nil {
 		t.Fatalf("buildSSRProxyHandlerWithOptions: %v", err)
 	}
-	handler := buildRootHandlerWithSSR(http.NewServeMux(), http.NewServeMux(), ssrProxy, logger, noopErrorReporter{})
+	frontend := httptest.NewUnstartedServer(buildRootHandlerWithSSR(http.NewServeMux(), http.NewServeMux(), proxy, logger, noopErrorReporter{}))
+	frontend.Config.WriteTimeout = 400 * time.Millisecond
+	frontend.Start()
+	t.Cleanup(frontend.Close)
 
-	req := httptest.NewRequest(http.MethodGet, "https://done-when.custd.dev/mine", nil)
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("static fallback status = %d, want 200", rec.Code)
+	download := func(reqPath string) (int, error) {
+		resp, err := frontend.Client().Get(frontend.URL + reqPath)
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		return len(body), err
 	}
-	if rec.Body.String() != wantShell {
-		t.Fatalf("static fallback body = %q, want %q", rec.Body.String(), wantShell)
+	if n, err := download("/assets/app.js"); err != nil || n != chunks*chunkSize {
+		t.Fatalf("slow download = %d bytes, err %v; want %d complete", n, err, chunks*chunkSize)
 	}
-	if rec.Header().Get("X-Robots-Tag") != "noindex" {
-		t.Fatalf("static fallback missing X-Robots-Tag=noindex, got %q", rec.Header().Get("X-Robots-Tag"))
+	if n, err := download("/assets/stalled.js"); err == nil {
+		t.Fatalf("stalled upstream returned %d bytes without an error", n)
 	}
 }
 

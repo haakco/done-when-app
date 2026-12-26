@@ -185,8 +185,21 @@ describe("HudView keyboard navigation and shortcuts", () => {
     fireEvent.keyDown(window, { key: " ", repeat: true });
     expect(onFinish).not.toHaveBeenCalled();
 
-    // Explicit second non-repeat Space confirms finish
-    fireEvent.keyDown(window, { key: " " });
+    // Pressing Space or Enter again never finishes; only the button does, and focus is on the dialog
+    const dialog = screen.getByRole("alertdialog", { name: "Confirm finish meeting" });
+    expect(document.activeElement).toBe(dialog);
+    fireEvent.keyDown(dialog, { key: " " });
+    fireEvent.keyDown(dialog, { key: "Enter" });
+    expect(onFinish).not.toHaveBeenCalled();
+
+    // Escape closes it and gives focus back to the Done button
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    const doneButton = screen.getByRole("button", { name: /Done — export meeting summary/i });
+    expect(document.activeElement).toBe(doneButton);
+
+    fireEvent.click(doneButton);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm finish" }));
     expect(onFinish).toHaveBeenCalledTimes(1);
   });
 
@@ -361,6 +374,75 @@ describe("Ratings, machineAction, and share read-only view", () => {
     expect(screen.queryByRole("link", { name: "Meetings" })).toBeNull();
     expect(screen.queryByLabelText(/Capture spin-off/i)).toBeNull();
     expect(screen.getByText("Checking every few seconds")).toBeTruthy();
+  });
+});
+
+describe("Sections made only of discussion points", () => {
+  function renderPoints(overrides: Partial<HudViewProps> = {}) {
+    const parsed = parseMeetingYaml(`
+title: Points
+durationMinutes: 20
+sections:
+  - slug: talk
+    title: Talk
+    weight: 1
+    items:
+      - slug: one
+        title: Point one
+      - slug: two
+        title: Point two
+  - slug: end
+    title: End
+    weight: 1
+`);
+    if (!parsed.ok) throw new Error("bad sample");
+    return renderHud({ template: parsed.template, events: [], ...overrides });
+  }
+
+  it("can be ticked, and finishing the last point completes the section", () => {
+    const onToggleComplete = vi.fn();
+    const { leafBtn } = renderPoints({ onToggleComplete });
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark Talk complete" }));
+    expect(onToggleComplete).toHaveBeenLastCalledWith("talk/section", true);
+    onToggleComplete.mockClear();
+
+    fireEvent.click(leafBtn("talk/one"));
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(onToggleComplete).not.toHaveBeenCalled();
+    expect(leafBtn("talk/two").getAttribute("aria-current")).toBe("true");
+
+    fireEvent.keyDown(window, { key: " " });
+    expect(onToggleComplete).toHaveBeenLastCalledWith("talk/section", true);
+    expect(leafBtn("end/section").getAttribute("aria-current")).toBe("true");
+  });
+});
+
+describe("Share viewer", () => {
+  it("follows the live item when the meeting moves on", () => {
+    const template = loadSampleTemplate();
+    const at = (path: string): TimingEvent => ({ id: path, path, eventType: "activated", timestamp: STARTED_AT });
+    const view = (events: readonly TimingEvent[]) => (
+      <MemoryRouter>
+        <HudView
+          runId="run-1"
+          template={template}
+          startedAt={STARTED_AT}
+          durationMinutes={30}
+          nowMs={NOW_MS}
+          events={events}
+          notes={[]}
+          rollCall={{ original: [], present: [], additional: [] }}
+          ratings={{}}
+          readOnly
+          isShareView
+          syncStatus={{ kind: "live", label: "Live" }}
+        />
+      </MemoryRouter>
+    );
+    const { container, rerender } = render(view([at("check-in/alice")]));
+    rerender(view([at("check-in/alice"), at("work/review")]));
+    expect(container.querySelector('[data-leaf-path="work/review"]')?.getAttribute("aria-current")).toBe("true");
   });
 });
 
@@ -974,18 +1056,21 @@ function makeDesktopBridge(
     ),
     desktopSignOut: vi.fn(() =>
       Promise.resolve({
-        host: "https://donewhen.example",
-        signedIn: false,
-        authAvailable: true,
+        status: "signedOut" as const,
+        session: { host: "https://donewhen.example", signedIn: false, authAvailable: true },
       }),
     ),
+    getUnassignedWork: vi.fn(() => Promise.resolve({ unsent: 0, canAssign: true })),
+    claimUnassignedWork: vi.fn(() => Promise.resolve()),
     desktopApiRequest: vi.fn(() =>
       Promise.resolve({ status: 200, contentType: "application/json", body: "{}" }),
     ),
     getDefaultSummaryPath: vi.fn((name: string) =>
       Promise.resolve(`/tmp/${name}`),
     ),
-    importMeetingHudFolder: vi.fn(() => Promise.resolve({})),
+    importMeetingHudFolder: vi.fn(() =>
+      Promise.resolve({ typesImported: 0, runsImported: 0, skippedConflicts: [], failures: [] }),
+    ),
     getPlatformCapabilities: vi.fn(() => Promise.resolve(capabilities)),
     setAlwaysOnTop: vi.fn(() => Promise.resolve()),
     snapRightQuarter: vi.fn(() => Promise.resolve()),
@@ -997,32 +1082,24 @@ function makeDesktopBridge(
     resetOverlaySettings: vi.fn(() =>
       Promise.resolve(INITIAL_OVERLAY_SETTINGS),
     ),
-    getActionStore: vi.fn(() =>
-      Promise.resolve({ allowEverything: false, rules: [] }),
+    describeAction: vi.fn(() =>
+      Promise.resolve({ decision: "willAsk" as const, displayCommand: "/usr/bin/git pull" }),
     ),
-    setActionDecisions: vi.fn(() =>
-      Promise.resolve({ allowEverything: false, rules: [] }),
-    ),
-    deleteActionRule: vi.fn(() =>
-      Promise.resolve({ allowEverything: false, rules: [] }),
-    ),
-    setAllowEverything: vi.fn(() =>
-      Promise.resolve({ allowEverything: false, rules: [] }),
-    ),
-    reviewAction: vi.fn(() =>
-      Promise.resolve({ decision: "willAsk" as const, displayCommand: "", suggestedPattern: "" }),
-    ),
-    allowMatchingActions: vi.fn(() => Promise.resolve({ allowEverything: false, rules: [] })),
     getActionsInventory: vi.fn(() =>
       Promise.resolve({
         groups: [],
-        ruleCoverage: [],
+        rules: [],
+        allowEverything: false,
         totalActions: 0,
         willAskCount: 0,
         blockedCount: 0,
         allowedCount: 0,
       }),
     ),
+    approveAction: vi.fn(() => Promise.resolve()),
+    blockAction: vi.fn(() => Promise.resolve()),
+    deleteActionRule: vi.fn(() => Promise.resolve()),
+    setAllowEverything: vi.fn(() => Promise.resolve()),
     runAction: vi.fn(() =>
       Promise.resolve({ exitCode: 0, stdout: "", stderr: "", success: true }),
     ),
@@ -1234,7 +1311,7 @@ sections:
             path: string;
             kind: "item";
             body: string;
-            revision: number;
+            baseRevision: number;
           };
           const noteId = url.split("/notes/")[1] ?? "note-1";
           callOrder.push(`note:${parsed.body}`);
@@ -1242,7 +1319,7 @@ sections:
             id: noteId,
             path: parsed.path,
             body: parsed.body,
-            revision: parsed.revision,
+            revision: parsed.baseRevision + 1,
           });
           return Promise.resolve(
             new Response(
@@ -1253,7 +1330,7 @@ sections:
                   path: parsed.path,
                   kind: parsed.kind,
                   body: parsed.body,
-                  revision: parsed.revision,
+                  revision: parsed.baseRevision + 1,
                   createdAt: STARTED_AT,
                   updatedAt: STARTED_AT,
                 },
@@ -1335,7 +1412,7 @@ sections:
       screen.getByRole("button", { name: /Done — export meeting summary/i }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: /Confirm finish/i }),
+      screen.getByRole("button", { name: "Finish when saved" }),
     );
 
     await waitFor(() => {
@@ -1559,7 +1636,7 @@ sections:
           path: string;
           kind: "item";
           body: string;
-          revision: number;
+          baseRevision: number;
         };
         const noteId = url.split("/notes/")[1] ?? "note-check-in-alice";
         serverSnapshot = {
@@ -1572,7 +1649,7 @@ sections:
               path: parsed.path,
               kind: parsed.kind,
               body: parsed.body,
-              revision: parsed.revision,
+              revision: parsed.baseRevision + 1,
               createdAt: STARTED_AT,
               updatedAt: STARTED_AT,
             },

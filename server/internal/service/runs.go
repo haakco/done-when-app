@@ -40,19 +40,23 @@ type AppendEventInput struct {
 
 // UpsertNoteInput holds inputs for a revision-guarded note save.
 type UpsertNoteInput struct {
-	RunID    string
-	NoteID   string
-	Path     *string
-	Kind     string
-	Body     string
-	Revision int64
+	RunID  string
+	NoteID string
+	Path   *string
+	Kind   string
+	Body   string
+	// BaseRevision is the stored revision the client last saw. When nil, Revision-1 is assumed.
+	BaseRevision *int64
+	Revision     int64
 }
 
 // UpsertRollCallInput holds inputs for a revision-guarded roll call save.
 type UpsertRollCallInput struct {
-	RunID    string
-	Data     model.RollCallData
-	Revision int64
+	RunID string
+	Data  model.RollCallData
+	// BaseRevision is the stored revision the client last saw. When nil, Revision-1 is assumed.
+	BaseRevision *int64
+	Revision     int64
 }
 
 // FinishRunInput holds inputs for idempotently finishing a run.
@@ -280,7 +284,7 @@ func isValidEventType(kind string) bool {
 	}
 }
 
-// UpsertNote writes a note only at the stored revision plus one.
+// UpsertNote writes a note only when it was based on the stored revision.
 func (s *Service) UpsertNote(ctx context.Context, owner model.Owner, input UpsertNoteInput) (model.RunNote, int64, error) {
 	if !isValidOwner(owner) {
 		return model.RunNote{}, 0, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
@@ -297,8 +301,9 @@ func (s *Service) UpsertNote(ctx context.Context, owner model.Owner, input Upser
 	if !isValidNoteKind(input.Kind) {
 		return model.RunNote{}, 0, fmt.Errorf("%w: invalid note kind %q", model.ErrInvalidInput, input.Kind)
 	}
-	if input.Revision < 1 {
-		return model.RunNote{}, 0, fmt.Errorf("%w: revision must be >= 1", model.ErrInvalidInput)
+	baseRevision, err := resolveBaseRevision(input.BaseRevision, input.Revision)
+	if err != nil {
+		return model.RunNote{}, 0, err
 	}
 	var path *string
 	if input.Path != nil {
@@ -312,19 +317,34 @@ func (s *Service) UpsertNote(ctx context.Context, owner model.Owner, input Upser
 	}
 	trimmedRunID := strings.TrimSpace(input.RunID)
 	note, changeSeq, err := s.repo.UpsertNote(ctx, owner, UpsertNoteParams{
-		ID:       strings.TrimSpace(input.NoteID),
-		RunID:    trimmedRunID,
-		Path:     path,
-		Kind:     input.Kind,
-		Body:     input.Body,
-		Revision: input.Revision,
-		Now:      s.ServerTime(),
+		ID:           strings.TrimSpace(input.NoteID),
+		RunID:        trimmedRunID,
+		Path:         path,
+		Kind:         input.Kind,
+		Body:         input.Body,
+		BaseRevision: baseRevision,
+		Now:          s.ServerTime(),
 	})
 	if err != nil {
 		return model.RunNote{}, 0, err
 	}
 	s.publishRunChange(ctx, trimmedRunID, changeSeq)
 	return note, changeSeq, nil
+}
+
+// resolveBaseRevision returns the revision a save was made against. A client that sends only its own
+// next revision was editing the one before it.
+func resolveBaseRevision(base *int64, revision int64) (int64, error) {
+	if base != nil {
+		if *base < 0 {
+			return 0, fmt.Errorf("%w: baseRevision must be >= 0", model.ErrInvalidInput)
+		}
+		return *base, nil
+	}
+	if revision < 1 {
+		return 0, fmt.Errorf("%w: baseRevision, or a revision >= 1, is required", model.ErrInvalidInput)
+	}
+	return revision - 1, nil
 }
 
 func isValidNoteKind(kind string) bool {
@@ -336,7 +356,7 @@ func isValidNoteKind(kind string) bool {
 	}
 }
 
-// UpsertRollCall writes roll call state only at the stored revision plus one.
+// UpsertRollCall writes roll call state only when it was based on the stored revision.
 func (s *Service) UpsertRollCall(ctx context.Context, owner model.Owner, input UpsertRollCallInput) (model.RunRollCall, int64, error) {
 	if !isValidOwner(owner) {
 		return model.RunRollCall{}, 0, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
@@ -344,18 +364,19 @@ func (s *Service) UpsertRollCall(ctx context.Context, owner model.Owner, input U
 	if err := validateTextField("runId", input.RunID, maxIDLength, true); err != nil {
 		return model.RunRollCall{}, 0, err
 	}
-	if input.Revision < 1 {
-		return model.RunRollCall{}, 0, fmt.Errorf("%w: revision must be >= 1", model.ErrInvalidInput)
+	baseRevision, err := resolveBaseRevision(input.BaseRevision, input.Revision)
+	if err != nil {
+		return model.RunRollCall{}, 0, err
 	}
 	if err := validateRollCallData(input.Data); err != nil {
 		return model.RunRollCall{}, 0, err
 	}
 	trimmedRunID := strings.TrimSpace(input.RunID)
 	rc, changeSeq, err := s.repo.UpsertRollCall(ctx, owner, UpsertRollCallParams{
-		RunID:    trimmedRunID,
-		Data:     normalizeRollCall(input.Data),
-		Revision: input.Revision,
-		Now:      s.ServerTime(),
+		RunID:        trimmedRunID,
+		Data:         normalizeRollCall(input.Data),
+		BaseRevision: baseRevision,
+		Now:          s.ServerTime(),
 	})
 	if err != nil {
 		return model.RunRollCall{}, 0, err

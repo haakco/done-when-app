@@ -44,7 +44,7 @@ ${authHeader("OWNER_TOKEN")} \\
   },
   {
     title: "Read the item and its forecast with a share link",
-    note: "Send If-None-Match with the last ETag to get a cheap 304 when nothing changed.",
+    note: "Send If-None-Match with the last ETag to get a cheap 304 when nothing changed. With no forecast yet, the answer is an empty 204.",
     code: (api) => `curl "${api}/api/v1/app/item" \\
 ${authHeader("SHARE_TOKEN")}
 

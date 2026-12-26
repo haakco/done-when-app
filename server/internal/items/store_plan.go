@@ -288,8 +288,9 @@ func validatePlanUpdateGraph(parts []PlanUpdatePartRequest) error {
 }
 
 // authorizePlanPartsTx decides the grant of every requested part. A part already in the plan keeps its stored
-// grant while that is valid. A new part needs its own link token or the signed-in caller's ownership: holding
-// the plan's link never opens the plan owner's other items.
+// grant while that is valid (or if its item has expired or been deleted, so the plan remains editable while the
+// forecast reports that part as missing). A new part needs its own link token or the signed-in caller's ownership:
+// holding the plan's link never opens the plan owner's other items.
 func authorizePlanPartsTx(ctx context.Context, tx pgx.Tx, access AccessContext, planID int64, parts []PlanUpdatePartRequest, now time.Time) (map[string]planPartGrant, error) {
 	stored, err := loadPlanPartRecords(ctx, tx, planID, nil, now)
 	if err != nil {
@@ -309,19 +310,28 @@ func authorizePlanPartsTx(ctx context.Context, tx pgx.Tx, access AccessContext, 
 	}
 	grants := make(map[string]planPartGrant, len(parts))
 	for _, part := range parts {
+		rec, inPlan := current[part.ItemUUID]
 		target, ok := targets[part.ItemUUID]
 		if !ok {
-			return nil, newProblem(404, CodeNotFound, "Not found", "A plan part is not available or has expired.")
+			if !inPlan {
+				return nil, newProblem(404, CodeNotFound, "Not found", "A plan part is not available or has expired.")
+			}
+			if part.LinkToken != "" {
+				if _, tokenFound := links[HashToken(part.LinkToken)]; tokenFound {
+					return nil, newProblem(403, CodeLinkRefused, "Access refused", "The link token does not open this plan part.")
+				}
+			}
+			grants[part.ItemUUID] = rec.planPartGrant
+			continue
 		}
 		if part.LinkToken != "" {
-			link, ok := links[HashToken(part.LinkToken)]
-			if !ok || link.ItemID != target.ID {
+			link, linkOK := links[HashToken(part.LinkToken)]
+			if !linkOK || link.ItemID != target.ID {
 				return nil, newProblem(403, CodeLinkRefused, "Access refused", "The link token does not open this plan part.")
 			}
 			grants[part.ItemUUID] = planPartGrant{LinkID: &link.ID, ViaLink: true}
 			continue
 		}
-		rec, inPlan := current[part.ItemUUID]
 		switch {
 		case inPlan && rec.readableBy(access.OwnerUserID, nil):
 			grants[part.ItemUUID] = rec.planPartGrant
@@ -332,6 +342,11 @@ func authorizePlanPartsTx(ctx context.Context, tx pgx.Tx, access AccessContext, 
 		}
 	}
 	return grants, nil
+}
+
+func isNotFoundProblem(err error) bool {
+	var prob *ProblemError
+	return errors.As(err, &prob) && prob.Status == 404
 }
 
 func loadItemsByUUIDTx(ctx context.Context, tx pgx.Tx, parts []PlanUpdatePartRequest, now time.Time) (map[string]ItemRecord, error) {
@@ -497,8 +512,10 @@ func (s *Store) loadPlanForecastInput(ctx context.Context, access AccessContext,
 	walk.loaded[access.ItemID] = in
 
 	h := sha256.New()
-	// The day keeps durations and deadline odds moving as time passes without a new run on every refresh.
-	_, _ = fmt.Fprintf(h, "rev=%d|deadline=%s|day=%s|", p.Revision, formatTimePtr(p.Deadline), in.now.Format(time.DateOnly))
+	// Remaining time shrinks as days pass, so a stored forecast is good for its UTC day at most and
+	// never outlives the deadline it reports a chance for.
+	deadlinePassed := p.Deadline != nil && !p.Deadline.After(in.now)
+	_, _ = fmt.Fprintf(h, "rev=%d|deadline=%s:%t|day=%s|", p.Revision, formatTimePtr(p.Deadline), deadlinePassed, in.now.Format(time.DateOnly))
 	for i, rec := range records {
 		part, sig, sub, err := s.resolvePlanPart(ctx, access, rec, walk, now)
 		if err != nil {
@@ -561,6 +578,9 @@ func (s *Store) cachedPlanForecast(ctx context.Context, in *planForecastInput) (
 
 // computePlanForecast simulates the plan and stores the result as its latest forecast.
 func (s *Store) computePlanForecast(ctx context.Context, in *planForecastInput) (PlanForecastDTO, error) {
+	if cached, ok := s.cachedPlanForecast(ctx, in); ok {
+		return cached, nil
+	}
 	res, err := in.simulate(ctx, map[*planForecastInput]forecast.PlanForecastResult{})
 	if err != nil {
 		return PlanForecastDTO{}, translateForecastErr(err)
@@ -635,7 +655,11 @@ func (s *Store) resolveMeasurementPlanPart(ctx context.Context, part forecast.Pl
 		return part, "done=" + doneAt.Format(time.RFC3339Nano), nil
 	}
 
-	if run, err := s.GetLatestForecastRun(ctx, itemID); err == nil {
+	run, found, err := s.GetLatestForecastRun(ctx, itemID)
+	if err != nil {
+		return forecast.PlanPart{}, "", err
+	}
+	if found {
 		// Never treat an active/reopened project as completed solely from an older forecast run.
 		neverFrac := extractNeverFraction(run)
 		dur, hasDur := durationRangeFromForecastRun(run, now)

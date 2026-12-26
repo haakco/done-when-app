@@ -19,7 +19,7 @@ use crate::dto::{
     SaveMeetingTypeRequest, ShareLinkResponse, UpdateBoundsRequest, UpdateRatingsRequest,
     UpsertNoteRequest, UpsertRollCallRequest,
 };
-use crate::error::{ClientError, ClientResult, CurrentRow};
+use crate::error::{ClientError, ClientResult};
 use crate::session::ClientSession;
 
 /// HTTP header carrying an opaque owner-link capability token.
@@ -121,7 +121,7 @@ impl MeetingApiClient {
                 Some(owner.to_owned()),
             ));
         }
-        let bearer = session.access_token()?;
+        let bearer = session.access_token_for_sync()?;
         Ok(Self::new(session.api_base_url(), bearer, None))
     }
 
@@ -381,10 +381,12 @@ impl MeetingApiClient {
     }
 
     fn resolve_bearer(&self) -> ClientResult<Option<String>> {
-        if let Some(provider) = &self.token_provider
-            && let Some(token) = provider()?
-        {
-            return Ok(normalize_token(Some(token)));
+        if let Some(provider) = &self.token_provider {
+            match provider() {
+                Ok(Some(token)) => return Ok(normalize_token(Some(token))),
+                Ok(None) => return Ok(self.bearer_token.clone()),
+                Err(err) => return Err(err),
+            }
         }
         Ok(self.bearer_token.clone())
     }
@@ -538,8 +540,36 @@ pub(crate) fn map_transport_error(err: ureq::Error) -> ClientError {
     ClientError::Network(err.to_string())
 }
 
-/// Maps an error answer. Only Done When's own problem JSON becomes `NotFound`, `Conflict` or
-/// `RunFinished`: the same status from a proxy or sign-in portal says nothing about the data.
+/// Authoritative row carried by a `409` for a meeting type, note, or roll-call save.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConflictRow {
+    #[serde(rename = "type")]
+    meeting_type: Option<Box<MeetingType>>,
+    note: Option<Box<RunNote>>,
+    roll_call: Option<Box<RunRollCall>>,
+}
+
+fn conflict_error(body: &[u8], message: String) -> ClientError {
+    match serde_json::from_slice::<ConflictRow>(body) {
+        Ok(ConflictRow {
+            note: Some(note), ..
+        }) => ClientError::NoteConflict(note),
+        Ok(ConflictRow {
+            roll_call: Some(roll_call),
+            ..
+        }) => ClientError::RollCallConflict(roll_call),
+        Ok(ConflictRow {
+            meeting_type: Some(current),
+            ..
+        }) => ClientError::MeetingTypeConflict { message, current },
+        _ => ClientError::Conflict(message),
+    }
+}
+
+/// Maps an error answer. Only Done When's own problem JSON becomes `NotFound`, `Conflict`,
+/// `NoteConflict`, `RollCallConflict`, `MeetingTypeConflict` or `RunFinished`: the same status
+/// from a proxy or sign-in portal says nothing about the data.
 fn map_http_error(status: StatusCode, body: &[u8]) -> ClientError {
     let problem = serde_json::from_slice::<ErrorResponse>(body)
         .ok()
@@ -568,33 +598,13 @@ fn map_http_error(status: StatusCode, body: &[u8]) -> ClientError {
         401 => ClientError::Unauthorized(message),
         404 => ClientError::NotFound(message),
         409 if code == "run_finished" => ClientError::RunFinished(message),
-        409 => ClientError::Conflict {
-            message,
-            current: parse_current_row(body).map(Box::new),
-        },
+        409 => conflict_error(body, message),
         status => ClientError::Http {
             status,
             code,
             message,
         },
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConflictBody {
-    #[serde(rename = "type")]
-    meeting_type: Option<MeetingType>,
-    note: Option<RunNote>,
-    roll_call: Option<RunRollCall>,
-}
-
-fn parse_current_row(body: &[u8]) -> Option<CurrentRow> {
-    let body: ConflictBody = serde_json::from_slice(body).ok()?;
-    body.meeting_type
-        .map(CurrentRow::MeetingType)
-        .or(body.note.map(CurrentRow::Note))
-        .or(body.roll_call.map(CurrentRow::RollCall))
 }
 
 pub(crate) fn encode_segment(raw: &str) -> String {

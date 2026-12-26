@@ -69,8 +69,8 @@ written to `tauri.conf.json`. The temporary `.pfx` is deleted in `if: always()`.
 - **macOS** (`done-when`, both architectures): `codesign --options runtime --timestamp`, then `codesign --verify --strict`.
 
 A `cli-v*` release signs on each system whose certificate secrets are set and ships unsigned binaries on the others.
-Browsers, SmartScreen and Gatekeeper may then warn about the download. Temporary keychains, certificate files and the
-imported Windows certificate are removed in `if: always()` steps.
+Browsers, SmartScreen and Gatekeeper may then warn about the download. Temporary keychains, certificate and `.p8` key
+files, and the imported Windows certificate are removed in `if: always()` steps.
 
 ## Running builds
 

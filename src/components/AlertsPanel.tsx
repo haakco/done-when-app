@@ -9,6 +9,9 @@ import { Field } from "./Field";
 import { Loading, WriteError } from "./ItemStates";
 import { useSession } from "./Session";
 
+/** An item expires after at most 365 days without activity, so a later alert could never fire. */
+const MAX_STALE_DAYS = 364;
+
 const RULE_CHOICES: Record<ItemKind, AppAlertRuleType[]> = {
   counter: [APP_ALERT_RULE_TYPES.targetReached, APP_ALERT_RULE_TYPES.deadlineProbabilityBelow, APP_ALERT_RULE_TYPES.forecastMovedInsideTarget],
   project: [APP_ALERT_RULE_TYPES.estimateStale],
@@ -152,7 +155,7 @@ function AddRuleForm({ data, access, kind, modelOutputs = [], onAdded }: Props &
       ) : null}
       {type === APP_ALERT_RULE_TYPES.estimateStale ? (
         <Field label="Days">
-          {(control) => <input {...control} type="number" min={1} max={365} required value={staleDays} onChange={(event) => { setStaleDays(event.target.value); }} />}
+          {(control) => <input {...control} type="number" min={1} max={MAX_STALE_DAYS} required value={staleDays} onChange={(event) => { setStaleDays(event.target.value); }} />}
         </Field>
       ) : null}
       {type === APP_ALERT_RULE_TYPES.modelRangeAbove ? (

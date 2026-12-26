@@ -1,6 +1,6 @@
-import { type SubmitEvent, useMemo, useState } from "react";
+import { type SubmitEvent, useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { useConfirmFocus } from "../components/use-confirm-focus";
+import { ConfirmPanel } from "../components/ConfirmPanel";
 import { WithMeetingClient } from "../components/hud/use-meeting-session-client";
 import { getFirstCheckablePath } from "../components/hud/hud-helpers";
 import {
@@ -185,8 +185,9 @@ function MeetingTypePageContent({
 }) {
   const { typeId } = useParams<{ typeId: string }>();
   const navigate = useNavigate();
-  const typeQuery = useMeetingType(client, typeId);
   const { saveType, deleteType, createRun } = useMeetingMutations(client);
+  const isDeleted = deleteType.isPending || deleteType.isSuccess;
+  const typeQuery = useMeetingType(client, typeId, !isDeleted);
 
   const [baseType, setBaseType] = useState<TypeBase | null>(null);
   const [titleDraft, setTitleDraft] = useState("");
@@ -196,7 +197,6 @@ function MeetingTypePageContent({
   const [conflictActive, setConflictActive] = useState(false);
 
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const { safeRef, triggerRef } = useConfirmFocus(confirmDelete, () => { setConfirmDelete(false); });
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const [startLocal, setStartLocal] = useState(() => toDateTimeLocalValue(new Date()));
@@ -208,6 +208,12 @@ function MeetingTypePageContent({
   const isDirty =
     baseType !== null &&
     (titleDraft !== baseType.title || yamlDraft !== baseType.yamlContent);
+  useEffect(() => {
+    if (!isDirty) return undefined;
+    const warnBeforeLeaving = (event: BeforeUnloadEvent): void => { event.preventDefault(); };
+    window.addEventListener("beforeunload", warnBeforeLeaving);
+    return () => { window.removeEventListener("beforeunload", warnBeforeLeaving); };
+  }, [isDirty]);
   const serverChanged =
     serverType !== undefined &&
     baseType !== null &&
@@ -410,7 +416,7 @@ function MeetingTypePageContent({
             Export YAML
           </button>
           <button
-            ref={triggerRef}
+            id="delete-meeting-type"
             type="button"
             className="button button--danger"
             onClick={() => { setConfirmDelete(true); }}
@@ -421,7 +427,12 @@ function MeetingTypePageContent({
       </header>
 
       {confirmDelete ? (
-        <div className="meeting-confirm" role="alertdialog" aria-label="Confirm delete meeting type">
+        <ConfirmPanel
+          className="meeting-confirm"
+          label="Confirm delete meeting type"
+          returnFocusId="delete-meeting-type"
+          onCancel={() => { setConfirmDelete(false); }}
+        >
           <p>Delete this meeting type? Past run summaries stay readable.</p>
           <div className="button-row">
             <button
@@ -433,7 +444,6 @@ function MeetingTypePageContent({
               {deleteType.isPending ? "Deleting…" : "Confirm delete"}
             </button>
             <button
-              ref={safeRef}
               type="button"
               className="button button--quiet"
               onClick={() => { setConfirmDelete(false); }}
@@ -442,7 +452,7 @@ function MeetingTypePageContent({
             </button>
           </div>
           {deleteError ? <p className="field__error">{deleteError}</p> : null}
-        </div>
+        </ConfirmPanel>
       ) : null}
 
       <section className="meeting-card meeting-card--current" aria-labelledby="start-meeting-heading">

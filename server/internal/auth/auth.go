@@ -90,7 +90,7 @@ func (m *MultiAudienceVerifier) Verify(ctx context.Context, token string) (model
 		if err == nil {
 			owner := model.Owner{
 				Kind: model.OwnerKindAccount,
-				ID:   m.issuer + "|" + principal.Subject,
+				ID:   accountOwnerID(m.issuer, principal.Subject),
 			}
 			return owner, principal, nil
 		}
@@ -102,6 +102,11 @@ func (m *MultiAudienceVerifier) Verify(ctx context.Context, token string) (model
 		return model.Owner{}, custd.ApplicationPrincipal{}, ErrKeysUnavailable
 	}
 	return model.Owner{}, custd.ApplicationPrincipal{}, ErrTokenRefused
+}
+
+// accountOwnerID is the stable owner key for a Custd account: the token's issuer and subject.
+func accountOwnerID(issuer, subject string) string {
+	return issuer + "|" + subject
 }
 
 // GenerateToken returns a cryptographically random 32-byte base64url token.

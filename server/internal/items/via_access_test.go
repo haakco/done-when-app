@@ -30,13 +30,21 @@ func TestAccountOpensMembersThroughItsContainer(t *testing.T) {
 	env := setupRealEnv(t)
 	member := forecastCounter(t, env, "Member", "acct-b")
 	outsider := createCounter(t, env.handler, "Outsider", 10, 86400, "acct-b")
+	owner := bearer("", "acct-a")
+	id := member.Item.Item.ItemUUID
+	mustDo(t, env, http.MethodGet, "/api/v1/app/item?item="+id, nil, owner, http.StatusForbidden)
+	mustDo(t, env, http.MethodGet, "/api/v1/app/item?item="+outsider.Item.Item.ItemUUID, nil, owner, http.StatusForbidden)
+
 	plan := createPlan(t, env, "Plan", "acct-a")
 	setPlanParts(t, env, bearer(plan.OwnerToken, "acct-a"), 1, http.StatusOK, planPart(member, member.OwnerToken))
 	dashboard := createDashboard(t, env, "acct-a", member)
-	owner := bearer("", "acct-a")
-	id := member.Item.Item.ItemUUID
 
-	mustDo(t, env, http.MethodGet, "/api/v1/app/item?item="+id, nil, owner, http.StatusForbidden)
+	// Without via, the owning account can also read a member of its own plan or dashboard read-only, never an outsider.
+	direct := decode[items.ItemReadDTO](t, mustDo(t, env, http.MethodGet, "/api/v1/app/item?item="+id, nil, owner, http.StatusOK))
+	if direct.Item.Role != items.RoleShare || direct.Item.Ownership != items.OwnershipOther || len(direct.Links) != 0 {
+		t.Fatalf("direct member read must be a share view, got %+v with links %+v", direct.Item, direct.Links)
+	}
+	mustDo(t, env, http.MethodGet, "/api/v1/app/item?item="+outsider.Item.Item.ItemUUID, nil, owner, http.StatusForbidden)
 	for name, container := range map[string]items.ItemCreatedDTO{"plan": plan, "dashboard": dashboard} {
 		t.Run(name, func(t *testing.T) {
 			via := "&via=" + container.Item.Item.ItemUUID

@@ -83,19 +83,19 @@ func TestRunEventsAndNotesAreCapped(t *testing.T) {
 		t.Fatalf("want ErrLimitReached for one event too many, got %v", err)
 	}
 
-	save := func(id string, revision int64, body string) error {
-		_, _, err := st.UpsertNote(ctx, owner, service.UpsertNoteParams{ID: id, RunID: runID, Kind: "item", Body: body, Revision: revision, Now: now})
+	save := func(id string, baseRevision int64, body string) error {
+		_, _, err := st.UpsertNote(ctx, owner, service.UpsertNoteParams{ID: id, RunID: runID, Kind: "item", Body: body, BaseRevision: baseRevision, Now: now})
 		return err
 	}
 	for i := range store.MaxNotesPerRun {
-		if err := save(fmt.Sprintf("n%d", i), 1, "x"); err != nil {
+		if err := save(fmt.Sprintf("n%d", i), 0, "x"); err != nil {
 			t.Fatalf("note %d: %v", i, err)
 		}
 	}
-	if err := save("n0", 2, "changed"); err != nil {
+	if err := save("n0", 1, "changed"); err != nil {
 		t.Fatalf("editing at the limit must succeed: %v", err)
 	}
-	if err := save("extra", 1, "x"); !errors.Is(err, model.ErrLimitReached) {
+	if err := save("extra", 0, "x"); !errors.Is(err, model.ErrLimitReached) {
 		t.Fatalf("want ErrLimitReached for one note too many, got %v", err)
 	}
 }

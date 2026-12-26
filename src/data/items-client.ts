@@ -8,7 +8,6 @@
 
 import {
   APP_ITEM_ERROR_CODES,
-  APP_MODEL_ERROR_CODES,
   AppItemError,
   type AppAlertDeliveryList,
   type AppAlertRule,
@@ -286,18 +285,9 @@ async function problemError(response: Response): Promise<AppItemError> {
   return new AppItemError(response.status, code, problem);
 }
 
-function noForecastYet(error: unknown): ConditionalLoadResult<AppForecastRun> {
-  if (error instanceof AppItemError && error.code === APP_ITEM_ERROR_CODES.forecastMissing) {
-    return { status: LIVE_STATUSES.empty };
-  }
-  throw error;
-}
-
-function noModelRunYet(error: unknown): ConditionalLoadResult<AppModelRun> {
-  if (error instanceof AppItemError && error.code === APP_MODEL_ERROR_CODES.runMissing) {
-    return { status: LIVE_STATUSES.empty };
-  }
-  throw error;
+/** A live read's result; the server answers 204 before the first forecast or model run. */
+function liveResult<T>(read: AppConditionalRead<T> | null): ConditionalLoadResult<T> {
+  return read ?? { status: LIVE_STATUSES.empty };
 }
 
 class LivePoller<T> {
@@ -307,6 +297,7 @@ class LivePoller<T> {
   private inFlight = false;
   private again = false;
   private halted = false;
+  private stopped = false;
   private etag: string | undefined;
   private data: { value: T; at: Date } | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -369,7 +360,13 @@ class LivePoller<T> {
     void this.poll();
   }
 
+  stop(): void {
+    this.stopped = true;
+    this.clearTimer();
+  }
+
   private async poll(): Promise<void> {
+    if (this.stopped) return;
     if (this.inFlight) {
       this.again = true;
       return;
@@ -437,7 +434,7 @@ class LivePoller<T> {
 
   private schedule(): void {
     this.clearTimer();
-    if (this.halted || pageHidden()) return;
+    if (this.halted || this.stopped || pageHidden()) return;
     const delay = Math.min(
       this.intervalMs * 2 ** this.failures,
       Math.max(this.maxBackoffMs, this.intervalMs),
@@ -501,6 +498,13 @@ class LiveRegistry {
   refreshAll(): void {
     for (const poller of this.pollers.values()) {
       poller.pollNow();
+    }
+  }
+
+  /** Stops reading an item that no longer exists. */
+  stopToken(tokenKey: string): void {
+    for (const poller of this.pollers.values()) {
+      if (poller.tokenKey === tokenKey) poller.stop();
     }
   }
 
@@ -568,7 +572,8 @@ export class DoneWhenItemsClient {
   }
 
   async deleteItem(access: AppItemAccess): Promise<void> {
-    await this.write<null>(access, "DELETE", ITEM_PATH);
+    await this.json<null>({ method: "DELETE", path: ITEM_PATH, ...this.reach(access) });
+    this.live.stopToken(accessKey(access));
   }
 
   async addEntry(access: AppItemAccess, request: AppLinkCollectionEntryAddRequest): Promise<AppLinkCollectionEntry> {
@@ -650,9 +655,9 @@ export class DoneWhenItemsClient {
     return normalizeForecastRun(await this.write<AppForecastRun>(access, "POST", `${FORECAST_PATH}/runs`, request));
   }
 
-  async latestForecast(access: AppItemAccess, options: LiveReadOptions = {}): Promise<AppConditionalRead<AppForecastRun>> {
-    const res = await this.conditional<AppForecastRun>(`${FORECAST_PATH}/latest`, access, options);
-    return res.status === "modified" ? { ...res, data: normalizeForecastRun(res.data) } : res;
+  async latestForecast(access: AppItemAccess, options: LiveReadOptions = {}): Promise<AppConditionalRead<AppForecastRun> | null> {
+    const res = await this.conditionalOrNone<AppForecastRun>(`${FORECAST_PATH}/latest`, access, options);
+    return res?.status === "modified" ? { ...res, data: normalizeForecastRun(res.data) } : res;
   }
 
   async forecastRun(access: AppItemAccess, runUuid: string, options: LiveReadOptions = {}): Promise<AppConditionalRead<AppForecastRun>> {
@@ -698,9 +703,9 @@ export class DoneWhenItemsClient {
     return normalizeModelRun(await this.write<AppModelRun>(access, "POST", `${MODELS_PATH}/runs`, request));
   }
 
-  async latestModelRun(access: AppItemAccess, options: LiveReadOptions = {}): Promise<AppConditionalRead<AppModelRun>> {
-    const res = await this.conditional<AppModelRun>(`${MODELS_PATH}/latest`, access, options);
-    return res.status === "modified" ? { ...res, data: normalizeModelRun(res.data) } : res;
+  async latestModelRun(access: AppItemAccess, options: LiveReadOptions = {}): Promise<AppConditionalRead<AppModelRun> | null> {
+    const res = await this.conditionalOrNone<AppModelRun>(`${MODELS_PATH}/latest`, access, options);
+    return res?.status === "modified" ? { ...res, data: normalizeModelRun(res.data) } : res;
   }
 
   async modelRun(access: AppItemAccess, runUuid: string, options: LiveReadOptions = {}): Promise<AppConditionalRead<AppModelRun>> {
@@ -809,7 +814,7 @@ export class DoneWhenItemsClient {
       this.liveKey(access, "forecast_latest", options.item),
       accessKey(access),
       options,
-      (etag) => this.latestForecast(access, { item: options.item, etag }).catch(noForecastYet),
+      (etag) => this.latestForecast(access, { item: options.item, etag }).then(liveResult),
     );
   }
 
@@ -827,7 +832,7 @@ export class DoneWhenItemsClient {
       this.liveKey(access, "model_latest", options.item),
       accessKey(access),
       options,
-      (etag) => this.latestModelRun(access, { item: options.item, etag }).catch(noModelRunYet),
+      (etag) => this.latestModelRun(access, { item: options.item, etag }).then(liveResult),
     );
   }
 
@@ -868,12 +873,24 @@ export class DoneWhenItemsClient {
     access: AppItemAccess,
     options: LiveReadOptions,
   ): Promise<AppConditionalRead<T>> {
+    const read = await this.conditionalOrNone<T>(path, access, options);
+    if (read === null) throw new AppItemError(204, APP_ITEM_ERROR_CODES.invalidResponse);
+    return read;
+  }
+
+  /** A conditional read of something that may not exist yet, which the server answers with 204. */
+  private async conditionalOrNone<T>(
+    path: string,
+    access: AppItemAccess,
+    options: LiveReadOptions,
+  ): Promise<AppConditionalRead<T> | null> {
     const response = await this.send({
       method: "GET",
       path,
       ...this.reach(access, options.item),
       etag: options.etag,
     });
+    if (response.status === 204) return null;
     if (response.status === 304) {
       return { status: "not_modified", etag: response.headers.get("etag") ?? options.etag ?? "" };
     }

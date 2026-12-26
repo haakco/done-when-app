@@ -9,7 +9,7 @@ export const SSR_DATA_ELEMENT_ID = "__DONE_WHEN_SSR_DATA__";
 export const OWNER_TOKEN_HEADER = "x-donewhen-owner-token";
 export const OWNER_TOKEN_COOKIE = "done_when_owner_token";
 export const DEFAULT_API_TIMEOUT_MS = 2000;
-const DEFAULT_PROXY_IDLE_TIMEOUT_MS = 30_000;
+export const DEFAULT_API_PROXY_IDLE_TIMEOUT_MS = 30_000;
 export const DEFAULT_CANONICAL_ORIGIN = "https://done-when.custd.dev";
 
 const EMPTY_ROOT = '<div id="root"></div>';
@@ -358,11 +358,12 @@ function proxyApiRequest(req, res, apiOriginUrl, idleTimeoutMs) {
     },
   );
 
+  // An idle limit, not a total one: a slow but moving download still finishes.
   upstreamReq.setTimeout(idleTimeoutMs, () => {
-    upstreamReq.destroy(new Error("API upstream sent nothing in time"));
+    upstreamReq.destroy(new Error(`API upstream sent nothing for ${idleTimeoutMs}ms`));
   });
   res.on("close", () => {
-    upstreamReq.destroy();
+    if (!res.writableFinished) upstreamReq.destroy();
   });
   upstreamReq.on("error", (err) => {
     if (res.destroyed) return;
@@ -428,7 +429,8 @@ export function createSsrServer({
   entryServerPath,
   renderApp,
   apiTimeoutMs = DEFAULT_API_TIMEOUT_MS,
-  proxyIdleTimeoutMs = DEFAULT_PROXY_IDLE_TIMEOUT_MS,
+  apiProxyIdleTimeoutMs,
+  proxyIdleTimeoutMs,
   canonicalOrigin = process.env.CANONICAL_ORIGIN ?? DEFAULT_CANONICAL_ORIGIN,
 } = {}) {
   const resolvedDistDir = resolve(distDir);
@@ -490,7 +492,12 @@ export function createSsrServer({
       }
 
       if (parsedUrl.pathname === "/api/v1" || parsedUrl.pathname.startsWith("/api/v1/")) {
-        proxyApiRequest(req, res, apiOriginUrl, proxyIdleTimeoutMs);
+        proxyApiRequest(
+          req,
+          res,
+          apiOriginUrl,
+          apiProxyIdleTimeoutMs ?? proxyIdleTimeoutMs ?? DEFAULT_API_PROXY_IDLE_TIMEOUT_MS,
+        );
         return;
       }
 

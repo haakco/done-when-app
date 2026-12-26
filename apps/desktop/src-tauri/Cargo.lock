@@ -732,8 +732,8 @@ dependencies = [
 
 [[package]]
 name = "custd-sdk"
-version = "3.202.0"
-source = "git+https://github.com/haakco/custd-sdk?tag=v3.202.0#c83c30b08909bb3e0f5198c22e14cbcc857f05b7"
+version = "3.203.0"
+source = "git+https://github.com/haakco/custd-sdk?tag=v3.203.0#ae34a190f70732e6b00bdf4017949053d4b864a4"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -983,7 +983,6 @@ name = "done-when-desktop"
 version = "0.1.0"
 dependencies = [
  "done-when-client",
- "done-when-core",
  "done-when-desktop-logic",
  "serde",
  "serde_json",
@@ -995,7 +994,6 @@ dependencies = [
 name = "done-when-desktop-logic"
 version = "0.1.0"
 dependencies = [
- "done-when-core",
  "serde",
  "serde_json",
  "thiserror 2.0.24",

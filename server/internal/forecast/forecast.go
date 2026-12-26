@@ -72,7 +72,7 @@ const (
 	// MaxHorizonDays bounds forward arrival search (10 years).
 	MaxHorizonDays = 3650
 	// MaxAbsValue bounds numeric observations and targets to prevent floating-point overflow.
-	MaxAbsValue = 1e12
+	MaxAbsValue = 1e15
 
 	daysPerWeek            = 7
 	secondsPerDay          = 86400
@@ -98,7 +98,7 @@ var (
 	ErrInvalidDirection   = errors.New("forecast: invalid target direction")
 	ErrInvalidSimulations = errors.New("forecast: simulations must be between 1 and 10000")
 	ErrNonFiniteValue     = errors.New("forecast: values must be finite numbers")
-	ErrValueOutOfRange    = errors.New("forecast: values must be within [-1e12, 1e12]")
+	ErrValueOutOfRange    = errors.New("forecast: values must be within [-1e15, 1e15]")
 	ErrInvalidDateRange   = errors.New("forecast: dates must be between 1970-01-01 and 2100-01-01")
 )
 

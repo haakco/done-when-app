@@ -354,6 +354,18 @@ func (s *Store) DeleteRun(ctx context.Context, owner model.Owner, runID string, 
 }
 
 func lockOpenRun(ctx context.Context, tx pgx.Tx, owner model.Owner, runID string) (int64, error) {
+	changeSeq, completedAt, err := lockRun(ctx, tx, owner, runID)
+	if err != nil {
+		return 0, err
+	}
+	if completedAt != nil {
+		return 0, model.ErrRunFinished
+	}
+	return changeSeq, nil
+}
+
+// lockRun locks an open or finished run and returns its change sequence and finish time.
+func lockRun(ctx context.Context, tx pgx.Tx, owner model.Owner, runID string) (int64, *time.Time, error) {
 	var changeSeq int64
 	var completedAt *time.Time
 	err := tx.QueryRow(ctx, `
@@ -364,15 +376,12 @@ func lockOpenRun(ctx context.Context, tx pgx.Tx, owner model.Owner, runID string
 		runID, owner.Kind, owner.ID,
 	).Scan(&changeSeq, &completedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, model.ErrNotFound
+		return 0, nil, model.ErrNotFound
 	}
 	if err != nil {
-		return 0, fmt.Errorf("store: lock run: %w", err)
+		return 0, nil, fmt.Errorf("store: lock run: %w", err)
 	}
-	if completedAt != nil {
-		return 0, model.ErrRunFinished
-	}
-	return changeSeq, nil
+	return changeSeq, completedAt, nil
 }
 
 func scanRun(row pgx.Row) (model.MeetingRun, error) {

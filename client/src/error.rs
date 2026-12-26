@@ -22,12 +22,23 @@ pub enum ClientError {
     #[error("run is already finished: {0}")]
     RunFinished(String),
 
-    /// The server holds something else, returned in `current` when it said what.
+    #[error("conflict: {0}")]
+    Conflict(String),
+
+    /// The server holds a different version of the meeting type than this save expected.
     #[error("conflict: {message}")]
-    Conflict {
+    MeetingTypeConflict {
         message: String,
-        current: Option<Box<CurrentRow>>,
+        current: Box<MeetingType>,
     },
+
+    /// The server holds a newer note than the one this save was based on.
+    #[error("the note changed on the server since it was last synced")]
+    NoteConflict(Box<RunNote>),
+
+    /// The server holds a newer roll call than the one this save was based on.
+    #[error("the roll call changed on the server since it was last synced")]
+    RollCallConflict(Box<RunRollCall>),
 
     #[error("not found: {0}")]
     NotFound(String),
@@ -35,10 +46,19 @@ pub enum ClientError {
     #[error("unauthorized: {0}")]
     Unauthorized(String),
 
-    /// A credential is stored but cannot be used. Never raised for "nobody is signed in".
-    #[error("your sign-in cannot be used, sign in again: {0}")]
+    /// This client is signed in, but its credential cannot be used right now.
+    #[error("sign-in problem: {0}")]
     SignIn(String),
 
+    /// A different account is signed in than the one this client was opened for.
+    #[error(
+        "the signed-in account changed while this was open; nothing was sent. Close it and start again"
+    )]
+    AccountChanged,
+
+    /// Signing out would throw away changes that have not reached the server.
+    #[error("{0} change(s) made here have not reached the server yet")]
+    UnsentWork(usize),
     #[error("local storage error: {0}")]
     Storage(#[from] rusqlite::Error),
 
@@ -53,14 +73,6 @@ pub enum ClientError {
 
     #[error("custd sdk error: {0}")]
     Sdk(custd_sdk::Error),
-}
-
-/// The server's own row, sent with a 409 answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CurrentRow {
-    MeetingType(MeetingType),
-    Note(RunNote),
-    RollCall(RunRollCall),
 }
 
 impl ClientError {
@@ -79,7 +91,11 @@ impl ClientError {
             Self::Http { status, .. } => Some(*status),
             Self::Unauthorized(_) => Some(401),
             Self::NotFound(_) => Some(404),
-            Self::Conflict { .. } | Self::RunFinished(_) => Some(409),
+            Self::Conflict(_)
+            | Self::MeetingTypeConflict { .. }
+            | Self::RunFinished(_)
+            | Self::NoteConflict(_)
+            | Self::RollCallConflict(_) => Some(409),
             Self::Sdk(custd_sdk::Error::Api(error)) => Some(error.status),
             _ => None,
         }

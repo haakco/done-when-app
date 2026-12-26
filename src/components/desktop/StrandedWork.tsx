@@ -28,9 +28,9 @@ export function StrandedWork({
 
   useEffect(() => {
     let current = true;
-    bridge.getStrandedWork?.().then(
+    bridge.getUnassignedWork().then(
       (found) => {
-        if (current) setCount(found);
+        if (current) setCount(found.canAssign ? found.unsent : 0);
       },
       (error: unknown) => {
         if (current) setStatus({ text: messageOf(error), failed: true });
@@ -45,7 +45,7 @@ export function StrandedWork({
     setBusy(true);
     setStatus(null);
     try {
-      await bridge.adoptStrandedWork?.();
+      await bridge.claimUnassignedWork();
       setCount(0);
       setAsking(false);
       const result = await syncAccount(bridge, info);
