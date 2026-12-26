@@ -133,7 +133,7 @@ func (s *Service) ResolveAccess(ctx context.Context, linkToken string, account *
 		return AccessContext{}, err
 	}
 	if item.OwnerPrincipalID == nil || *item.OwnerPrincipalID != account.PrincipalID {
-		return AccessContext{}, newProblem(403, CodeLinkRefused, "Access refused", "You do not own this item.")
+		return s.resolveOwnedContainerAccess(ctx, account, item, requireWrite, now)
 	}
 	return AccessContext{
 		ItemID:      item.ID,
@@ -147,19 +147,44 @@ func (s *Service) ResolveAccess(ctx context.Context, linkToken string, account *
 	}, nil
 }
 
+// resolveOwnedContainerAccess lets an account read someone else's item that is on its own dashboard or plan.
+func (s *Service) resolveOwnedContainerAccess(ctx context.Context, account *AccountIdentity, item ItemRecord, requireWrite bool, now time.Time) (AccessContext, error) {
+	refused := newProblem(403, CodeLinkRefused, "Access refused", "You do not own this item.")
+	if requireWrite {
+		return AccessContext{}, refused
+	}
+	target, err := s.store.ItemThroughContainer(ctx, nil, &account.PrincipalID, item.UUID, now)
+	if isNotFoundProblem(err) {
+		return AccessContext{}, refused
+	}
+	if err != nil {
+		return AccessContext{}, err
+	}
+	return AccessContext{
+		ItemID:      target.ID,
+		ItemUUID:    target.UUID,
+		Kind:        target.Kind,
+		Role:        RoleShare,
+		Ownership:   ownershipFor(target.OwnerPrincipalID, account),
+		OwnerUserID: target.OwnerPrincipalID,
+		Account:     account,
+		IsReadOnly:  true,
+	}, nil
+}
+
 func (s *Service) resolveLinkAccess(ctx context.Context, link LinkRecord, item ItemRecord, account *AccountIdentity, itemQueryUUID string, requireWrite bool, now time.Time) (AccessContext, error) {
 	target := item
 	role := link.LinkRole
 	if itemQueryUUID != "" && itemQueryUUID != item.UUID {
-		if item.Kind != KindLinkCollection {
+		if item.Kind != KindLinkCollection && item.Kind != KindPlan {
 			return AccessContext{}, newProblem(403, CodeLinkRefused, "Wrong item", "This link does not open the requested item.")
 		}
-		child, err := s.store.CollectionContainsItem(ctx, item.ID, itemQueryUUID, now)
+		child, err := s.store.ItemThroughContainer(ctx, &item.ID, nil, itemQueryUUID, now)
 		if err != nil {
 			return AccessContext{}, err
 		}
 		if requireWrite {
-			return AccessContext{}, newProblem(403, CodeReadOnlyLink, "Read-only access", "A dashboard link cannot modify a member item.")
+			return AccessContext{}, newProblem(403, CodeReadOnlyLink, "Read-only access", "A dashboard or plan link cannot change the items in it.")
 		}
 		target = child
 		role = RoleShare

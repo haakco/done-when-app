@@ -605,28 +605,44 @@ func (s *Store) ListCollectionEntries(ctx context.Context, collectionItemID int6
 	return out, rows.Err()
 }
 
-// CollectionContainsItem checks whether itemUUID is a live entry of collectionItemID.
-func (s *Store) CollectionContainsItem(ctx context.Context, collectionItemID int64, itemUUID string, now time.Time) (ItemRecord, error) {
+// ItemThroughContainer returns a live item that a dashboard or plan includes, so its readers can open it.
+// containerItemID names one container; ownerPrincipalID instead means any container that account owns.
+// A plan part added without a link stays readable only while the plan's owner also owns the part.
+func (s *Store) ItemThroughContainer(ctx context.Context, containerItemID *int64, ownerPrincipalID *string, itemUUID string, now time.Time) (ItemRecord, error) {
 	if err := validateUUID(itemUUID, "item"); err != nil {
 		return ItemRecord{}, err
 	}
 	var rec ItemRecord
 	err := s.pool.QueryRow(ctx, `
 		SELECT i.id, i.uuid::text, i.kind, i.owner_principal_id, i.name, i.revision, i.idle_expiry_seconds, i.created_at, i.updated_at, i.expires_at
-		FROM dw_link_collection_entries e
-		JOIN dw_item_links l ON l.id = e.link_id
-		JOIN dw_items i ON i.id = l.item_id
-		WHERE e.collection_item_id = $1 AND i.uuid = $2::uuid AND i.expires_at > $3
-		LIMIT 1
-	`, collectionItemID, itemUUID, now).Scan(
+		FROM dw_items i
+		WHERE i.uuid = $1::uuid AND i.expires_at > $2 AND (
+			EXISTS (
+				SELECT 1
+				FROM dw_link_collection_entries e
+				JOIN dw_item_links l ON l.id = e.link_id
+				JOIN dw_items c ON c.id = e.collection_item_id
+				WHERE l.item_id = i.id AND c.expires_at > $2
+					AND (c.id = $3::bigint OR c.owner_principal_id = $4::text)
+			) OR EXISTS (
+				SELECT 1
+				FROM dw_plan_parts p
+				JOIN dw_items c ON c.id = p.item_id
+				LEFT JOIN dw_item_links l ON l.id = p.part_link_id
+				WHERE p.part_item_uuid = i.uuid AND c.expires_at > $2
+					AND (c.id = $3::bigint OR c.owner_principal_id = $4::text)
+					AND (l.item_id = i.id OR NULLIF(i.owner_principal_id, '') = c.owner_principal_id)
+			)
+		)
+	`, itemUUID, now, containerItemID, ownerPrincipalID).Scan(
 		&rec.ID, &rec.UUID, &rec.Kind, &rec.OwnerPrincipalID, &rec.Name,
 		&rec.Revision, &rec.IdleExpirySeconds, &rec.CreatedAt, &rec.UpdatedAt, &rec.ExpiresAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ItemRecord{}, newProblem(404, CodeNotFound, "Not found", "Item is not in this dashboard or has expired.")
+		return ItemRecord{}, newProblem(404, CodeNotFound, "Not found", "Item is not part of this dashboard or plan, or has expired.")
 	}
 	if err != nil {
-		return ItemRecord{}, fmt.Errorf("check collection membership: %w", err)
+		return ItemRecord{}, fmt.Errorf("find item through its container: %w", err)
 	}
 	return rec, nil
 }

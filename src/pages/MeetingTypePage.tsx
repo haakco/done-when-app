@@ -149,8 +149,9 @@ function MeetingTypePageContent({
 }) {
   const { typeId } = useParams<{ typeId: string }>();
   const navigate = useNavigate();
-  const typeQuery = useMeetingType(client, typeId);
   const { saveType, deleteType, createRun } = useMeetingMutations(client);
+  const isDeleted = deleteType.isPending || deleteType.isSuccess;
+  const typeQuery = useMeetingType(client, typeId, !isDeleted);
 
   const [baseType, setBaseType] = useState<{
     readonly id: string;

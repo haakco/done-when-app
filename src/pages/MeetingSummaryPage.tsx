@@ -131,8 +131,9 @@ function MeetingSummaryPageContent({
     if (providedDesktopBridge !== undefined) return providedDesktopBridge;
     return isTauriDesktop() ? createDesktopBridge() : null;
   }, [providedDesktopBridge]);
-  const runQuery = useMeetingRun(client, runId);
   const { createShareLink, deleteRun } = useMeetingMutations(client);
+  const isDeleted = deleteRun.isPending || deleteRun.isSuccess;
+  const runQuery = useMeetingRun(client, runId, !isDeleted);
 
   const [shareUrl, setShareUrl] = useState<string | null>(null);
   const [shareError, setShareError] = useState<string | null>(null);
