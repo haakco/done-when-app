@@ -108,9 +108,16 @@ func insertModelVersionTx(
 
 // modelLinkSource says where a new version takes the links of its bound quantities from.
 type modelLinkSource struct {
-	inheritFrom int64    // version whose links are kept for sources that are still bound; 0 for none
-	tokens      []string // links given with this version, which win over inherited ones
-	access      *AccessContext
+	inheritFrom int64          // version whose links are kept for sources that are still bound; 0 for none
+	tokens      []string       // links given with this version, which win over inherited ones
+	access      *AccessContext // nil while the caller creates the model, which makes them its owner
+}
+
+// modelSourceGrant records why a model may read a bound source: through a link, or because the model's owner owned
+// the source and bound it. Neither is set once the link is revoked.
+type modelSourceGrant struct {
+	LinkID       *int64
+	BoundByOwner bool
 }
 
 func insertBindingsFromQuantitiesTx(
@@ -125,15 +132,16 @@ func insertBindingsFromQuantitiesTx(
 	if err != nil {
 		return err
 	}
+	savedByOwner := links.access == nil || links.access.callerOwnsItem()
 	for _, q := range parsed {
 		if q.Kind != modelcalc.KindInput || q.Input == nil || q.Input.Shape != modelcalc.ShapeBound || q.Input.Source == nil {
 			continue
 		}
 		source := strings.ToLower(q.Input.Source.ProjectUUID)
-		linkID, known := inherited[source]
+		grant, known := inherited[source]
 		if given[source] != 0 {
 			id := given[source]
-			linkID, known = &id, true
+			grant, known = modelSourceGrant{LinkID: &id}, true
 		}
 		if !known && links.access != nil {
 			if err := refuseOwnersOtherItemTx(ctx, tx, *links.access, source); err != nil {
@@ -143,10 +151,18 @@ func insertBindingsFromQuantitiesTx(
 		_, err := tx.Exec(ctx, `
 			INSERT INTO dw_uncertainty_model_input_bindings (
 				uuid, item_id, model_id, version_id, quantity_name, source_kind,
-				source_project_uuid, source_field, source_link_id, created_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7::uuid, $8, $9, $10)
+				source_project_uuid, source_field, source_link_id, created_at, bound_by_owner
+			) VALUES ($1, $2, $3, $4, $5, $6, $7::uuid, $8, $9, $10,
+				$9::bigint IS NULL AND ($11 OR ($12 AND EXISTS (
+					SELECT 1 FROM dw_items model
+					JOIN dw_items i ON i.owner_principal_id = model.owner_principal_id
+					LEFT JOIN dw_measurement_projects mp ON mp.item_id = i.id
+					LEFT JOIN dw_uncertainty_models um ON um.item_id = i.id
+					WHERE model.id = $2 AND $7::uuid IN (i.uuid, mp.uuid, um.uuid)
+				))))
 			ON CONFLICT (version_id, quantity_name) DO NOTHING
-		`, uuid.NewString(), itemID, modelID, versionID, q.Name, string(q.Input.Source.Kind), source, string(q.Input.Source.Field), linkID, now)
+		`, uuid.NewString(), itemID, modelID, versionID, q.Name, string(q.Input.Source.Kind), source, string(q.Input.Source.Field), grant.LinkID, now,
+			grant.BoundByOwner && links.access != nil, savedByOwner)
 		if err != nil {
 			return fmt.Errorf("insert model input binding: %w", err)
 		}
@@ -154,26 +170,26 @@ func insertBindingsFromQuantitiesTx(
 	return nil
 }
 
-// loadSourceLinksTx returns the link of every source bound in versionID. A source without a link maps to nil.
-func loadSourceLinksTx(ctx context.Context, tx pgx.Tx, versionID int64) (map[string]*int64, error) {
+// loadSourceLinksTx returns the grant of every source bound in versionID, preferring a link when it has several.
+func loadSourceLinksTx(ctx context.Context, tx pgx.Tx, versionID int64) (map[string]modelSourceGrant, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT source_project_uuid::text, source_link_id
+		SELECT source_project_uuid::text, source_link_id, bound_by_owner
 		FROM dw_uncertainty_model_input_bindings
 		WHERE version_id = $1
-		ORDER BY source_link_id NULLS FIRST
+		ORDER BY source_link_id NULLS FIRST, bound_by_owner
 	`, versionID)
 	if err != nil {
 		return nil, fmt.Errorf("load previous model links: %w", err)
 	}
 	defer rows.Close()
-	out := make(map[string]*int64)
+	out := make(map[string]modelSourceGrant)
 	for rows.Next() {
 		var source string
-		var linkID *int64
-		if err := rows.Scan(&source, &linkID); err != nil {
+		var grant modelSourceGrant
+		if err := rows.Scan(&source, &grant.LinkID, &grant.BoundByOwner); err != nil {
 			return nil, fmt.Errorf("scan previous model link: %w", err)
 		}
-		out[source] = linkID
+		out[source] = grant
 	}
 	return out, rows.Err()
 }
@@ -216,7 +232,7 @@ func resolveSourceTokensTx(ctx context.Context, tx pgx.Tx, tokens []string, now 
 // refuseOwnersOtherItemTx stops the holder of a model's link from binding other items of the model's owner,
 // which runs of the model could then read.
 func refuseOwnersOtherItemTx(ctx context.Context, tx pgx.Tx, access AccessContext, source string) error {
-	if access.OwnerUserID == nil || (access.Account != nil && access.Account.PrincipalID == *access.OwnerUserID) {
+	if access.OwnerUserID == nil || access.callerOwnsItem() {
 		return nil
 	}
 	var owned bool
@@ -461,7 +477,7 @@ func (s *Store) resolveModelBoundInputs(
 	if err != nil {
 		return nil, err
 	}
-	storedLinks, err := s.loadVersionBindingLinks(ctx, versionID)
+	grants, err := s.loadVersionBindingGrants(ctx, versionID)
 	if err != nil {
 		return nil, err
 	}
@@ -474,7 +490,7 @@ func (s *Store) resolveModelBoundInputs(
 		if overriddenNonBound[q.Name] {
 			continue
 		}
-		resolved, err := s.resolveSingleBoundInput(ctx, access, modelItemID, q.Name, *q.Input.Source, storedLinks[q.Name], cycleState, now)
+		resolved, err := s.resolveSingleBoundInput(ctx, access, modelItemID, q.Name, *q.Input.Source, grants[q.Name], cycleState, now)
 		if err != nil {
 			return nil, err
 		}
@@ -531,24 +547,43 @@ func collectOverriddenNonBound(overrides []ModelInputOverrideDTO) (map[string]bo
 	return out, nil
 }
 
-func (s *Store) loadVersionBindingLinks(ctx context.Context, versionID int64) (map[string]*int64, error) {
+// storedSourceGrant is a grant with the item that its link opens today.
+type storedSourceGrant struct {
+	modelSourceGrant
+	linkItemID *int64
+}
+
+// opens reports whether the caller may read target through the model. Holding the model's link never borrows the
+// model owner's access, unless the owner bound the source by owning it.
+func (g storedSourceGrant) opens(access AccessContext, target ItemRecord) bool {
+	if accountOwns(access.Account, target) {
+		return true
+	}
+	if g.LinkID != nil {
+		return g.linkItemID != nil && *g.linkItemID == target.ID
+	}
+	return g.BoundByOwner && ownedBy(&target, access.OwnerUserID)
+}
+
+func (s *Store) loadVersionBindingGrants(ctx context.Context, versionID int64) (map[string]storedSourceGrant, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT quantity_name, source_link_id
-		FROM dw_uncertainty_model_input_bindings
-		WHERE version_id = $1
+		SELECT b.quantity_name, b.source_link_id, b.bound_by_owner, l.item_id
+		FROM dw_uncertainty_model_input_bindings b
+		LEFT JOIN dw_item_links l ON l.id = b.source_link_id
+		WHERE b.version_id = $1
 	`, versionID)
 	if err != nil {
 		return nil, fmt.Errorf("load model binding links: %w", err)
 	}
 	defer rows.Close()
-	out := make(map[string]*int64)
+	out := make(map[string]storedSourceGrant)
 	for rows.Next() {
 		var name string
-		var linkID *int64
-		if err := rows.Scan(&name, &linkID); err != nil {
-			return nil, err
+		var grant storedSourceGrant
+		if err := rows.Scan(&name, &grant.LinkID, &grant.BoundByOwner, &grant.linkItemID); err != nil {
+			return nil, fmt.Errorf("scan model binding link: %w", err)
 		}
-		out[name] = linkID
+		out[name] = grant
 	}
 	return out, rows.Err()
 }
@@ -559,7 +594,7 @@ func (s *Store) resolveSingleBoundInput(
 	modelItemID int64,
 	quantityName string,
 	src modelcalc.InputSource,
-	storedLinkID *int64,
+	grant storedSourceGrant,
 	cycleState map[int64]uint8,
 	now time.Time,
 ) (BoundInputDTO, error) {
@@ -570,8 +605,9 @@ func (s *Store) resolveSingleBoundInput(
 	if err != nil {
 		return BoundInputDTO{}, err
 	}
-	if err := s.verifyLinkedItemAccess(ctx, access, target, storedLinkID); err != nil {
-		return BoundInputDTO{}, err
+	if !grant.opens(access, target) {
+		return BoundInputDTO{}, newProblem(403, CodeLinkRefused, "Input link refused", fmt.Sprintf(
+			"Input %q can no longer read its linked item, because its link was revoked or never given. Save the model with a new link to that item.", quantityName))
 	}
 	dtoSrc := ModelInputSourceDTO{
 		Kind:        string(src.Kind),

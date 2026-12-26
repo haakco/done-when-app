@@ -214,8 +214,13 @@ type AccessContext struct {
 	OwnerUserID *string
 	Account     *AccountIdentity
 	IsReadOnly  bool
-	// ViaPlan marks a part opened through its plan's link, which must never hand out tokens for other items.
+	// ViaPlan marks a part opened through its plan, which must never hand out tokens for other items.
 	ViaPlan bool
+}
+
+// callerOwnsItem reports whether the signed-in caller owns the item, whatever link they also hold.
+func (a AccessContext) callerOwnsItem() bool {
+	return a.Account != nil && a.OwnerUserID != nil && *a.OwnerUserID != "" && a.Account.PrincipalID == *a.OwnerUserID
 }
 
 // ItemDTO mirrors AppItem.

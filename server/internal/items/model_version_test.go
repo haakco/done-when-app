@@ -3,6 +3,7 @@ package items_test
 import (
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/haakco/done-when-app/server/internal/items"
@@ -113,4 +114,46 @@ func TestModelRenameChangesModelName(t *testing.T) {
 	if read.UncertaintyModel.Name != "After" {
 		t.Fatalf("model name = %q, want After", read.UncertaintyModel.Name)
 	}
+}
+
+func TestModelRunUsesOnlyRecordedAuthority(t *testing.T) {
+	env := setupRealEnv(t)
+	source := forecastCounter(t, env, "Source", "acct-a")
+	quantities := []any{boundQuantity("input", source)}
+	model := createModel(t, env, "Model", "acct-a")
+	holder, owner := bearer(model.OwnerToken, ""), bearer(model.OwnerToken, "acct-a")
+
+	saveVersion(t, env, owner, map[string]any{"quantities": quantities, "counterLinks": []string{source.OwnerToken}}, http.StatusCreated)
+	runModel(t, env, holder, http.StatusCreated)
+	revokeOwnerLink(t, env, source, "acct-a")
+	refused := mustDo(t, env, http.MethodPost, "/api/v1/app/models/runs", items.ModelRunRequest{Seed: 1, SampleCount: 50}, holder, http.StatusForbidden)
+	if problem := decode[items.ProblemError](t, refused); problem.Code != items.CodeLinkRefused || !strings.Contains(problem.Detail, `"input"`) {
+		t.Fatalf("refusal must name the input, got %+v", problem)
+	}
+	// Saving again gives a link holder nothing back, while the owner still reads their own item.
+	saveVersion(t, env, holder, map[string]any{"quantities": quantities}, http.StatusCreated)
+	runModel(t, env, holder, http.StatusForbidden)
+	runModel(t, env, owner, http.StatusCreated)
+	// The owner binding it by ownership opens it to link holders again.
+	saveVersion(t, env, owner, map[string]any{"quantities": quantities}, http.StatusCreated)
+	runModel(t, env, holder, http.StatusCreated)
+}
+
+func TestClaimedModelDoesNotOpenItsNewOwnersItems(t *testing.T) {
+	env := setupRealEnv(t)
+	private := forecastCounter(t, env, "Private", "acct-a")
+	model := createModel(t, env, "Trap", "")
+	holder := bearer(model.OwnerToken, "")
+	saveVersion(t, env, holder, map[string]any{"quantities": []any{boundQuantity("secret", private)}}, http.StatusCreated)
+	mustDo(t, env, http.MethodPost, "/api/v1/app/item/claim", nil, bearer(model.OwnerToken, "acct-a"), http.StatusOK)
+	runModel(t, env, holder, http.StatusForbidden)
+}
+
+func TestCreatedModelKeepsItsOwnersAuthority(t *testing.T) {
+	env := setupRealEnv(t)
+	source := forecastCounter(t, env, "Source", "acct-a")
+	created := decode[items.ItemCreatedDTO](t, mustDo(t, env, http.MethodPost, "/api/v1/app/items", map[string]any{
+		"kind": "uncertainty_model", "uncertaintyModel": map[string]any{"name": "M", "quantities": []any{boundQuantity("input", source)}},
+	}, bearer("", "acct-a"), http.StatusCreated))
+	runModel(t, env, bearer(created.OwnerToken, ""), http.StatusCreated)
 }

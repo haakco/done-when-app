@@ -404,20 +404,6 @@ func accountOwns(account *AccountIdentity, target ItemRecord) bool {
 	return account != nil && ownedBy(&target, &account.PrincipalID)
 }
 
-func (s *Store) verifyLinkedItemAccess(ctx context.Context, access AccessContext, target ItemRecord, storedLinkID *int64) error {
-	if accountOwns(access.Account, target) || ownedBy(&target, access.OwnerUserID) {
-		return nil
-	}
-	if storedLinkID != nil {
-		var linkedItemID int64
-		err := s.pool.QueryRow(ctx, `SELECT item_id FROM dw_item_links WHERE id = $1`, *storedLinkID).Scan(&linkedItemID)
-		if err == nil && linkedItemID == target.ID {
-			return nil
-		}
-	}
-	return newProblem(403, CodeLinkRefused, "Access refused", "You do not have access to a linked item.")
-}
-
 func lockAndCheckPlanRevTx(ctx context.Context, tx pgx.Tx, itemID, expectedRev int64) (int64, error) {
 	var planID, currentRev int64
 	err := tx.QueryRow(ctx, `SELECT id, revision FROM dw_plans WHERE item_id = $1 FOR UPDATE`, itemID).Scan(&planID, &currentRev)
