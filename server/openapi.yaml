@@ -299,6 +299,8 @@ paths:
                 $ref: "#/components/schemas/AppendEventsResponse"
         "409":
           $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/LimitReached"
   /api/v1/meeting-runs/{id}/notes/{noteId}:
     put:
       summary: Save a note at the stored revision plus one
@@ -337,6 +339,8 @@ paths:
                 oneOf:
                   - $ref: "#/components/schemas/NoteConflictResponse"
                   - $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          $ref: "#/components/responses/LimitReached"
   /api/v1/meeting-runs/{id}/roll-call:
     put:
       summary: Save roll call at the stored revision plus one
@@ -921,7 +925,7 @@ paths:
         "422":
           description: The item already keeps the maximum of 1000 estimates
           content:
-            application/problem+json:
+            application/json:
               schema:
                 $ref: "#/components/schemas/AppProblemResponse"
   /api/v1/app/item/complete:
@@ -1638,6 +1642,14 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
     NotFound:
       description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    LimitReached:
+      description: >-
+        `limit_reached`: the run already keeps the maximum of 10000 events or 1000 notes. Retries of stored events
+        and edits of stored notes still succeed.
       content:
         application/json:
           schema:

@@ -211,6 +211,8 @@ func (s *Server) writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, "forbidden", err.Error())
 	case errors.Is(err, model.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
+	case errors.Is(err, model.ErrLimitReached):
+		writeError(w, http.StatusUnprocessableEntity, "limit_reached", err.Error())
 	case errors.Is(err, model.ErrRunFinished):
 		writeError(w, http.StatusConflict, "run_finished", err.Error())
 	case errors.Is(err, model.ErrConflict):

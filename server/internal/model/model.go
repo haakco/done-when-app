@@ -2,6 +2,9 @@ package model
 
 import "time"
 
+// MaxIDLength is the longest ID in bytes that requests may use.
+const MaxIDLength = 256
+
 // OwnerKind enumerates valid owner scopes for meeting records.
 const (
 	OwnerKindAccount = "account"

@@ -4,9 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,6 +14,9 @@ import (
 	"github.com/haakco/done-when-app/server/internal/model"
 	"github.com/haakco/done-when-app/server/internal/service"
 )
+
+// libraryRunColumns matches runColumns without the template text, which can be 512 KB a run.
+const libraryRunColumns = `id, template_id, template_hash, '' AS resolved_template_yaml, started_at, duration_minutes, active_path, completed_at, change_seq, finish_summary, created_at, updated_at`
 
 // LoadLibraryData fetches latest_run_id, current run, and bounded pages of meeting types and runs scoped strictly to owner.
 func (s *Store) LoadLibraryData(ctx context.Context, owner model.Owner, page model.PageParams) (service.LibraryData, error) {
@@ -81,7 +84,7 @@ func (s *Store) loadOwnerRunByID(ctx context.Context, owner model.Owner, runID s
 
 func (s *Store) loadPagedOwnerTypes(ctx context.Context, owner model.Owner, limit, offset int) ([]model.MeetingType, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, title, yaml_content, content_hash, version, created_at, updated_at, deleted_at
+		SELECT id, title, content_hash, version, created_at, updated_at, deleted_at
 		FROM meeting_types mt
 		WHERE mt.owner_kind = $1 AND mt.owner_id = $2
 		  AND (
@@ -105,7 +108,7 @@ func (s *Store) loadPagedOwnerTypes(ctx context.Context, owner model.Owner, limi
 	out := []model.MeetingType{}
 	for rows.Next() {
 		var mt model.MeetingType
-		if err := rows.Scan(&mt.ID, &mt.Title, &mt.YAMLContent, &mt.ContentHash, &mt.Version, &mt.CreatedAt, &mt.UpdatedAt, &mt.DeletedAt); err != nil {
+		if err := rows.Scan(&mt.ID, &mt.Title, &mt.ContentHash, &mt.Version, &mt.CreatedAt, &mt.UpdatedAt, &mt.DeletedAt); err != nil {
 			return nil, fmt.Errorf("store: scan library meeting type: %w", err)
 		}
 		out = append(out, mt)
@@ -115,14 +118,14 @@ func (s *Store) loadPagedOwnerTypes(ctx context.Context, owner model.Owner, limi
 
 func (s *Store) loadPagedOwnerRuns(ctx context.Context, owner model.Owner, completed bool, limit, offset int) ([]model.MeetingRun, error) {
 	query := `
-		SELECT ` + runColumns + `
+		SELECT ` + libraryRunColumns + `
 		FROM meeting_runs
 		WHERE owner_kind = $1 AND owner_id = $2 AND completed_at IS NULL
 		ORDER BY started_at DESC, id ASC
 		LIMIT $3 OFFSET $4`
 	if completed {
 		query = `
-			SELECT ` + runColumns + `
+			SELECT ` + libraryRunColumns + `
 			FROM meeting_runs
 			WHERE owner_kind = $1 AND owner_id = $2 AND completed_at IS NOT NULL
 			ORDER BY completed_at DESC, started_at DESC, id ASC
@@ -136,21 +139,9 @@ func (s *Store) loadPagedOwnerRuns(ctx context.Context, owner model.Owner, compl
 
 	out := []model.MeetingRun{}
 	for rows.Next() {
-		var run model.MeetingRun
-		var rawSummary []byte
-		if err := rows.Scan(
-			&run.ID, &run.TemplateID, &run.TemplateHash, &run.ResolvedTemplateYAML,
-			&run.StartedAt, &run.DurationMinutes, &run.ActivePath, &run.CompletedAt,
-			&run.ChangeSeq, &rawSummary, &run.CreatedAt, &run.UpdatedAt,
-		); err != nil {
+		run, err := scanRun(rows)
+		if err != nil {
 			return nil, fmt.Errorf("store: scan library run: %w", err)
-		}
-		if len(rawSummary) > 0 {
-			var summary model.FinishSummary
-			if err := json.Unmarshal(rawSummary, &summary); err != nil {
-				return nil, fmt.Errorf("store: unmarshal library finish summary: %w", err)
-			}
-			run.FinishSummary = &summary
 		}
 		out = append(out, run)
 	}
@@ -307,7 +298,8 @@ func uniqueImportedTypeID(baseID string, existing map[string]struct{}) (string, 
 		if _, err := rand.Read(buf[:]); err != nil {
 			return "", fmt.Errorf("store: generate imported type suffix: %w", err)
 		}
-		candidate := baseID + "-imported-" + hex.EncodeToString(buf[:])
+		suffix := "-imported-" + hex.EncodeToString(buf[:])
+		candidate := strings.ToValidUTF8(baseID[:min(len(baseID), model.MaxIDLength-len(suffix))], "") + suffix
 		if _, taken := existing[candidate]; !taken {
 			return candidate, nil
 		}
