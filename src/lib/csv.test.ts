@@ -26,7 +26,7 @@ describe("parseMeasurementCsv", () => {
     expect(result.errors).toEqual([
       { line: 2, message: "“yesterday” is not a date" },
       { line: 3, message: "“lots” is not a number" },
-      { line: 4, message: "expected 2 columns, found 3" },
+      { line: 4, message: "expected 2 columns, found 3; put numbers such as \"1,200\" in quotes" },
       { line: 5, message: "“2026-13-01” is not a date" },
     ]);
   });

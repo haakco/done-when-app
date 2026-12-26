@@ -103,6 +103,25 @@ describe("Done When data over the Custd SDK", () => {
     expect(counter.latestValue).toBe(40);
   });
 
+  it("lists every measurement of a long counter, not only the first page", async () => {
+    const { data } = setUp();
+    const history = Array.from({ length: 1001 }, (_, minute) => ({
+      measuredAt: new Date(Date.UTC(2026, 10, 1, 0, minute)).toISOString(),
+      value: minute,
+    }));
+    const created = await data.createCounter({ ...DRAFT, targetValue: 5000, history }, FORECAST);
+    expect((await data.listMeasurements(created.ownerToken)).at(-1)?.value).toBe(1000);
+  });
+
+  it("refuses a model save over a newer version and says the edits are kept", async () => {
+    const { data } = setUp();
+    const quantities = [{ name: "estimate", kind: "input" as const, input: { shape: "point" as const, value: 10 } }];
+    const created = await data.createModel({ name: "M", description: "", expiresAfterSeconds: 604800, quantities });
+    await data.saveModelVersion(created.ownerToken, { quantities, expectedVersion: 1 });
+    const stale = await data.saveModelVersion(created.ownerToken, { quantities, expectedVersion: 1 }).catch((e: unknown) => e);
+    expect(explainError(stale)).toMatch(/changed somewhere else. Your edits are still here/);
+  });
+
   it("F61 & F69: deletes a single measurement and deletes an item with local cleanup", async () => {
     window.localStorage.clear();
     const { data, items } = setUp();
@@ -112,14 +131,14 @@ describe("Done When data over the Custd SDK", () => {
     }));
     const created = await data.createCounter({ ...DRAFT, history }, FORECAST);
     const listed = await data.listMeasurements(created.ownerToken);
-    expect(listed.rows).toHaveLength(3);
-    const middleUuid = listed.rows[1]?.observationUuid;
+    expect(listed).toHaveLength(3);
+    const middleUuid = listed[1]?.observationUuid;
     if (!middleUuid) throw new Error("expected observationUuid");
 
     await data.deleteMeasurement(created.ownerToken, middleUuid, FORECAST, 2);
     const afterDelete = await data.listMeasurements(created.ownerToken);
-    expect(afterDelete.rows).toHaveLength(2);
-    expect(afterDelete.rows.map((r) => r.value)).toEqual([10, 30]);
+    expect(afterDelete).toHaveLength(2);
+    expect(afterDelete.map((r) => r.value)).toEqual([10, 30]);
 
     expect(recentItems().some((entry) => entry.itemUuid === created.itemUuid)).toBe(true);
     await data.deleteItem(created.ownerToken, created.itemUuid);

@@ -1,15 +1,15 @@
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
-import { Link, useNavigate } from "react-router";
-import { CopyButton } from "../components/CopyButton";
+import { useNavigate } from "react-router";
 import { ExpiryField } from "../components/ExpiryField";
 import { Field } from "../components/Field";
 import { WriteError } from "../components/ItemStates";
+import { PartialCreateNotice } from "../components/PartialCreateNotice";
 import { WithData } from "../components/WithData";
 import type { DashboardDraft, DoneWhenData } from "../data";
 import { PartialCreateError } from "../data/source";
 import { DEFAULT_EXPIRY_SECONDS } from "../lib/expiry";
-import { absoluteUrl, ownerPath } from "../lib/links";
+import { ownerPath } from "../lib/links";
 
 export function NewDashboardPage() {
   return (
@@ -29,11 +29,6 @@ function DashboardForm({ data }: { data: DoneWhenData }) {
     mutationFn: (draft: DashboardDraft) => data.createDashboard(draft),
     onSuccess: (created) => navigate(ownerPath("dashboard", created.ownerToken)),
   });
-  const partialCreated =
-    create.error instanceof PartialCreateError ? create.error.created : null;
-  const savedOwnerPath = partialCreated
-    ? ownerPath(partialCreated.kind, partialCreated.ownerToken)
-    : null;
 
   function submitDraft(): void {
     create.mutate({
@@ -60,27 +55,19 @@ function DashboardForm({ data }: { data: DoneWhenData }) {
         </div>
       </details>
       <WriteError error={create.error} />
-      {savedOwnerPath ? (
-        <div className="notice notice--warn" role="status">
-          <p>Your dashboard was created and its owner link was saved on this device.</p>
-          <div className="button-row">
-            <Link className="button button--primary" to={savedOwnerPath}>
-              Open created dashboard
-            </Link>
-            <CopyButton text={absoluteUrl(savedOwnerPath)} label="Copy owner link" />
-          </div>
-        </div>
-      ) : null}
-      <div className="button-row">
-        <button type="submit" className="button button--primary button--big" disabled={create.isPending}>
-          {create.isPending ? "Creating…" : "Create dashboard"}
-        </button>
-        {create.isError && !savedOwnerPath ? (
-          <button type="button" className="button" disabled={create.isPending} onClick={submitDraft}>
-            Retry
+      <PartialCreateNotice error={create.error} />
+      {create.error instanceof PartialCreateError ? null : (
+        <div className="button-row">
+          <button type="submit" className="button button--primary button--big" disabled={create.isPending}>
+            {create.isPending ? "Creating…" : "Create dashboard"}
           </button>
-        ) : null}
-      </div>
+          {create.isError ? (
+            <button type="button" className="button" disabled={create.isPending} onClick={submitDraft}>
+              Retry
+            </button>
+          ) : null}
+        </div>
+      )}
     </form>
   );
 }

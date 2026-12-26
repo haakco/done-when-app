@@ -1,5 +1,5 @@
-import { APP_ITEM_ERROR_CODES, APP_ITEM_KINDS, APP_LINK_ROLES, AppItemError, type AppItemRead } from "@haakco/custd-sdk/browser";
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { APP_ITEM_ERROR_CODES, APP_ITEM_KINDS, APP_LINK_ROLES, AppItemError } from "@haakco/custd-sdk/browser";
+import { useEffect, useSyncExternalStore } from "react";
 import { useLocation, useNavigate, useParams } from "react-router";
 import { ItemFailed, Loading } from "../components/ItemStates";
 import { WithData } from "../components/WithData";
@@ -14,7 +14,6 @@ import { DashboardView } from "./DashboardView";
 import { ModelEmbed, ModelView } from "./ModelView";
 import { PlanView } from "./PlanView";
 import { ProjectView } from "./ProjectView";
-import type { ItemViewProps } from "./view-props";
 
 /** `/c/<share token>`, `/p/…`, `/m/…`, `/d/…`: the read-only page. */
 export function SharePage() {
@@ -49,62 +48,6 @@ export function OwnerPage() {
   const access = ownerAccessFromHash(hash);
   if (access === null) return <ItemFailed error={new AppItemError(404, APP_ITEM_ERROR_CODES.notFound)} what="item" />;
   return <WithData>{({ data }) => <ItemPage data={data} access={access} route="owner" />}</WithData>;
-}
-
-/**
- * Preserves unsaved plan edits in PlanView across background refetches by latching the
- * editor's read snapshot while the owner has unsaved edits, releasing it on save or reload.
- */
-export function GuardedPlanView(view: ItemViewProps) {
-  const [dirtySnapshot, setDirtySnapshot] = useState<AppItemRead | null>(null);
-
-  const effectiveRead = dirtySnapshot ?? view.read;
-  const remoteChangedWhileDirty =
-    dirtySnapshot !== null &&
-    dirtySnapshot.plan?.revision !== view.read.plan?.revision;
-
-  const markDirty = useCallback(() => {
-    if (!view.showOwnerTools) return;
-    setDirtySnapshot((current) => current ?? view.read);
-  }, [view.read, view.showOwnerTools]);
-
-  const guardedData = useMemo<DoneWhenData>(
-    () => ({
-      ...view.data,
-      async updatePlan(access, update) {
-        const updated = await view.data.updatePlan(access, update);
-        setDirtySnapshot(null);
-        return updated;
-      },
-    }),
-    [view.data],
-  );
-
-  return (
-    <div
-      onChange={(event) => {
-        if (event.target instanceof HTMLElement && event.target.closest("form")) {
-          markDirty();
-        }
-      }}
-    >
-      {remoteChangedWhileDirty ? (
-        <div className="notice notice--warn" role="status">
-          <p>This plan changed elsewhere while you were editing. Your unsaved changes are kept below.</p>
-          <button
-            type="button"
-            className="button"
-            onClick={() => {
-              setDirtySnapshot(null);
-            }}
-          >
-            Load latest
-          </button>
-        </div>
-      ) : null}
-      <PlanView {...view} data={guardedData} read={effectiveRead} />
-    </div>
-  );
 }
 
 type ItemPageProps = { data: DoneWhenData; access: ItemAccess; route: "owner" | "share" };
@@ -145,7 +88,7 @@ function ItemPage({ data, access, route }: ItemPageProps) {
   if (read.status === "error") return <ItemFailed error={read.error} what="item" retry={read.refresh} />;
   // Big-screen mode shows the item as any viewer sees it, with no owner tools.
   const view = { data, access, read: read.data, live: read, showOwnerTools: !tv && route === "owner" && role === APP_LINK_ROLES.owner, ownerRoute: !tv && route === "owner", tv };
-  if (kind === "plan") return <GuardedPlanView {...view} />;
+  if (kind === "plan") return <PlanView {...view} />;
   if (kind === "dashboard") return <DashboardView {...view} />;
   if (kind === "project") return <ProjectView {...view} />;
   if (kind === "model") return <ModelView {...view} />;

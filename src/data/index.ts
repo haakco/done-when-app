@@ -1,5 +1,5 @@
 import type { BrowserSignIn } from "@haakco/custd-sdk";
-import { HOSTED_APP_STATUSES, type HostedApp } from "@haakco/custd-sdk/browser";
+import { APP_ITEM_ERROR_CODES, AppItemError, HOSTED_APP_STATUSES, type HostedApp } from "@haakco/custd-sdk/browser";
 import { CUSTD_HOSTED_APP_LOADING, useCustdHostedApp } from "@haakco/custd-react";
 import { useMemo } from "react";
 import {
@@ -24,13 +24,19 @@ const ACCESS_TOKEN_REFRESH_MS = 60_000;
 /** One client per `HostedApp` instance so every live watcher shares pollers without leaking across SSR requests. */
 const clientsByApp = new WeakMap<HostedApp, DoneWhenItemsClient>();
 
-function liveAccessToken(signIn: BrowserSignIn | null | undefined): string | undefined {
+async function liveAccessToken(signIn: BrowserSignIn | null | undefined): Promise<string | undefined> {
   const session = signIn?.currentSession();
   if (!signIn || !session) return undefined;
-  if (session.expiresAtMs - ACCESS_TOKEN_REFRESH_MS <= Date.now()) {
-    void signIn.restore();
+  if (session.expiresAtMs - ACCESS_TOKEN_REFRESH_MS > Date.now()) return session.accessToken;
+  try {
+    return (await signIn.refreshSession()).accessToken;
+  } catch {
+    const ended = !session.refreshToken || signIn.currentSession() === null;
+    throw new AppItemError(
+      ended ? 401 : null,
+      ended ? APP_ITEM_ERROR_CODES.userRefused : APP_ITEM_ERROR_CODES.userCheckUnavailable,
+    );
   }
-  return session.expiresAtMs > Date.now() ? session.accessToken : undefined;
 }
 
 function itemsClientFor(app: HostedApp): DoneWhenItemsClient {

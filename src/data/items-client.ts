@@ -105,16 +105,13 @@ type MeasurementListOptions = PageOptions & {
   run?: string | undefined;
 };
 
-type Credential = {
-  linkToken?: string | undefined;
-  userToken?: string | undefined;
-};
-
 type RequestSpec = {
   method: string;
   path: string;
-  credential?: Credential | undefined;
+  linkToken?: string | undefined;
   item?: string | undefined;
+  /** The signed-in person's own plan or dashboard that `item` is read through. */
+  via?: string | undefined;
   query?: Record<string, string | undefined> | undefined;
   etag?: string | undefined;
   body?: unknown;
@@ -124,8 +121,14 @@ export type DoneWhenItemsClientConfig = {
   /** Base URL for Done When's Go server. Defaults to `VITE_API_URL` or same-origin `""`. */
   baseUrl?: string | undefined;
   fetch?: typeof fetch | undefined;
-  userToken?: (() => string | undefined) | undefined;
+  userToken?: UserTokenProvider | undefined;
 };
+
+/** The signed-in person's current token, renewed first when needed; it throws an `AppItemError` when it cannot be. */
+type UserTokenProvider = () => string | undefined | Promise<string | undefined>;
+
+/** `expectedVersion` is the latest version the person saw, 0 for none; the server refuses a stale save with 409. */
+export type ModelVersionSave = AppModelVersionCreateRequest & { expectedVersion: number };
 
 const ITEMS_PATH = "/api/v1/app/items";
 const ITEM_PATH = "/api/v1/app/item";
@@ -513,7 +516,7 @@ class LiveRegistry {
 export class DoneWhenItemsClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
-  private userTokenProvider: (() => string | undefined) | undefined;
+  private userTokenProvider: UserTokenProvider | undefined;
   private readonly live = new LiveRegistry();
 
   constructor(config: DoneWhenItemsClientConfig = {}) {
@@ -522,7 +525,7 @@ export class DoneWhenItemsClient {
     this.userTokenProvider = config.userToken;
   }
 
-  setUserTokenProvider(provider: (() => string | undefined) | undefined): void {
+  setUserTokenProvider(provider: UserTokenProvider | undefined): void {
     this.userTokenProvider = provider;
   }
 
@@ -533,7 +536,6 @@ export class DoneWhenItemsClient {
       method: "POST",
       path: ITEMS_PATH,
       body: request,
-      ...this.signedIn(),
     });
     return normalizeItemCreated(res);
   }
@@ -542,18 +544,15 @@ export class DoneWhenItemsClient {
     const res = await this.json<AppItemList>({
       method: "GET",
       path: ITEMS_PATH,
-      ...this.signedIn(),
     });
     return normalizeItemList(res);
   }
 
-  async claim(ownerToken: AppItemAccess, item?: string): Promise<AppItemRead> {
-    const { credential, item: reachedItem } = this.reach(ownerToken);
+  async claim(ownerToken: AppItemAccess): Promise<AppItemRead> {
     const res = await this.json<AppItemRead>({
       method: "POST",
       path: `${ITEM_PATH}/claim`,
-      credential,
-      item: item ?? reachedItem,
+      ...this.reach(ownerToken),
     });
     this.live.refreshToken(accessKey(ownerToken));
     return normalizeItemRead(res);
@@ -677,19 +676,17 @@ export class DoneWhenItemsClient {
   }
 
   async planForecast(access: AppItemAccess, options: { item?: string | undefined } = {}): Promise<AppPlanForecast> {
-    const reached = this.reach(access);
     const res = await this.json<AppPlanForecast>({
       method: "GET",
       path: `${ITEM_PATH}/plan/forecast`,
-      credential: reached.credential,
-      item: options.item ?? reached.item,
+      ...this.reach(access, options.item),
     });
     return normalizePlanForecast(res);
   }
 
   // ── Models ─────────────────────────────────────────────────────────────────
 
-  async addModelVersion(access: AppItemAccess, request: AppModelVersionCreateRequest): Promise<AppItemRead> {
+  async addModelVersion(access: AppItemAccess, request: ModelVersionSave): Promise<AppItemRead> {
     return normalizeItemRead(await this.write<AppItemRead>(access, "POST", `${ITEM_PATH}/model/versions`, request));
   }
 
@@ -844,21 +841,20 @@ export class DoneWhenItemsClient {
     return `${resource}\u0000${item ?? ""}\u0000${accessKey(access)}`;
   }
 
-  private currentUserToken(): string | undefined {
-    const token = this.userTokenProvider?.()?.trim();
-    return token && token.length > 0 ? token : undefined;
+  /** `part` is another item to read through this one: a plan's part or a dashboard's member. */
+  private reach(access: AppItemAccess, part?: string): Pick<RequestSpec, "linkToken" | "item" | "via"> {
+    if (typeof access === "string") return { linkToken: access, item: part };
+    return part && part !== access.item ? { item: part, via: access.item } : { item: access.item };
   }
 
-  private reach(access: AppItemAccess): { credential: Credential; item?: string | undefined } {
-    const userToken = this.currentUserToken();
-    if (typeof access === "string") {
-      return { credential: { linkToken: access, userToken } };
+  /** A link still opens without the account; anything else says that sign-in needs attention. */
+  private async userToken(request: RequestSpec): Promise<string | undefined> {
+    try {
+      return (await this.userTokenProvider?.())?.trim();
+    } catch (error) {
+      if (request.method === "GET" && request.linkToken) return undefined;
+      throw error;
     }
-    return { credential: { userToken }, item: access.item };
-  }
-
-  private signedIn(): { credential: Credential } {
-    return { credential: { userToken: this.currentUserToken() } };
   }
 
   private async write<T>(access: AppItemAccess, method: string, path: string, body?: unknown): Promise<T> {
@@ -872,12 +868,10 @@ export class DoneWhenItemsClient {
     access: AppItemAccess,
     options: LiveReadOptions,
   ): Promise<AppConditionalRead<T>> {
-    const reached = this.reach(access);
     const response = await this.send({
       method: "GET",
       path,
-      credential: reached.credential,
-      item: options.item ?? reached.item,
+      ...this.reach(access, options.item),
       etag: options.etag,
     });
     if (response.status === 304) {
@@ -895,12 +889,10 @@ export class DoneWhenItemsClient {
     item: string | undefined,
     query: Record<string, string | number | undefined>,
   ): Promise<T> {
-    const reached = this.reach(access);
     return this.json<T>({
       method: "GET",
       path,
-      credential: reached.credential,
-      item: item ?? reached.item,
+      ...this.reach(access, item),
       query: Object.fromEntries(
         Object.entries(query).map(([name, value]) => [name, value?.toString()]),
       ),
@@ -927,6 +919,9 @@ export class DoneWhenItemsClient {
     if (request.item) {
       url.searchParams.set("item", request.item);
     }
+    if (request.via) {
+      url.searchParams.set("via", request.via);
+    }
     for (const [name, value] of Object.entries(request.query ?? {})) {
       if (value !== undefined) {
         url.searchParams.set(name, value);
@@ -937,11 +932,12 @@ export class DoneWhenItemsClient {
 
   private async send(request: RequestSpec): Promise<Response> {
     const headers: Record<string, string> = {};
-    if (request.credential?.linkToken) {
-      headers["Authorization"] = `Bearer ${request.credential.linkToken}`;
+    if (request.linkToken) {
+      headers["Authorization"] = `Bearer ${request.linkToken}`;
     }
-    if (request.credential?.userToken) {
-      headers[USER_TOKEN_HEADER] = request.credential.userToken;
+    const userToken = await this.userToken(request);
+    if (userToken) {
+      headers[USER_TOKEN_HEADER] = userToken;
     }
     if (request.etag) {
       headers["If-None-Match"] = request.etag;

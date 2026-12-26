@@ -56,6 +56,8 @@ type Stored = {
   ownerUser: string | null;
   project?: AppMeasurementProject;
   plan?: AppPlan;
+  /** The link each plan part was added with; parts the owner added from their account have none. */
+  partLinks: Map<string, string>;
   model?: AppUncertaintyModel;
   modelRuns: AppModelRun[];
   observations: { observationUuid: string; observedAt: string; value: number }[];
@@ -74,6 +76,22 @@ class Problem extends Error {
     readonly code: string,
   ) {
     super(code);
+  }
+}
+
+/** Refuses repeated parts, unknown prerequisites and dependency loops, as the server does. */
+function refuseBrokenPlanGraph(parts: AppPlanUpdate["parts"]): void {
+  const waiting = new Map(parts.map((part) => [part.itemUuid, new Set(part.prerequisites)]));
+  const sound =
+    waiting.size === parts.length &&
+    parts.every(({ prerequisites }) =>
+      new Set(prerequisites).size === prerequisites.length && prerequisites.every((id) => waiting.has(id)));
+  if (!sound) throw new Problem(400, "app_item_invalid");
+  while (waiting.size > 0) {
+    const ready = [...waiting].find(([, prerequisites]) => prerequisites.size === 0)?.[0];
+    if (ready === undefined) throw new Problem(400, "app_item_invalid");
+    waiting.delete(ready);
+    for (const prerequisites of waiting.values()) prerequisites.delete(ready);
   }
 }
 
@@ -262,7 +280,12 @@ export class FakeCustd {
       case "GET /api/v1/app/forecast/story":
         return this.conditional(request, `"${caller.item.version}"`, () => this.story(caller.item));
       case "POST /api/v1/app/item/model/versions":
-        return json(201, this.change(caller, () => { this.saveVersion(caller.item, body.quantities as AppModelQuantity[], (body.note as string | undefined) ?? ""); }));
+        return json(201, this.change(caller, () => {
+          if (body.expectedVersion !== undefined && body.expectedVersion !== caller.item.model?.latestVersion) {
+            throw new Problem(409, "conflict");
+          }
+          this.saveVersion(caller.item, body.quantities as AppModelQuantity[], (body.note as string | undefined) ?? "");
+        }));
       case "POST /api/v1/app/item/model/copy": {
         const model = this.owner(caller).model;
         if (!model?.version) throw new Problem(409, "app_model_version_missing");
@@ -329,24 +352,29 @@ export class FakeCustd {
       const link = this.links.get(bearer);
       const item = link ? this.items.get(link.itemUuid) : undefined;
       if (!link || !item) throw new Problem(401, "app_link_refused");
-      if (itemParam && itemParam !== item.uuid) {
-        const entry = item.entries.find((candidate) => candidate.itemUuid === itemParam);
-        const included = entry || item.plan?.parts.some((part) => part.itemUuid === itemParam);
-        const target = included ? this.items.get(itemParam) : undefined;
-        if (!target) throw new Problem(404, "app_item_not_found");
-        return { item: target, role: "share", user, viaCollection: true };
-      }
+      if (itemParam && itemParam !== item.uuid) return this.through(item, itemParam, user);
       return { item, role: link.role, user, viaCollection: false };
     }
     if (!user) throw new Problem(401, "app_sign_in_required");
     const item = itemParam ? this.items.get(itemParam) : undefined;
+    const via = url.searchParams.get("via");
+    if (via && itemParam) {
+      const container = this.items.get(via);
+      if (container?.ownerUser !== user) throw new Problem(403, "app_link_refused");
+      return this.through(container, itemParam, user);
+    }
     if (item?.ownerUser === user) return { item, role: "owner", user, viaCollection: false };
-    const collection = [...this.items.values()].find(
-      (candidate) => candidate.ownerUser === user && candidate.entries.some((entry) => entry.itemUuid === itemParam),
-    );
-    const entryItem = itemParam ? this.items.get(itemParam) : undefined;
-    if (collection && entryItem) return { item: entryItem, role: "share", user, viaCollection: true };
     throw new Problem(404, "app_item_not_found");
+  }
+
+  /** A plan's part or a dashboard's member, read-only through the plan or dashboard. */
+  private through(container: Stored, itemUuid: string, user: string | null): Caller {
+    const planPart = container.plan?.parts.some((part) => part.itemUuid === itemUuid);
+    const member = container.entries.some((entry) => entry.itemUuid === itemUuid);
+    const target = member || planPart ? this.items.get(itemUuid) : undefined;
+    if (!target) throw new Problem(404, "app_item_not_found");
+    if (planPart && !this.opensPlanPart(container, target, user)) throw new Problem(403, "app_link_refused");
+    return { item: target, role: "share", user, viaCollection: true };
   }
 
   private owner(caller: Caller): Stored {
@@ -382,6 +410,7 @@ export class FakeCustd {
       previousRuns: [],
       estimates: [],
       entries: [],
+      partLinks: new Map(),
       runs: [],
       modelRuns: [],
       alerts: { rules: [], webhooks: [], subscribers: new Set(), deliveries: [] },
@@ -432,19 +461,38 @@ export class FakeCustd {
     return { link: { linkUuid: link?.linkUuid ?? "", role: old.role, createdAt: link?.createdAt ?? "" }, token };
   }
 
+  /** The server's rule: a part opens through the link it was added with, or for the account that owns it. */
+  private opensPlanPart(plan: Stored, part: Stored, user: string | null): boolean {
+    const token = plan.partLinks.get(part.uuid);
+    if (token !== undefined && this.links.get(token)?.itemUuid === part.uuid) return true;
+    if (part.ownerUser === null) return false;
+    return part.ownerUser === user || (token === undefined && part.ownerUser === plan.ownerUser);
+  }
+
   private updatePlan({ item, user }: Caller, request: AppPlanUpdate): void {
-    if (!item.plan || request.expectedRevision !== item.plan.revision) {
-      throw new Problem(409, "app_plan_revision_conflict");
+    const { plan } = item;
+    if (!plan) throw new Problem(400, "app_item_wrong_kind");
+    refuseBrokenPlanGraph(request.parts);
+    if (request.expectedRevision !== plan.revision) throw new Problem(409, "conflict");
+    const partLinks = new Map<string, string>();
+    for (const { itemUuid, linkToken } of request.parts) {
+      const part = this.items.get(itemUuid);
+      if (!part) throw new Problem(404, "app_item_not_found");
+      const inPlan = plan.parts.some((current) => current.itemUuid === itemUuid);
+      const token = linkToken ?? (inPlan ? item.partLinks.get(itemUuid) : undefined);
+      const allowed = linkToken
+        ? this.links.get(linkToken)?.itemUuid === itemUuid
+        : (inPlan && this.opensPlanPart(item, part, null)) || (user !== null && part.ownerUser === user);
+      if (!allowed) throw new Problem(403, "app_link_refused");
+      if (token) partLinks.set(itemUuid, token);
     }
-    const existing = new Set(item.plan.parts.map((part) => part.itemUuid));
-    const parts = request.parts.map(({ itemUuid, required, prerequisites, linkToken }) => {
-      const link = linkToken ? this.links.get(linkToken) : null;
-      const owned = user !== null && this.items.get(itemUuid)?.ownerUser === user;
-      const authorized = linkToken ? link?.itemUuid === itemUuid : existing.has(itemUuid) || owned;
-      if (!authorized) throw new Problem(404, "app_item_not_found");
-      return { itemUuid, required, prerequisites };
-    });
-    item.plan = { revision: item.version + 1, parts, ...(item.plan.name ? { name: item.plan.name } : {}), ...(request.deadline ? { deadline: request.deadline } : {}) };
+    item.partLinks = partLinks;
+    item.plan = {
+      revision: plan.revision + 1,
+      parts: request.parts.map(({ itemUuid, required, prerequisites }) => ({ itemUuid, required, prerequisites })),
+      ...(plan.name ? { name: plan.name } : {}),
+      ...(request.deadline ? { deadline: request.deadline } : {}),
+    };
   }
 
   private read(caller: Caller): AppItemRead {
@@ -585,10 +633,14 @@ export class FakeCustd {
     if (!run) throw new Problem(404, "app_item_not_found");
     const limit = Number(url.searchParams.get("limit") ?? 100);
     const rows = [...run.observations].sort((a, b) => Date.parse(a.observedAt) - Date.parse(b.observedAt));
+    const cursorOf = (row: (typeof rows)[number]) => `${row.observedAt}|${row.observationUuid}`;
+    const start = rows.findIndex((row) => cursorOf(row) === url.searchParams.get("after")) + 1;
+    const page = rows.slice(start, start + limit);
+    const last = page.at(-1);
     return {
       runUuid: requested,
-      rows: rows.slice(0, limit).map((row) => ({ ...row, seriesUuid: run.project.series?.[0]?.seriesUuid ?? "" })),
-      ...(rows.length > limit ? { nextCursor: "more" } : {}),
+      rows: page.map((row) => ({ ...row, seriesUuid: run.project.series?.[0]?.seriesUuid ?? "" })),
+      ...(last && rows.length > start + limit ? { nextCursor: cursorOf(last) } : {}),
     };
   }
 

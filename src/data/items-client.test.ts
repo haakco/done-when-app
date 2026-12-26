@@ -159,6 +159,33 @@ describe("DoneWhenItemsClient", () => {
     unsubscribe();
   });
 
+  it("reads a part through the signed-in person's own plan", async () => {
+    const { fetchMock, requests } = createMockFetch(() => new Response("{}", { status: 200 }));
+    const client = new DoneWhenItemsClient({ baseUrl: "", fetch: fetchMock });
+    await client.readItem({ item: "plan" }, { item: "part" });
+    await client.readItem({ item: "plan" });
+    await client.readItem("plan-link", { item: "part" });
+    expect(requests.map(({ url }) => url)).toEqual([
+      "/api/v1/app/item?item=part&via=plan",
+      "/api/v1/app/item?item=plan",
+      "/api/v1/app/item?item=part",
+    ]);
+  });
+
+  it("sends no write unsigned when the account's token cannot be renewed, but still opens links", async () => {
+    const { fetchMock, requests } = createMockFetch(() => new Response("{}", { status: 200 }));
+    const client = new DoneWhenItemsClient({
+      baseUrl: "",
+      fetch: fetchMock,
+      userToken: () => Promise.reject(new AppItemError(null, "app_user_check_unavailable")),
+    });
+    await expect(client.deleteItem("own-tok")).rejects.toThrow("app_user_check_unavailable");
+    await expect(client.listMyItems()).rejects.toThrow("app_user_check_unavailable");
+    expect(requests).toHaveLength(0);
+    await client.readItem("share-tok");
+    expect(requests[0]?.headers).not.toHaveProperty("x-custd-user-token");
+  });
+
   it("deduplicates watchers for the same item and refreshes immediately on writes", async () => {
     vi.useFakeTimers();
     let version = 1;

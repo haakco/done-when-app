@@ -10,6 +10,7 @@ import { ExpiryField } from "./ExpiryField";
 import { useShareToken } from "./ItemHeader";
 import { WriteError } from "./ItemStates";
 import { useSession } from "./Session";
+import { useConfirmFocus } from "./use-confirm-focus";
 
 type Props = { data: DoneWhenData; access: ItemAccess; kind: ItemKind; meta: ItemMeta };
 
@@ -135,6 +136,7 @@ export function DeleteItemSection({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [confirming, setConfirming] = useState(false);
+  const { safeRef, triggerRef } = useConfirmFocus(confirming, () => { setConfirming(false); });
   const remove = useMutation({
     mutationFn: () => data.deleteItem(access, itemUuid),
     onSuccess: async () => {
@@ -168,6 +170,7 @@ export function DeleteItemSection({
               {remove.isPending ? "Deleting…" : "Confirm delete"}
             </button>
             <button
+              ref={safeRef}
               type="button"
               className="button button--quiet"
               disabled={remove.isPending}
@@ -184,6 +187,7 @@ export function DeleteItemSection({
         <div className="inline-action">
           <p className="small muted">Remove this {noun} and stop all of its links from working.</p>
           <button
+            ref={triggerRef}
             type="button"
             className="button button--danger"
             onClick={() => {

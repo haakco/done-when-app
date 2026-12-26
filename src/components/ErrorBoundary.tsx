@@ -3,6 +3,8 @@ import { Component, type ReactNode } from "react";
 export interface ErrorBoundaryProps {
   readonly children: ReactNode;
   readonly onReset?: (() => void) | undefined;
+  /** Shown instead of the whole-page message when only a part of the page fails. */
+  readonly fallback?: ReactNode;
 }
 
 interface ErrorBoundaryState {
@@ -39,6 +41,8 @@ export class ErrorBoundary extends Component<
     if (!this.state.hasError) {
       return this.props.children;
     }
+
+    if (this.props.fallback !== undefined) return this.props.fallback;
 
     return (
       <main className="page">

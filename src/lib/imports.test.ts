@@ -24,6 +24,12 @@ describe("parseCsvTable", () => {
 });
 
 describe("parseMeasurementTable", () => {
+  it("refuses an unquoted 1,200 instead of reading it as 1", () => {
+    const plan = parseMeasurementTable(parseCsvTable('time,value\n2026-11-01,1,200\n2026-11-02,"1,300"\n2026-11-03,7,\n'));
+    expect(errorsOf(plan)).toEqual([{ line: 2, message: 'found 3 columns under 2 headings; put numbers such as "1,200" in quotes' }]);
+    expect(plan.good.map((row) => row.value)).toEqual([1300, 7]);
+  });
+
   it("finds value and time headers in either order and reads common date formats", () => {
     const plan = parseMeasurementTable(parseCsvTable("Value;Date\n12,5;2026/11/02\n13;25/11/2026 08:00\n14;2026-11-26 10:15:30"));
     expect(plan.good).toEqual([

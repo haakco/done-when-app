@@ -11,7 +11,7 @@ import {
   AppItemError,
   type AppItemRead,
   type AppItemRunPage,
-  type AppItemMeasurementPage,
+  type AppItemMeasurement,
   type AppRunCreateRequest,
   type AppPlanForecast,
   type AppPlanUpdate,
@@ -19,9 +19,8 @@ import {
   type AppModelCalculateRequest,
   type AppModelCalculateResult,
   type AppModelRunRequest,
-  type AppModelVersionCreateRequest,
 } from "@haakco/custd-sdk/browser";
-import type { DoneWhenItemsClient } from "./items-client";
+import type { DoneWhenItemsClient, ModelVersionSave } from "./items-client";
 import { forgetItem, rememberRecent, rememberShareToken } from "../lib/device";
 import { ownerPath, tokenFromPaste } from "../lib/links";
 import type { DashboardRow } from "../lib/exports";
@@ -71,13 +70,13 @@ export type DoneWhenData = {
   createCounter(draft: CounterDraft, forecast: ForecastSettings): Promise<CreatedItem & { rejected: number }>;
   addMeasurements(owner: ItemAccess, rows: Measurement[], forecast: ForecastSettings, totalAfter: number): Promise<MeasurementsAdded>;
   deleteMeasurement(owner: ItemAccess, observationUuid: string, forecast: ForecastSettings, remainingAfter: number): Promise<void>;
-  listMeasurements(access: ItemAccess, after?: string): Promise<AppItemMeasurementPage>;
+  /** Every measurement of one run, the current one by default, oldest first. */
+  listMeasurements(access: ItemAccess, runUuid?: string): Promise<AppItemMeasurement[]>;
   setForecast(owner: ItemAccess, forecast: ForecastSettings): Promise<void>;
   setRunSimilar(owner: ItemAccess, similar: boolean): Promise<void>;
   reopenCounter(owner: ItemAccess): Promise<void>;
   startCounterRun(owner: ItemAccess, request: AppRunCreateRequest): Promise<AppItemRead>;
   listCounterRuns(access: ItemAccess, after?: string): Promise<AppItemRunPage>;
-  counterRunMeasurements(access: ItemAccess, runUuid: string): Promise<AppItemMeasurementPage>;
 
   createProject(draft: ProjectDraft): Promise<CreatedItem>;
   addEstimate(owner: ItemAccess, estimate: EstimateDraft): Promise<void>;
@@ -91,7 +90,7 @@ export type DoneWhenData = {
   createModel(draft: ModelDraft): Promise<CreatedItem>;
   readCounterForecastSource(pasted: string): Promise<CounterForecastSource>;
   copyModel(owner: ItemAccess): Promise<CreatedItem>;
-  saveModelVersion(owner: ItemAccess, request: AppModelVersionCreateRequest): Promise<void>;
+  saveModelVersion(owner: ItemAccess, request: ModelVersionSave): Promise<void>;
   /** Runs the latest version and stores the run every viewer sees. */
   runModel(owner: ItemAccess, request: Omit<AppModelRunRequest, "seed">): Promise<void>;
   /** Calculates a version with overridden inputs without storing a run. */
@@ -217,8 +216,15 @@ export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (eve
         }
       }
     },
-    listMeasurements(access, after) {
-      return items.listMeasurements(access, { ...(after ? { after } : {}), limit: MEASUREMENT_BATCH });
+    async listMeasurements(access, runUuid) {
+      const rows: AppItemMeasurement[] = [];
+      let after: string | undefined;
+      do {
+        const page = await items.listMeasurements(access, { run: runUuid, after, limit: MEASUREMENT_BATCH });
+        rows.push(...page.rows);
+        after = page.nextCursor;
+      } while (after);
+      return rows;
     },
     async setForecast(owner, forecast) {
       await items.updateSettings(owner, { project: { forecastMethod: forecast.method } });
@@ -235,9 +241,6 @@ export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (eve
     },
     listCounterRuns(access, after) {
       return items.listRuns(access, after ? { after } : {});
-    },
-    counterRunMeasurements(access, runUuid) {
-      return items.listMeasurements(access, { run: runUuid, limit: MEASUREMENT_BATCH });
     },
 
     async createProject(draft) {
@@ -310,7 +313,7 @@ export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (eve
       return result;
     },
     async saveModelVersion(owner, request) {
-      await items.addModelVersion(owner, request);
+      await items.addModelVersion(owner, request).catch(keepEdits);
     },
     async runModel(owner, request) {
       await items.runModel(owner, { ...request, seed: Math.floor(Math.random() * 2 ** 31) });
@@ -322,7 +325,7 @@ export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (eve
       const token = pastedToken(pasted);
       const read = await items.readItem(token);
       if (read.status !== "modified" || read.data.item.kind !== APP_ITEM_KINDS.measurementProject) {
-        throw new Error("Choose a counter or a project for this plan.");
+        throw new PastedLinkError("Choose a counter or a project for this plan.");
       }
       return { item: read.data, token };
     },
@@ -330,7 +333,7 @@ export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (eve
       const request = { kind: PLAN_ITEM_KIND, name } as unknown as Parameters<typeof items.createItem>[0];
       return created("plan", await items.createItem(request), name);
     },
-    updatePlan: (access, update) => items.updatePlan(access, update),
+    updatePlan: (access, update) => items.updatePlan(access, update).catch(keepEdits),
     planForecast: (access, item) => items.planForecast(access, item ? { item } : {}),
 
     async createDashboard(draft) {
@@ -439,6 +442,15 @@ export class ForecastAfterSaveError extends Error {
   }
 }
 
+/** Someone else saved first: says so without sending the person away from their edits. */
+function keepEdits(error: unknown): never {
+  if (!(error instanceof AppItemError) || error.status !== 409) throw error;
+  throw new AppItemError(error.status, error.code, {
+    ...error.problem,
+    detail: "Not saved: this changed somewhere else. Your edits are still here. Copy what you need, then load the latest.",
+  });
+}
+
 function pastedToken(pasted: string): string {
   const token = tokenFromPaste(pasted);
   if (token === null) throw new PastedLinkError();
@@ -481,9 +493,11 @@ export function explainError(error: unknown): string {
     return `${saved}, forecast failed: ${explainError(error.cause)}`;
   }
   if (error instanceof AppItemError) {
+    // The link that was used is fine here: something it reaches is not, and the server names it.
+    if (error.code === APP_ITEM_ERROR_CODES.linkRefused && error.status === 403 && error.problem?.detail) return error.problem.detail;
     const known = PLAIN_ERRORS[error.code];
     if (known) return known;
-    if (error.code === APP_ITEM_ERROR_CODES.invalid || error.status === 400 || error.status === 422) {
+    if (error.code === APP_ITEM_ERROR_CODES.invalid || error.status === 400 || error.status === 409 || error.status === 422) {
       return error.problem?.detail ?? "Done When could not accept that. Check the values and try again.";
     }
     if (error.status === 429) return "Too many requests just now. Wait a moment and try again.";
