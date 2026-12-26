@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+process.exit(1);
 /**
  * Standalone verification script for `fixtures/meeting-hud/`.
  *
