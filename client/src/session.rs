@@ -253,15 +253,19 @@ impl ClientSession {
         let account = self.account()?;
         if account.is_none()
             && let Some(client_id) = self.known_or_cached_client_id()
-            && self
-                .token_store
-                .load(&client_id)
-                .map_err(|err| {
-                    ClientError::SignIn(format!("the saved sign-in could not be read: {err}"))
-                })?
-                .is_none()
         {
-            return Ok(None);
+            match self.token_store.load(&client_id) {
+                Ok(None) => return Ok(None),
+                Ok(Some(_)) => {}
+                Err(err) if self.known_client_id.is_none() && is_keyring_service_absent(&err) => {
+                    return Ok(None);
+                }
+                Err(err) => {
+                    return Err(ClientError::SignIn(format!(
+                        "the saved sign-in could not be read: {err}"
+                    )));
+                }
+            }
         }
         let native = match self.discovery() {
             Ok(discovery) => discovery.native_sign_in.clone(),
@@ -275,6 +279,11 @@ impl ClientSession {
         };
         match (self.token_store.load(&native.client_id), &account) {
             (Ok(Some(_)), _) => {}
+            (Err(err), None)
+                if self.known_client_id.is_none() && is_keyring_service_absent(&err) =>
+            {
+                return Ok(None);
+            }
             (Err(err), _) => {
                 return Err(ClientError::SignIn(format!(
                     "the saved sign-in could not be read: {err}"
@@ -355,6 +364,13 @@ impl ClientSession {
                 ));
             }
             Ok(None) => known.account,
+            Err(err)
+                if known.account.is_none()
+                    && self.known_client_id.is_none()
+                    && is_keyring_service_absent(&err) =>
+            {
+                None
+            }
             Err(err) => {
                 return Err(ClientError::SignIn(format!(
                     "the saved sign-in could not be read: {err}"
@@ -593,6 +609,16 @@ fn discovered_client_id(discovery: &HostedAppDiscovery) -> Option<String> {
         .native_sign_in
         .as_ref()
         .map(|native| native.client_id.clone())
+}
+
+/// On headless Linux machines with no Secret Service daemon (`org.freedesktop.secrets`), anonymous
+/// commands must still work when no account has ever signed in on this host. A locked or failing
+/// keyring still fails closed.
+fn is_keyring_service_absent(err: &custd_sdk::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("org.freedesktop.DBus.Error.ServiceUnknown")
+        || msg.contains("org.freedesktop.secrets")
+        || msg.contains("Cannot autolaunch D-Bus")
 }
 
 fn extract_jwt_subject(token: &str) -> Option<String> {

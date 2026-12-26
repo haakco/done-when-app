@@ -1349,8 +1349,27 @@ fn dropping_the_live_connection_leaves_live_mode_and_polls_promptly() {
     }
     assert!(went_live, "watcher never entered Live mode");
 
-    // Shut down the WebSocket server to simulate a dropped connection.
+    // Shut down the WebSocket server to simulate a dropped connection and wait for
+    // the watcher to leave Live mode before recording a new remote event.
     drop(ws);
+
+    let drop_deadline = Instant::now() + Duration::from_secs(3);
+    let mut left_live = false;
+    while Instant::now() < drop_deadline {
+        if let Ok(done_when::meeting_live::LiveUpdate::ModeChanged {
+            mode: LiveMode::Polling,
+            ..
+        }) = watcher.rx.recv_timeout(Duration::from_millis(50))
+        {
+            left_live = true;
+            break;
+        }
+    }
+    assert!(
+        left_live,
+        "watcher stayed in Live mode after the WebSocket dropped"
+    );
+
     http.append_remote_event(
         "ev-after-drop",
         "check-in/wins",
@@ -1358,36 +1377,25 @@ fn dropping_the_live_connection_leaves_live_mode_and_polls_promptly() {
         "check-in/blockers",
     );
 
-    let drop_deadline = Instant::now() + Duration::from_secs(3);
-    let mut left_live = false;
+    let poll_deadline = Instant::now() + Duration::from_secs(3);
     let mut got_polled_event = false;
-    while Instant::now() < drop_deadline && !(left_live && got_polled_event) {
-        match watcher.rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(done_when::meeting_live::LiveUpdate::ModeChanged {
-                mode: LiveMode::Polling,
-                ..
-            }) => {
-                left_live = true;
-            }
-            Ok(done_when::meeting_live::LiveUpdate::Snapshot {
-                snapshot,
-                mode,
-                source,
-                ..
-            }) if snapshot.events.iter().any(|e| e.id == "ev-after-drop") => {
-                assert_eq!(mode, LiveMode::Polling);
-                assert_eq!(source, UpdateSource::Poll);
-                got_polled_event = true;
-            }
-            _ => {}
+    while Instant::now() < poll_deadline {
+        if let Ok(done_when::meeting_live::LiveUpdate::Snapshot {
+            snapshot,
+            mode,
+            source,
+            ..
+        }) = watcher.rx.recv_timeout(Duration::from_millis(50))
+            && snapshot.events.iter().any(|e| e.id == "ev-after-drop")
+        {
+            assert_eq!(mode, LiveMode::Polling);
+            assert_eq!(source, UpdateSource::Poll);
+            got_polled_event = true;
+            break;
         }
     }
     watcher.close();
 
-    assert!(
-        left_live,
-        "watcher stayed in Live mode after the WebSocket dropped"
-    );
     assert!(
         got_polled_event,
         "watcher did not switch from 60s safety polling back to prompt polling after drop"

@@ -1,6 +1,8 @@
 use std::io::Cursor;
+use std::sync::Arc;
 use std::time::Duration;
 
+use custd_sdk::MemoryTokenStore;
 use done_when::context::Context;
 use done_when::ops::{Reach, Resolved};
 use done_when::watch::{Poller, WatchModel, card_protocol, render};
@@ -47,7 +49,11 @@ fn watch_polls_conditionally_and_renders_with_and_without_an_image() {
     run(&api.base_url, &dir, &["add", "Pages", "20"], "");
     run(&api.base_url, &dir, &["add", "Pages", "40"], "");
 
-    let ctx = Context::new(&api.base_url, dir.to_path_buf());
+    let ctx = Context::with_token_store(
+        &api.base_url,
+        dir.to_path_buf(),
+        Arc::new(MemoryTokenStore::default()),
+    );
     let mut model = WatchModel {
         card_url: Some(format!("{}/card.png", api.base_url)),
         ..WatchModel::default()
