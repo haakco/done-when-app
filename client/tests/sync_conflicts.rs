@@ -8,8 +8,9 @@ use std::thread;
 
 use chrono::{DateTime, Utc};
 use done_when_client::{
-    AppendEventItem, ClientResult, CreateRunRequest, LocalStore, MeetingApiClient, OutboxOpKind,
-    RollCallData, SaveMeetingTypeRequest, SyncClient, UpsertNoteRequest, UpsertRollCallRequest,
+    AppendEventItem, ClientResult, CreateRunRequest, FinishSummary, LocalStore, MeetingApiClient,
+    OutboxOpKind, RollCallData, SaveMeetingTypeRequest, SyncClient, UpsertNoteRequest,
+    UpsertRollCallRequest,
 };
 use support::MockServer;
 
@@ -415,4 +416,33 @@ fn concurrent_writers_and_senders_share_one_database() {
             .has_unsent_op(RUN, OutboxOpKind::UpsertNote)
             .unwrap()
     );
+}
+
+#[test]
+fn a_full_meeting_refuses_more_events_but_can_still_finish() {
+    let server = MockServer::start();
+    let mut sync = device_with_run(&server);
+    let events = format!("/api/v1/meeting-runs/{RUN}/events");
+    server.fail_route(
+        "POST",
+        &events,
+        422,
+        "limit_reached",
+        "a meeting holds at most 10000 events",
+    );
+    let event = AppendEventItem {
+        id: "one-too-many".into(),
+        path: "a/b".into(),
+        event_type: "completed".into(),
+        timestamp: Utc::now(),
+    };
+    sync.record_events_local(RUN, vec![event]).unwrap();
+    let summary = FinishSummary::default();
+    sync.finish_run(RUN, None, summary).unwrap();
+    let parked = sync.list_parked_ops().unwrap();
+    assert_eq!(parked.len(), 1);
+    let reason = parked[0].last_error.as_deref().unwrap();
+    assert!(reason.contains("at most 10000 events"), "{reason}");
+    let run = api(&server).get_run(RUN, None).unwrap().run;
+    assert!(run.completed_at.is_some());
 }

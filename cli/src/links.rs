@@ -83,7 +83,19 @@ pub fn card_url(host: &str, kind: ItemKind, share_token: &str) -> Option<String>
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkRef {
     pub kind: Option<ItemKind>,
+    /// Unknown for a bare token.
+    pub access: Option<Access>,
     pub token: String,
+}
+
+/// Whether `input` is no URL or a URL on `host`. A token works only on the host that made it, so
+/// it must not be sent to another one.
+pub fn is_on_host(input: &str, host: &str) -> bool {
+    let Some((scheme, rest)) = input.trim().split_once("://") else {
+        return true;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    format!("{scheme}://{authority}").eq_ignore_ascii_case(host)
 }
 
 pub fn parse_link(input: &str) -> Option<LinkRef> {
@@ -91,6 +103,7 @@ pub fn parse_link(input: &str) -> Option<LinkRef> {
     if is_bare_token(input) {
         return Some(LinkRef {
             kind: None,
+            access: None,
             token: input.to_owned(),
         });
     }
@@ -99,12 +112,16 @@ pub fn parse_link(input: &str) -> Option<LinkRef> {
         .or_else(|| input.strip_prefix("http://"))?;
     let (_, path) = rest.split_once('/')?;
     let (path, fragment) = path.split_once('#').unwrap_or((path, ""));
-    let path = path.strip_prefix("edit/").unwrap_or(path);
+    let (path, access) = match path.strip_prefix("edit/") {
+        Some(path) => (path, Access::Owner),
+        None => (path, Access::Share),
+    };
     let (segment, token) = path.split_once('/').unwrap_or((path, ""));
     let kind = ItemKind::from_segment(segment)?;
     let token = if token.is_empty() { fragment } else { token };
     is_bare_token(token).then(|| LinkRef {
         kind: Some(kind),
+        access: Some(access),
         token: token.to_owned(),
     })
 }
@@ -133,6 +150,7 @@ mod tests {
                 parse_link(&url),
                 Some(LinkRef {
                     kind: Some(ItemKind::Meeting),
+                    access: Some(access),
                     token: token.to_owned(),
                 })
             );
@@ -147,6 +165,7 @@ mod tests {
         assert_eq!(owner, "https://done-when.custd.dev/edit/c/own_1");
         let want = Some(LinkRef {
             kind: Some(ItemKind::Counter),
+            access: Some(Access::Owner),
             token: "own_1".to_owned(),
         });
         assert_eq!(parse_link(&owner), want);

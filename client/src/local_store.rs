@@ -9,6 +9,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use crate::api::LIMIT_REACHED_CODE;
 use crate::dto::{
     FinishSummary, MeetingRun, MeetingType, MeetingTypeSummary, RollCallData, RunNote, RunRating,
     RunRollCall, TimingEvent,
@@ -233,14 +234,6 @@ impl OutboxOp {
     fn payload_field(&self, field: &str) -> Option<String> {
         let payload: serde_json::Value = serde_json::from_str(&self.payload_json).ok()?;
         Some(payload.get(field)?.as_str()?.to_owned())
-    }
-
-    /// Whether later changes to the same run must wait for this one when it is refused.
-    pub(crate) fn blocks_run(&self) -> bool {
-        !matches!(
-            self.op_kind,
-            OutboxOpKind::UpsertNote | OutboxOpKind::UpsertRollCall
-        )
     }
 
     pub(crate) fn targets_note(&self, run_id: &str, note_id: &str) -> bool {
@@ -764,18 +757,20 @@ impl LocalStore {
     }
 
     /// Runs whose later changes must wait for a parked one. A parked note or roll call stands
-    /// alone, so it never holds back the rest of its meeting.
-    pub fn blocked_run_ids(&self) -> ClientResult<Vec<String>> {
+    /// alone, so it never holds back the rest of its meeting, and neither do events a full
+    /// meeting has no room for.
+    pub fn blocked_run_ids(&self) -> ClientResult<HashSet<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT run_id
              FROM outbox_ops
              WHERE status = 'parked' AND run_id IS NOT NULL
-               AND op_kind NOT IN ('upsert_note', 'upsert_roll_call')",
+               AND op_kind NOT IN ('upsert_note', 'upsert_roll_call')
+               AND INSTR(COALESCE(last_error, ''), ?1) = 0",
         )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
+        let rows = stmt.query_map([LIMIT_REACHED_CODE], |r| r.get::<_, String>(0))?;
+        let mut out = HashSet::new();
         for row in rows {
-            out.push(row?);
+            out.insert(row?);
         }
         Ok(out)
     }

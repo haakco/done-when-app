@@ -269,6 +269,15 @@ struct LiveRunState {
     grant_status_503: bool,
     realtime_api_base: String,
     share_token: String,
+    failures: Vec<Failure>,
+}
+
+/// Answers the next `times` requests whose path ends in `path_end` with an error.
+struct Failure {
+    path_end: String,
+    times: usize,
+    status: u16,
+    code: &'static str,
 }
 
 /// Local HTTP API server serving `/.well-known/custd.json`, owner run endpoints,
@@ -313,6 +322,7 @@ impl FakeLiveHttpServer {
             grant_status_503,
             realtime_api_base,
             share_token: SHARE_TOKEN.to_owned(),
+            failures: Vec::new(),
         }));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -372,6 +382,19 @@ impl FakeLiveHttpServer {
             stop,
             handle: Some(handle),
         }
+    }
+
+    fn fail(&self, path_end: &str, times: usize, status: u16, code: &'static str) {
+        self.state
+            .lock()
+            .expect("lock state")
+            .failures
+            .push(Failure {
+                path_end: path_end.to_owned(),
+                times,
+                status,
+                code,
+            });
     }
 
     fn append_remote_event(&self, id: &str, path: &str, event_type: &str, next_active: &str) {
@@ -470,6 +493,18 @@ fn handle_http(base: &str, st: &mut LiveRunState, req: &RecordedHttp) -> (u16, S
                 "capabilities": ["app_data", "realtime"]
             })
             .to_string(),
+        );
+    }
+
+    if let Some(failure) = st
+        .failures
+        .iter_mut()
+        .find(|f| f.times > 0 && path.ends_with(&f.path_end))
+    {
+        failure.times -= 1;
+        return (
+            failure.status,
+            json!({"error": failure.code, "message": "told to fail"}).to_string(),
         );
     }
 
@@ -1157,4 +1192,101 @@ fn meeting_follow_share_link_streams_live_updates_without_owner_credentials() {
         "incremental share pull must merge new event onto initial events"
     );
     assert!(events.last().expect("last").finished);
+}
+
+fn follow_args<'a>(host: &'a str, run_id: &'a str) -> Vec<&'a str> {
+    vec![
+        "done-when",
+        "--host",
+        host,
+        "--owner-token",
+        OWNER_TOKEN,
+        "--json",
+        "meeting",
+        "follow",
+        run_id,
+        "--until-finished",
+        "--poll-interval",
+        "0.2",
+    ]
+}
+
+/// One failed grant must not end push for the session, and a failed read after a push must not
+/// wait for the slow safety poll.
+#[test]
+fn a_passing_failure_neither_ends_push_nor_delays_the_update() {
+    let run_id = "run-live-flaky";
+    let channel = format!("run.{run_id}");
+    let ws = Arc::new(FakeRealtimeWsServer::start(WsBehavior::Normal));
+    let http = Arc::new(FakeLiveHttpServer::start(
+        run_id,
+        ws.base_url.clone(),
+        false,
+    ));
+    http.fail("/realtime-grant", 1, 503, "unavailable");
+    let dir = temp_config_dir();
+
+    let (http_driver, ws_driver) = (Arc::clone(&http), Arc::clone(&ws));
+    let driver = thread::spawn(move || {
+        assert!(
+            ws_driver.wait_for_subscription(&channel, Duration::from_secs(5)),
+            "a single 503 on the grant turned push off"
+        );
+        thread::sleep(Duration::from_millis(300));
+        http_driver.fail(run_id, 1, 500, "internal");
+        http_driver.finish_remote_run();
+        ws_driver.push_change(&channel, 2);
+        Instant::now()
+    });
+    let (code, stdout, stderr) = run_cli_args(&follow_args(&http.base_url, run_id), &dir);
+    let pushed = driver.join().expect("join driver");
+
+    assert_eq!(code, 0, "{stderr}");
+    assert!(pushed.elapsed() < Duration::from_secs(3));
+    assert!(stderr.contains("told to fail"), "{stderr}");
+    let last = parse_ndjson_events(&stdout).pop().expect("an event");
+    assert_eq!((last.finished, last.mode), (true, LiveMode::Live));
+}
+
+#[test]
+fn following_a_deleted_meeting_ends_with_an_error() {
+    let run_id = "run-live-deleted";
+    let ws = FakeRealtimeWsServer::start(WsBehavior::Normal);
+    let http = Arc::new(FakeLiveHttpServer::start(run_id, ws.base_url.clone(), true));
+    let dir = temp_config_dir();
+    let http_driver = Arc::clone(&http);
+    let driver = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(500));
+        http_driver.fail(run_id, usize::MAX, 404, "not_found");
+    });
+    let (code, _, stderr) = run_cli_args(&follow_args(&http.base_url, run_id), &dir);
+    driver.join().expect("join driver");
+    assert_eq!(code, 1);
+    assert!(stderr.contains("stopped following"), "{stderr}");
+}
+
+#[test]
+fn a_share_link_of_another_host_is_never_sent() {
+    let ws = FakeRealtimeWsServer::start(WsBehavior::Normal);
+    let http = FakeLiveHttpServer::start("run-other-host", ws.base_url.clone(), true);
+    let dir = temp_config_dir();
+    let link = format!("https://elsewhere.example/meet/{SHARE_TOKEN}");
+    let (code, _, stderr) = run_cli_args(
+        &[
+            "done-when",
+            "--host",
+            &http.base_url,
+            "meeting",
+            "follow",
+            "--share",
+            &link,
+        ],
+        &dir,
+    );
+    assert_eq!((code, stderr.contains("--host")), (1, true), "{stderr}");
+    assert!(
+        http.requests()
+            .iter()
+            .all(|r| !r.target.contains(SHARE_TOKEN))
+    );
 }

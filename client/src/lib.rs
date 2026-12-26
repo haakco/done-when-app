@@ -30,8 +30,8 @@ pub use import::{
     import_workspace_with_options,
 };
 pub use items_api::{
-    APP_ITEM_KIND_PLAN, AppItemRead, AppPlanForecast, AppPlanSummary, DoneWhenItemLink,
-    DoneWhenItemsClient, USER_TOKEN_HEADER,
+    APP_ITEM_KIND_PLAN, AppItemRead, AppPlanForecast, AppPlanSummary, CounterCreate,
+    CounterProjectCreate, DoneWhenItemLink, DoneWhenItemsClient, USER_TOKEN_HEADER,
 };
 pub use local_store::{LocalRunSnapshot, LocalStore, OutboxOp, OutboxOpKind, StrandedWork};
 pub use session::{

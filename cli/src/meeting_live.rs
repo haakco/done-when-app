@@ -21,8 +21,9 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
 use crate::context::Context;
 use crate::error::{CliError, CliResult};
-use crate::links::{ItemKind, parse_link};
+use crate::links::{Access, ItemKind, parse_link};
 use crate::meeting::{load_run_snapshot, materialize_for_run, parse_tz, to_core_events};
+use crate::ops::require_host;
 
 /// Default polling interval while push is unavailable or disabled.
 pub const DEFAULT_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -196,6 +197,8 @@ pub enum LiveUpdate {
     },
     Error {
         message: String,
+        /// The meeting is gone or closed to this reader, so asking again cannot help.
+        ended: bool,
     },
 }
 
@@ -229,6 +232,7 @@ impl MeetingLiveWatcher {
                     Err(err) => {
                         let _ = upd_tx.send(LiveUpdate::Error {
                             message: format!("failed to start live runtime: {err}"),
+                            ended: true,
                         });
                         return;
                     }
@@ -371,6 +375,7 @@ async fn run_watcher(
             }
         };
 
+        let mut pulled = Pulled::Fresh;
         tokio::select! {
             biased;
             _ = &mut shutdown_rx => {
@@ -387,7 +392,7 @@ async fn run_watcher(
                         connect_grace_deadline = None;
                         set_mode(&mut mode, LiveMode::Live, None, &upd_tx);
                         next_poll = tokio::time::Instant::now() + config.live_safety_poll_interval;
-                        if pull_and_emit(
+                        pulled = pull_and_emit(
                             &target,
                             &mut last_snapshot,
                             LiveMode::Live,
@@ -396,11 +401,7 @@ async fn run_watcher(
                             &upd_tx,
                             &mut shutdown_rx,
                         )
-                        .await
-                        {
-                            close_subscriber(&mut subscriber).await;
-                            return;
-                        }
+                        .await;
                     }
                     None => {
                         subscriber = None;
@@ -443,7 +444,7 @@ async fn run_watcher(
                         &upd_tx,
                     );
                     next_poll = tokio::time::Instant::now() + config.poll_interval;
-                    if pull_and_emit(
+                    pulled = pull_and_emit(
                         &target,
                         &mut last_snapshot,
                         LiveMode::Polling,
@@ -452,11 +453,7 @@ async fn run_watcher(
                         &upd_tx,
                         &mut shutdown_rx,
                     )
-                    .await
-                    {
-                        close_subscriber(&mut subscriber).await;
-                        return;
-                    }
+                    .await;
                 }
             }
             () = tokio::time::sleep_until(next_poll) => {
@@ -466,7 +463,7 @@ async fn run_watcher(
                     LiveMode::Polling => config.poll_interval,
                 };
                 next_poll = tokio::time::Instant::now() + interval;
-                if pull_and_emit(
+                pulled = pull_and_emit(
                     &target,
                     &mut last_snapshot,
                     active_mode,
@@ -475,11 +472,16 @@ async fn run_watcher(
                     &upd_tx,
                     &mut shutdown_rx,
                 )
-                .await
-                {
-                    close_subscriber(&mut subscriber).await;
-                    return;
-                }
+                .await;
+            }
+        }
+        match pulled {
+            Pulled::Fresh => {}
+            // Also while live: the change that was announced has not been read yet.
+            Pulled::Failed => next_poll = tokio::time::Instant::now() + config.poll_interval,
+            Pulled::Stopped => {
+                close_subscriber(&mut subscriber).await;
+                return;
             }
         }
     }
@@ -571,8 +573,24 @@ async fn close_subscriber(sub: &mut Option<RealtimeChannelSubscriber>) {
     }
 }
 
-/// Pulls the latest snapshot and emits it when changed. Returns `true` if shutdown fired
-/// or the receiver hung up.
+enum Pulled {
+    Fresh,
+    /// The snapshot may be out of date until the next pull.
+    Failed,
+    /// Shutdown fired or the receiver hung up.
+    Stopped,
+}
+
+impl Pulled {
+    fn failed(upd_tx: &mpsc::Sender<LiveUpdate>, message: String, ended: bool) -> Self {
+        match upd_tx.send(LiveUpdate::Error { message, ended }) {
+            Ok(()) => Self::Failed,
+            Err(_) => Self::Stopped,
+        }
+    }
+}
+
+/// Pulls the latest snapshot and emits it when changed.
 async fn pull_and_emit(
     target: &Arc<Mutex<WatchTarget>>,
     last_snapshot: &mut Option<LocalRunSnapshot>,
@@ -581,7 +599,7 @@ async fn pull_and_emit(
     revision: Option<i64>,
     upd_tx: &mpsc::Sender<LiveUpdate>,
     shutdown_rx: &mut oneshot::Receiver<()>,
-) -> bool {
+) -> Pulled {
     let target_clone = Arc::clone(target);
     let handle = tokio::task::spawn_blocking(move || {
         let mut guard = target_clone
@@ -591,35 +609,36 @@ async fn pull_and_emit(
     });
     let res = tokio::select! {
         biased;
-        _ = shutdown_rx => return true,
+        _ = shutdown_rx => return Pulled::Stopped,
         res = handle => res,
     };
     match res {
         Ok(Ok(snap)) => {
-            if last_snapshot.as_ref() != Some(&snap) {
-                *last_snapshot = Some(snap.clone());
-                return upd_tx
-                    .send(LiveUpdate::Snapshot {
-                        snapshot: Box::new(snap),
-                        mode,
-                        source,
-                        revision,
-                    })
-                    .is_err();
+            if last_snapshot.as_ref() == Some(&snap) {
+                return Pulled::Fresh;
             }
-            false
+            *last_snapshot = Some(snap.clone());
+            let update = LiveUpdate::Snapshot {
+                snapshot: Box::new(snap),
+                mode,
+                source,
+                revision,
+            };
+            if upd_tx.send(update).is_err() {
+                Pulled::Stopped
+            } else {
+                Pulled::Fresh
+            }
         }
-        Ok(Err(err)) => upd_tx
-            .send(LiveUpdate::Error {
-                message: err.to_string(),
-            })
-            .is_err(),
-        Err(join_err) => upd_tx
-            .send(LiveUpdate::Error {
-                message: join_err.to_string(),
-            })
-            .is_err(),
+        Ok(Err(err)) => Pulled::failed(upd_tx, err.to_string(), is_ended(&err)),
+        Err(join_err) => Pulled::failed(upd_tx, join_err.to_string(), false),
     }
+}
+
+/// Whether the meeting was deleted, its share link was revoked or access to it was refused.
+fn is_ended(err: &ClientError) -> bool {
+    matches!(err, ClientError::SignIn(_))
+        || matches!(err.http_status(), Some(401 | 403 | 404 | 410))
 }
 
 fn set_mode(
@@ -634,9 +653,10 @@ fn set_mode(
     }
 }
 
+/// Whether the server says it has no live updates at all. Any other refusal may pass, so the
+/// subscriber keeps asking while polling fills in.
 fn is_realtime_unavailable(err: &ClientError) -> bool {
-    matches!(err.http_status(), Some(401 | 403 | 404 | 501 | 503))
-        || err.problem_code() == Some("realtime_unavailable")
+    err.http_status() == Some(501) || err.problem_code() == Some("realtime_unavailable")
 }
 
 /// Merge an incremental `RunSnapshot` from `/api/v1/share/{token}?sinceSeq=...` into the
@@ -899,7 +919,11 @@ impl FollowSink<'_> {
                 write_follow_event(&follow_ev, &snapshot, self.tz, self.json, self.out)?;
                 Ok(self.until_finished && snapshot.run.completed_at.is_some())
             }
-            LiveUpdate::Error { message } => {
+            LiveUpdate::Error {
+                message,
+                ended: true,
+            } => Err(CliError::Usage(format!("stopped following: {message}"))),
+            LiveUpdate::Error { message, .. } => {
                 let _ = writeln!(self.err, "done-when: live refresh warning: {message}");
                 Ok(false)
             }
@@ -913,6 +937,7 @@ fn load_follow_target(
 ) -> CliResult<(LocalRunSnapshot, WatchTarget, Arc<MeetingApiClient>)> {
     if let Some(raw_share) = options.share.as_deref() {
         let token = parse_share_token(raw_share)?;
+        require_host(ctx, raw_share)?;
         let api = ctx.public_meeting_api_client();
         let snap = api.get_shared_run(&token, None)?;
         let last_seq = snap.events.iter().map(|e| e.seq).max().unwrap_or(0);
@@ -1101,6 +1126,12 @@ pub fn parse_share_token(raw: &str) -> CliResult<String> {
     if let Some(link) = parse_link(trimmed)
         && matches!(link.kind, None | Some(ItemKind::Meeting))
     {
+        if link.access == Some(Access::Owner) {
+            return Err(CliError::Usage(
+                "that is an owner link, which can change the meeting; give its share link"
+                    .to_owned(),
+            ));
+        }
         return Ok(link.token);
     }
     if let Some(rest) = trimmed
@@ -1168,6 +1199,9 @@ mod tests {
             parse_share_token("https://done-when.custd.dev/share/shr_xyz").unwrap(),
             "shr_xyz"
         );
+        let owner = parse_share_token("https://done-when.custd.dev/edit/meet#own_1").unwrap_err();
+        assert!(owner.to_string().contains("owner link"));
+        assert!(!owner.to_string().contains("own_1"));
         assert!(parse_share_token("").is_err());
         assert!(parse_share_token("two words").is_err());
         assert!(parse_share_token("https://done-when.custd.dev/c/not-a-meeting").is_err());

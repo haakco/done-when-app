@@ -419,7 +419,9 @@ pub fn dispatch(
             print(out, json, &ops::sign_out(ctx, args.force)?)
         }
         Command::New(NewCommand::Counter(args)) => {
-            print(out, json, &ops::create_counter(ctx, &args.into())?)
+            let report = ops::create_counter(ctx, &args.into())?;
+            print(out, json, &report)?;
+            report.check_outcome()
         }
         Command::Add(args) => {
             let item = read_write_item(&args.item, input)?;

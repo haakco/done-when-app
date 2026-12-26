@@ -585,7 +585,7 @@ impl SyncClient {
     }
 
     fn replay_pending(&mut self, report: &mut FlushReport) -> ClientResult<()> {
-        let mut blocked_runs: HashSet<String> = self.store.blocked_run_ids()?.into_iter().collect();
+        let mut blocked_runs = self.store.blocked_run_ids()?;
         let mut after_seq = 0;
         let mut rewrites = 0;
 
@@ -613,11 +613,7 @@ impl SyncClient {
                 Err(err) if must_park(&err) => {
                     let message = err.to_string();
                     self.store.park_outbox_op(op.seq, &message)?;
-                    if op.blocks_run()
-                        && let Some(run_id) = op.run_id
-                    {
-                        blocked_runs.insert(run_id);
-                    }
+                    blocked_runs = self.store.blocked_run_ids()?;
                     report.last_error = Some(message);
                 }
                 Err(err) => {

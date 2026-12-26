@@ -27,6 +27,8 @@ pub const OWNER_TOKEN_HEADER: &str = "X-DoneWhen-Owner-Token";
 
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Error code used when an error answer is not Done When's own problem JSON.
+/// A meeting holds as many events or notes as the server accepts.
+pub(crate) const LIMIT_REACHED_CODE: &str = "limit_reached";
 pub(crate) const UNKNOWN_ANSWER_CODE: &str = "unknown_answer";
 /// Largest page the server's list routes serve.
 const TYPE_PAGE_SIZE: usize = 200;

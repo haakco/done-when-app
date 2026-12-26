@@ -4,6 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use chrono_tz::UTC;
+use done_when_client::dto::{RatingUpdate, UpdateRatingsRequest};
 use done_when_client::{MeetingApiClient, import_workspace};
 use done_when_core::{materialize_participants, parse_meeting_yaml};
 use rusqlite::{Connection, params};
@@ -373,7 +374,6 @@ fn workspace_import_reports_failures_continues_and_resumes_half_finished_runs() 
         [],
     )
     .expect("insert rg-ev-1");
-    drop(conn);
 
     let server = MockServer::start();
     // Simulate failure halfway through `run-half` (after create_run succeeds, note upsert fails).
@@ -409,6 +409,25 @@ fn workspace_import_reports_failures_continues_and_resumes_half_finished_runs() 
     assert!(half_before.notes.is_empty());
     assert!(half_before.run.completed_at.is_none());
 
+    // Someone rated on the server since the first pass: that rating is newer than the old file's.
+    conn.execute(
+        "INSERT INTO run_ratings (run_id, path, participant, score) VALUES ('run-half', 'updates/alex', 'Alex', 3)",
+        [],
+    )
+    .expect("insert rh rating");
+    let rated = RatingUpdate {
+        path: "updates/alex".into(),
+        participant: "Alex".into(),
+        score: Some(9),
+    };
+    api.update_ratings(
+        "run-half",
+        &UpdateRatingsRequest {
+            ratings: vec![rated],
+        },
+    )
+    .expect("rate on the server");
+
     // Fix broken.yaml, clear transient server failure, and add missing template so re-run completes cleanly!
     fs::write(meetings.join("broken.yaml"), RETRO_YML).expect("fix broken.yaml");
     fs::write(meetings.join("missing.yaml"), RETRO_YML).expect("add missing.yaml");
@@ -420,11 +439,13 @@ fn workspace_import_reports_failures_continues_and_resumes_half_finished_runs() 
     assert_eq!(pass2.types_imported, 2);
     assert_eq!(pass2.types_skipped, 1);
     assert_eq!(pass2.notes_imported, 1);
+    assert_eq!(pass2.ratings_imported, 0);
 
     let half_after = api.get_run("run-half", None).expect("run-half completed");
     assert_eq!(half_after.notes.len(), 1);
     assert_eq!(half_after.notes[0].body, "Must survive resume");
     assert!(half_after.run.completed_at.is_some());
+    assert_eq!(half_after.ratings[0].score, 9);
     assert!(api.get_run("run-missing-tpl", None).is_ok());
 
     // Third pass must be a pure idempotent no-op with zero writes.

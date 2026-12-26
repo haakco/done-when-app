@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use custd_sdk::{
     AppForecastStory, AppItemCreate, AppItemCreated, AppItemList, AppLinkCollectionEntry,
-    AppModelRun, AppModelRunRequest, AppReadOptions, Conditional, MeasurementForecastRun,
-    MeasurementForecastRunRequest, MeasurementObservationBulk, MeasurementObservationImport,
-    ProjectComplete, ProjectEstimate, ProjectEstimateCreate,
+    AppMeasurementProjectCreate, AppModelRun, AppModelRunRequest, AppReadOptions, Conditional,
+    MeasurementForecastRun, MeasurementForecastRunRequest, MeasurementObservationBulk,
+    MeasurementObservationImport, ProjectComplete, ProjectEstimate, ProjectEstimateCreate,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,25 @@ use crate::error::{ClientError, ClientResult};
 
 /// Item kind string for Done When plan items.
 pub const APP_ITEM_KIND_PLAN: &str = "plan";
+
+/// A new counter. The start value decides which way it counts, so it travels with the creation.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CounterCreate {
+    pub kind: String,
+    pub measurement_project: CounterProjectCreate,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CounterProjectCreate {
+    #[serde(flatten)]
+    pub project: AppMeasurementProjectCreate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+}
 
 /// Summary fields of a Done When plan returned on `/api/v1/app/item`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -171,6 +190,12 @@ impl DoneWhenItemsClient {
 
     /// Creates an item with its owner and share links.
     pub fn create_item(&self, request: &AppItemCreate) -> ClientResult<AppItemCreated> {
+        let mut resp = self.send("POST", ITEMS_PATH, None, Some(request), None)?;
+        decode_json(&mut resp)
+    }
+
+    /// Creates a counter with its owner and share links.
+    pub fn create_counter(&self, request: &CounterCreate) -> ClientResult<AppItemCreated> {
         let mut resp = self.send("POST", ITEMS_PATH, None, Some(request), None)?;
         decode_json(&mut resp)
     }

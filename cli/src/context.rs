@@ -133,10 +133,8 @@ impl Context {
         Store::load(&self.config_dir).map_err(|e| self.store_error(e))
     }
 
-    pub fn save_store(&self, store: &Store) -> CliResult<()> {
-        store
-            .save(&self.config_dir)
-            .map_err(|e| self.store_error(e))
+    pub fn update_store(&self, change: impl FnOnce(&mut Store)) -> CliResult<()> {
+        Store::update(&self.config_dir, change).map_err(|e| self.store_error(e))
     }
 
     fn store_error(&self, error: std::io::Error) -> CliError {

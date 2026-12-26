@@ -236,10 +236,9 @@ fn call_tool(ctx: &Context, params: &Value) -> Result<Value, String> {
         "add_measurement" => {
             let item = text_arg(&args, "item")?;
             let value = number_arg(&args, "value")?;
-            let at = match args.get("at") {
-                None | Some(Value::Null) => crate::time::now_rfc3339(),
-                Some(Value::String(at)) => ops::timestamp(at).map_err(|e| e.to_string())?,
-                Some(_) => return Err("argument \"at\" must be a string".to_owned()),
+            let at = match optional(&args, "at", text_arg)? {
+                None => crate::time::now_rfc3339(),
+                Some(at) => ops::timestamp(&at).map_err(|e| e.to_string())?,
             };
             as_json(
                 ops::add_measurements(ctx, &item, &[(at, value)], None).and_then(|report| {
@@ -276,14 +275,23 @@ fn counter_draft(args: &Value) -> Result<CounterDraft, String> {
     Ok(CounterDraft {
         name: text_arg(args, "name")?,
         target: number_arg(args, "target")?,
-        unit: args.get("unit").and_then(Value::as_str).map(str::to_owned),
-        start: args.get("start").and_then(Value::as_f64),
+        unit: optional(args, "unit", text_arg)?,
+        start: optional(args, "start", number_arg)?,
         started_at: None,
-        deadline: args
-            .get("deadline")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        deadline: optional(args, "deadline", text_arg)?,
     })
+}
+
+/// `None` when the argument is absent or null; a value of the wrong type is an error.
+fn optional<T>(
+    args: &Value,
+    name: &str,
+    read: fn(&Value, &str) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => read(args, name).map(Some),
+    }
 }
 
 fn text_arg(args: &Value, name: &str) -> Result<String, String> {
