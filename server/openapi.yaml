@@ -576,6 +576,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/IfNoneMatch"
       responses:
         "200":
@@ -766,6 +767,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/MeasurementRunFilter"
         - $ref: "#/components/parameters/AfterCursor"
         - $ref: "#/components/parameters/LimitQuery"
@@ -863,6 +865,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/AfterCursor"
         - $ref: "#/components/parameters/LimitQuery"
       responses:
@@ -1028,6 +1031,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/IfNoneMatch"
       responses:
         "200":
@@ -1053,6 +1057,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/AppRunUUID"
         - $ref: "#/components/parameters/IfNoneMatch"
       responses:
@@ -1079,6 +1084,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/IfNoneMatch"
       responses:
         "200":
@@ -1134,6 +1140,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
       responses:
         "200":
           description: Plan forecast result
@@ -1180,6 +1187,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
       requestBody:
         required: false
         content:
@@ -1198,6 +1206,10 @@ paths:
   /api/v1/app/models/runs:
     post:
       summary: Execute and persist a Monte Carlo run for an uncertainty model (optionally with sensitivity and VOI decision analysis)
+      description: >-
+        A bound input is read through its own link, or because the signed-in owner of the model bound an item they own.
+        Returns 403 `app_link_refused` naming the input once that link is revoked. A caller who owns the bound item
+        can always read it.
       tags: [App Models]
       security:
         - bearerAuth: []
@@ -1230,6 +1242,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/IfNoneMatch"
       responses:
         "200":
@@ -1255,6 +1268,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/AppRunUUID"
         - $ref: "#/components/parameters/IfNoneMatch"
       responses:
@@ -1281,6 +1295,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
       requestBody:
         required: true
         content:
@@ -1519,9 +1534,22 @@ components:
       name: item
       required: false
       description: >-
-        Item UUID. Without a link token it names the signed-in account's own item. With a dashboard link it opens an
+        Item UUID. Without a link token it names the signed-in account's own item, or with `via` an item inside one. With a dashboard link it opens an
         item in that dashboard, and with a plan link a current part of that plan, always as a read-only share view.
         A part is refused with 403 once its own link is revoked, and with 404 once it leaves the plan or expires.
+      schema:
+        type: string
+        format: uuid
+    AppViaQuery:
+      in: query
+      name: via
+      required: false
+      description: >-
+        Item UUID of a dashboard or plan that the signed-in account owns. `item` must then be a current member or part
+        of it, and opens exactly as it does through that container's link: a read-only share view without tokens.
+        Returns 403 `app_link_refused` when the account does not own the container or the part's link was revoked, 404
+        when the item is not in the container, and 403 `app_link_read_only` for writes. Ignored with a link token,
+        which already names its container.
       schema:
         type: string
         format: uuid

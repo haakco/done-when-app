@@ -122,27 +122,51 @@ func (s *Service) Store() *Store {
 	return s.store
 }
 
+// AccessRequest says who asks for which item. ViaUUID names the caller's own dashboard or plan that contains the
+// item. It matters only without a link token, because a token already names its container.
+type AccessRequest struct {
+	LinkToken    string
+	Account      *AccountIdentity
+	ItemUUID     string
+	ViaUUID      string
+	RequireWrite bool
+}
+
 // ResolveAccess authenticates an item operation from a link token and/or signed-in account.
-func (s *Service) ResolveAccess(ctx context.Context, linkToken string, account *AccountIdentity, itemQueryUUID string, requireWrite bool) (AccessContext, error) {
+func (s *Service) ResolveAccess(ctx context.Context, req AccessRequest) (AccessContext, error) {
 	now := s.Now()
-	if linkToken != "" {
-		link, item, err := s.store.GetLinkByTokenHash(ctx, HashToken(linkToken), now)
+	if req.LinkToken != "" {
+		link, item, err := s.store.GetLinkByTokenHash(ctx, HashToken(req.LinkToken), now)
 		if err != nil {
 			return AccessContext{}, err
 		}
-		return s.resolveLinkAccess(ctx, link, item, account, itemQueryUUID, requireWrite, now)
+		return s.resolveLinkAccess(ctx, link, item, req, now)
 	}
-	if account == nil || account.PrincipalID == "" {
+	if req.Account == nil || req.Account.PrincipalID == "" {
 		return AccessContext{}, newProblem(401, CodeSignInRequired, "Sign in required", "Present a link token or sign in.")
 	}
-	if itemQueryUUID == "" {
+	if req.ItemUUID == "" {
 		return AccessContext{}, newProblem(400, CodeInvalid, "Item required", "Provide the item UUID query parameter.")
 	}
-	item, err := s.store.GetItemByUUID(ctx, itemQueryUUID, now)
+	if req.ViaUUID == "" {
+		return s.ownItemAccess(ctx, req.Account, req.ItemUUID, now)
+	}
+	container, err := s.store.GetItemByUUID(ctx, req.ViaUUID, now)
 	if err != nil {
 		return AccessContext{}, err
 	}
-	if item.OwnerPrincipalID == nil || *item.OwnerPrincipalID != account.PrincipalID {
+	if !accountOwns(req.Account, container) {
+		return AccessContext{}, newProblem(403, CodeLinkRefused, "Access refused", "You do not own the item given as via.")
+	}
+	return s.memberAccess(ctx, container, req, now)
+}
+
+func (s *Service) ownItemAccess(ctx context.Context, account *AccountIdentity, itemUUID string, now time.Time) (AccessContext, error) {
+	item, err := s.store.GetItemByUUID(ctx, itemUUID, now)
+	if err != nil {
+		return AccessContext{}, err
+	}
+	if !accountOwns(account, item) {
 		return AccessContext{}, newProblem(403, CodeLinkRefused, "Access refused", "You do not own this item.")
 	}
 	return AccessContext{
@@ -153,43 +177,54 @@ func (s *Service) ResolveAccess(ctx context.Context, linkToken string, account *
 		Ownership:   OwnershipYours,
 		OwnerUserID: item.OwnerPrincipalID,
 		Account:     account,
-		IsReadOnly:  false,
 	}, nil
 }
 
-func (s *Service) resolveLinkAccess(ctx context.Context, link LinkRecord, item ItemRecord, account *AccountIdentity, itemQueryUUID string, requireWrite bool, now time.Time) (AccessContext, error) {
-	target := item
-	role := link.LinkRole
-	if itemQueryUUID != "" && itemQueryUUID != item.UUID {
-		member, err := s.memberItem(ctx, item, account, itemQueryUUID, now)
-		if err != nil {
-			return AccessContext{}, err
-		}
-		if requireWrite {
-			return AccessContext{}, newProblem(403, CodeReadOnlyLink, "Read-only access", "A dashboard or plan link cannot modify an item inside it.")
-		}
-		target = member
-		role = RoleShare
+func (s *Service) resolveLinkAccess(ctx context.Context, link LinkRecord, item ItemRecord, req AccessRequest, now time.Time) (AccessContext, error) {
+	if req.ItemUUID != "" && req.ItemUUID != item.UUID {
+		access, err := s.memberAccess(ctx, item, req, now)
+		access.ViaLinkID = &link.ID
+		return access, err
 	}
-	if requireWrite && role != RoleOwner {
+	if req.RequireWrite && link.LinkRole != RoleOwner {
 		return AccessContext{}, newProblem(403, CodeReadOnlyLink, "Read-only link", "This share link cannot make changes.")
 	}
-	viaLinkID := link.ID
 	return AccessContext{
-		ItemID:      target.ID,
-		ItemUUID:    target.UUID,
-		Kind:        target.Kind,
-		Role:        role,
-		Ownership:   ownershipFor(target.OwnerPrincipalID, account),
-		ViaLinkID:   &viaLinkID,
-		OwnerUserID: target.OwnerPrincipalID,
-		Account:     account,
-		IsReadOnly:  role != RoleOwner,
-		ViaPlan:     target.ID != item.ID && item.Kind == KindPlan,
+		ItemID:      item.ID,
+		ItemUUID:    item.UUID,
+		Kind:        item.Kind,
+		Role:        link.LinkRole,
+		Ownership:   ownershipFor(item.OwnerPrincipalID, req.Account),
+		ViaLinkID:   &link.ID,
+		OwnerUserID: item.OwnerPrincipalID,
+		Account:     req.Account,
+		IsReadOnly:  link.LinkRole != RoleOwner,
 	}, nil
 }
 
-// memberItem finds an item that a dashboard or plan link opens besides the dashboard or plan itself.
+// memberAccess opens an item inside a dashboard or plan that the caller may read, always as a read-only share view.
+func (s *Service) memberAccess(ctx context.Context, container ItemRecord, req AccessRequest, now time.Time) (AccessContext, error) {
+	member, err := s.memberItem(ctx, container, req.Account, req.ItemUUID, now)
+	if err != nil {
+		return AccessContext{}, err
+	}
+	if req.RequireWrite {
+		return AccessContext{}, newProblem(403, CodeReadOnlyLink, "Read-only access", "An item opened through its dashboard or plan cannot be changed.")
+	}
+	return AccessContext{
+		ItemID:      member.ID,
+		ItemUUID:    member.UUID,
+		Kind:        member.Kind,
+		Role:        RoleShare,
+		Ownership:   ownershipFor(member.OwnerPrincipalID, req.Account),
+		OwnerUserID: member.OwnerPrincipalID,
+		Account:     req.Account,
+		IsReadOnly:  true,
+		ViaPlan:     container.Kind == KindPlan,
+	}, nil
+}
+
+// memberItem finds an item that a dashboard or plan opens besides itself.
 func (s *Service) memberItem(ctx context.Context, container ItemRecord, account *AccountIdentity, itemUUID string, now time.Time) (ItemRecord, error) {
 	switch container.Kind {
 	case KindLinkCollection:
@@ -197,7 +232,7 @@ func (s *Service) memberItem(ctx context.Context, container ItemRecord, account 
 	case KindPlan:
 		return s.store.PlanPart(ctx, container, account, itemUUID, now)
 	default:
-		return ItemRecord{}, newProblem(403, CodeLinkRefused, "Wrong item", "This link does not open the requested item.")
+		return ItemRecord{}, newProblem(403, CodeLinkRefused, "Wrong item", "Only a dashboard or plan opens other items.")
 	}
 }
 
