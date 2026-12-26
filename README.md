@@ -29,17 +29,18 @@ This starts PostgreSQL 18 on `127.0.0.1:5439` and `done-when-server` on `http://
 
 ```sh
 cd server
-go run ./cmd/server migrate   # Apply embedded SQL migrations and exit
-go run ./cmd/server serve     # Run the HTTP API server (default)
-go run ./cmd/server expire    # Purge idle expired items once and exit
+go run ./cmd/server migrate                    # Apply embedded SQL migrations and exit
+go run ./cmd/server serve                      # Run the HTTP API server (default)
+go run ./cmd/server expire                     # Purge idle items and idle anonymous meetings once and exit
+go run ./cmd/server prune-anonymous-meetings --title-prefix "Review " --dry-run  # Preview or remove matching anonymous meetings
 ```
 
 Key environment variables:
 - `DATABASE_URL` (required) — PostgreSQL connection URI
 - `PORT` (default `8080`) — HTTP listen port
 - `RUN_MIGRATIONS_ON_START` (default `false`) — run migrations before accepting traffic
+- `MEETING_LINK_IDLE_EXPIRY_SECONDS` (default `7776000` / 90 days) — idle expiry for anonymous link-owned meetings (`owner_kind = 'link'`); signed-in account meetings never expire
 - `CUSTD_ISSUER` / `CUSTD_ENVIRONMENT_ID` / `CUSTD_AUTH_AUDIENCES` — optional JWT account verification
-- `INTERNAL_TOKEN` — optional bearer secret for `POST /api/v1/internal/expire`
 
 Health probes: `GET /healthz` (liveness) and `GET /readyz` (PostgreSQL readiness).
 
