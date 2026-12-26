@@ -1214,4 +1214,43 @@ describe("F96, F98, F99, F100, F101 page-level guarantees", () => {
       expect(screen.getByRole("heading", { level: 1, name: /Finished/ })).toBeTruthy();
     });
   });
+
+  it("the summary uses the roll call that was taken, not the meeting type's names", async () => {
+    const snapshot = makeSnapshot({
+      run: {
+        ...makeSnapshot().run,
+        resolvedTemplateYaml: `title: Standup
+durationMinutes: 10
+participants: [Alex, Blair]
+sections:
+  - title: Updates
+    slug: updates
+    weight: 1
+    todos:
+      - kind: participants
+        order: sequential
+`,
+        completedAt: "2026-12-26T09:10:00.000Z",
+      },
+      rollCall: {
+        runId: "run-s15",
+        data: { original: ["Alex", "Blair"], present: ["Alex", "Gina"], additional: ["Gina"] },
+        revision: 1,
+        updatedAt: STARTED_AT,
+      },
+    });
+    const client = new MeetingHudApiClient({ bearerToken: "t", fetchImpl: () => Promise.resolve(jsonResp(snapshot)) });
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={["/meet/summary/run-s15"]}>
+          <Routes>
+            <Route path="/meet/summary/:runId" element={<MeetingSummaryPage client={client} desktopBridge={null} />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const table = await screen.findByRole("table");
+    expect(table.textContent).toContain("Gina");
+    expect(table.textContent).not.toContain("Blair");
+  });
 });
