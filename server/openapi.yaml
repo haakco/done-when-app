@@ -1100,6 +1100,8 @@ paths:
           $ref: "#/components/responses/AppProblemBadRequest"
         "403":
           $ref: "#/components/responses/AppProblemForbidden"
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
         "409":
           $ref: "#/components/responses/AppProblemConflict"
   /api/v1/app/item/plan/forecast:
@@ -1493,7 +1495,10 @@ components:
       in: query
       name: item
       required: false
-      description: Item UUID when addressing a claimed item via signed-in account token instead of a link token
+      description: >-
+        Item UUID. Without a link token it names the signed-in account's own item. With a dashboard link it opens an
+        item in that dashboard, and with a plan link a current part of that plan, always as a read-only share view.
+        A part is refused with 403 once its own link is revoked, and with 404 once it leaves the plan or expires.
       schema:
         type: string
         format: uuid
@@ -2533,7 +2538,11 @@ components:
               prerequisites:
                 type: array
                 items: { type: string, format: uuid }
-              linkToken: { type: string }
+              linkToken:
+                type: string
+                description: >-
+                  Needed only for a part that is new to the plan and that the signed-in caller does not own.
+                  Omit it for a part already in the plan, whose stored access is checked again and kept.
     AppModelVersionCreateRequest:
       type: object
       required: [quantities]

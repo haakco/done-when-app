@@ -213,6 +213,8 @@ type AccessContext struct {
 	OwnerUserID *string
 	Account     *AccountIdentity
 	IsReadOnly  bool
+	// ViaPlan marks a part opened through its plan's link, which must never hand out tokens for other items.
+	ViaPlan bool
 }
 
 // ItemDTO mirrors AppItem.

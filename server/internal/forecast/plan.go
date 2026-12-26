@@ -92,6 +92,9 @@ type PlanForecastResult struct {
 	Order               []string            `json:"order"`
 }
 
+// maxDrawDays keeps a sampled duration inside time.Duration, which overflows past 106,751 days.
+const maxDrawDays = 100_000
+
 type visitState uint8
 
 const (
@@ -288,6 +291,7 @@ func collectNeededParts(order []PlanPart, result *PlanForecastResult) map[string
 
 func resolvePlanDraws(input PlanInput, order []PlanPart, needed map[string]bool) map[string][]*time.Duration {
 	rng := newSeededRNG(input.Seed)
+	horizonDays := min(input.Horizon.Sub(input.AsOf).Hours()/hoursPerDay, maxDrawDays)
 	resolved := make(map[string][]*time.Duration, len(order))
 	for _, part := range order {
 		if (!part.Required && !needed[part.UUID]) || part.CompletedAt != nil {
@@ -301,18 +305,22 @@ func resolvePlanDraws(input PlanInput, order []PlanPart, needed map[string]bool)
 			resolved[part.UUID] = make([]*time.Duration, input.Simulations)
 			continue
 		}
-		resolved[part.UUID] = sampleDurationDraws(*part.DurationDays, part.NeverFraction, input.Simulations, rng)
+		resolved[part.UUID] = sampleDurationDraws(*part.DurationDays, part.NeverFraction, horizonDays, input.Simulations, rng)
 	}
 	return resolved
 }
 
-func sampleDurationDraws(r DurationRange, neverFraction float64, count int, rng *rand.Rand) []*time.Duration {
+// sampleDurationDraws leaves a draw nil when it never finishes or ends past the horizon.
+func sampleDurationDraws(r DurationRange, neverFraction, horizonDays float64, count int, rng *rand.Rand) []*time.Duration {
 	draws := make([]*time.Duration, count)
 	for i := range count {
 		if neverFraction > 0 && rng.Float64() < neverFraction {
 			continue
 		}
 		days := sampleTriangular(r.Min, r.Mode, r.Max, rng)
+		if days > horizonDays {
+			continue
+		}
 		d := time.Duration(math.Round(days * float64(24*time.Hour)))
 		draws[i] = &d
 	}

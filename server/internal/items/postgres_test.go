@@ -96,18 +96,20 @@ func setupTestEnv(t *testing.T) *testEnv {
 	env.handler = items.NewHandler(env.svc, items.HandlerConfig{
 		Now:            nowFn,
 		WriteErrorHook: func(_ *http.Request, err error) { t.Logf("internal error: %v", err) },
-		VerifyAccount: func(_ context.Context, tok string) (items.AccountIdentity, error) {
-			switch tok {
-			case "acct-a":
-				return items.AccountIdentity{PrincipalID: "user-a", Email: "a@example.com", EmailVerified: true}, nil
-			case "acct-b":
-				return items.AccountIdentity{PrincipalID: "user-b", Email: "b@example.com", EmailVerified: true}, nil
-			default:
-				return items.AccountIdentity{}, items.ErrUserRefused
-			}
-		},
+		VerifyAccount:  testAccount,
 	})
 	return env
+}
+
+func testAccount(_ context.Context, tok string) (items.AccountIdentity, error) {
+	switch tok {
+	case "acct-a":
+		return items.AccountIdentity{PrincipalID: "user-a", Email: "a@example.com", EmailVerified: true}, nil
+	case "acct-b":
+		return items.AccountIdentity{PrincipalID: "user-b", Email: "b@example.com", EmailVerified: true}, nil
+	default:
+		return items.AccountIdentity{}, items.ErrUserRefused
+	}
 }
 
 func doReq(t *testing.T, h http.Handler, method, path string, body any, headers map[string]string) *httptest.ResponseRecorder {

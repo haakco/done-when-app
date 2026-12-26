@@ -598,12 +598,12 @@ func (s *Store) loadCounterProgress(ctx context.Context, proj measurementProject
 }
 
 type validatedObservationRow struct {
-	idx       int
-	seriesID  int64
-	obsUUID   string
-	idemp     *string
-	obsAt     time.Time
-	value     float64
+	idx      int
+	seriesID int64
+	obsUUID  string
+	idemp    *string
+	obsAt    time.Time
+	value    float64
 }
 
 // AddMeasurements validates every row before saving, inserts idempotently, and updates target completion when reached.
@@ -1141,6 +1141,11 @@ func (s *Store) CreateEstimate(ctx context.Context, itemID int64, req CreateEsti
 			return ProjectEstimateDTO{}, newProblem(400, CodeInvalid, "Invalid estimatedAt", err.Error())
 		}
 		estAt = t
+	}
+	for field, at := range map[string]time.Time{"lowDate": low, "highDate": high, "estimatedAt": estAt} {
+		if err := validateMeasurementTime(at, field); err != nil {
+			return ProjectEstimateDTO{}, err
+		}
 	}
 	var out ProjectEstimateDTO
 	err = s.pool.QueryRow(ctx, `

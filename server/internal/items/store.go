@@ -12,10 +12,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const tokenRandomBytes = 32
+const (
+	tokenRandomBytes = 32
+	deadlockDetected = "40P01" // PostgreSQL error code
+)
 
 // Store provides PostgreSQL persistence for Done When items.
 type Store struct {
@@ -701,6 +705,24 @@ func (s *Store) PruneOldRuns(ctx context.Context, now time.Time, maxKeepPerItem 
 	}
 	res.ModelRunsDeleted = tag.RowsAffected()
 	return res, nil
+}
+
+// inTx runs fn in a transaction and retries once when PostgreSQL picked it as a deadlock victim.
+func (s *Store) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
+	err := pgx.BeginFunc(ctx, s.pool, fn)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == deadlockDetected {
+		return pgx.BeginFunc(ctx, s.pool, fn)
+	}
+	return err
+}
+
+// lockItemTx locks the item row. Every multi-table write takes it first so that writers never deadlock.
+func lockItemTx(ctx context.Context, tx pgx.Tx, itemID int64) error {
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM dw_items WHERE id = $1 FOR UPDATE`, itemID); err != nil {
+		return fmt.Errorf("lock item: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) touchItem(ctx context.Context, itemID int64, now time.Time) error {

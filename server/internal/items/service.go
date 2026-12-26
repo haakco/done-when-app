@@ -160,17 +160,14 @@ func (s *Service) resolveLinkAccess(ctx context.Context, link LinkRecord, item I
 	target := item
 	role := link.LinkRole
 	if itemQueryUUID != "" && itemQueryUUID != item.UUID {
-		if item.Kind != KindLinkCollection {
-			return AccessContext{}, newProblem(403, CodeLinkRefused, "Wrong item", "This link does not open the requested item.")
-		}
-		child, err := s.store.CollectionContainsItem(ctx, item.ID, itemQueryUUID, now)
+		member, err := s.memberItem(ctx, item, account, itemQueryUUID, now)
 		if err != nil {
 			return AccessContext{}, err
 		}
 		if requireWrite {
-			return AccessContext{}, newProblem(403, CodeReadOnlyLink, "Read-only access", "A dashboard link cannot modify a member item.")
+			return AccessContext{}, newProblem(403, CodeReadOnlyLink, "Read-only access", "A dashboard or plan link cannot modify an item inside it.")
 		}
-		target = child
+		target = member
 		role = RoleShare
 	}
 	if requireWrite && role != RoleOwner {
@@ -187,7 +184,20 @@ func (s *Service) resolveLinkAccess(ctx context.Context, link LinkRecord, item I
 		OwnerUserID: target.OwnerPrincipalID,
 		Account:     account,
 		IsReadOnly:  role != RoleOwner,
+		ViaPlan:     target.ID != item.ID && item.Kind == KindPlan,
 	}, nil
+}
+
+// memberItem finds an item that a dashboard or plan link opens besides the dashboard or plan itself.
+func (s *Service) memberItem(ctx context.Context, container ItemRecord, account *AccountIdentity, itemUUID string, now time.Time) (ItemRecord, error) {
+	switch container.Kind {
+	case KindLinkCollection:
+		return s.store.CollectionContainsItem(ctx, container.ID, itemUUID, now)
+	case KindPlan:
+		return s.store.PlanPart(ctx, container, account, itemUUID, now)
+	default:
+		return ItemRecord{}, newProblem(403, CodeLinkRefused, "Wrong item", "This link does not open the requested item.")
+	}
 }
 
 func ownershipFor(ownerPrincipalID *string, account *AccountIdentity) string {
@@ -291,6 +301,11 @@ func (s *Service) ReadItem(ctx context.Context, access AccessContext) (ItemReadD
 	}
 	if err := s.populateKindRead(ctx, rec, &dto, now); err != nil {
 		return ItemReadDTO{}, "", err
+	}
+	if access.ViaPlan && dto.LinkCollection != nil {
+		for i := range dto.LinkCollection.Entries {
+			dto.LinkCollection.Entries[i].ShareToken = ""
+		}
 	}
 	return dto, computeETag(dto), nil
 }
@@ -484,16 +499,23 @@ func (s *Service) UpdatePlan(ctx context.Context, access AccessContext, req Plan
 	return read, err
 }
 
-// PlanForecast computes (or returns cached) real Monte Carlo forecast for a plan.
+// PlanForecast returns the stored forecast while it is current and takes a calculation slot only to compute.
 func (s *Service) PlanForecast(ctx context.Context, access AccessContext) (PlanForecastDTO, error) {
+	calcCtx, cancel := context.WithTimeout(ctx, s.modelCalcTimeout)
+	defer cancel()
+	in, err := s.store.gatherPlanForecast(calcCtx, access, s.Now())
+	if err != nil {
+		return PlanForecastDTO{}, err
+	}
+	if cached, ok := s.store.cachedPlanForecast(calcCtx, in); ok {
+		return cached, nil
+	}
 	release, err := s.acquireModelCalcSlot(access)
 	if err != nil {
 		return PlanForecastDTO{}, err
 	}
 	defer release()
-	calcCtx, cancel := context.WithTimeout(ctx, s.modelCalcTimeout)
-	defer cancel()
-	return s.store.ComputeAndStorePlanForecast(calcCtx, access, s.Now())
+	return s.store.computePlanForecast(calcCtx, in)
 }
 
 // AddCollectionEntry resolves the pasted token and appends it to a link_collection item.
