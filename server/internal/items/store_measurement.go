@@ -707,6 +707,9 @@ func validateBatchObservations(rows []MeasurementRowRequest, seriesMap map[strin
 		} else if _, err := uuid.Parse(obsUUID); err != nil {
 			return nil, newProblem(400, CodeInvalid, "Invalid measurement row", fmt.Sprintf("row %d: observationUuid must be a valid UUID", i))
 		}
+		if err := validateTexts(textField{"idempotencyKey", row.IdempotencyKey, maxCodeBytes}); err != nil {
+			return nil, newProblem(400, CodeInvalid, "Invalid measurement row", fmt.Sprintf("row %d: %s", i, err.Error()))
+		}
 		var idemp *string
 		if row.IdempotencyKey != "" {
 			k := row.IdempotencyKey
@@ -1074,6 +1077,9 @@ func (s *Store) CreateRun(ctx context.Context, itemID int64, req CreateRunReques
 	if strings.TrimSpace(req.ProjectCode) == "" {
 		return ItemRunDTO{}, newProblem(400, CodeInvalid, "Invalid projectCode", "projectCode is required.")
 	}
+	if err := validateTexts(textField{"projectCode", req.ProjectCode, maxCodeBytes}, textField{"name", req.Name, maxNameBytes}); err != nil {
+		return ItemRunDTO{}, err
+	}
 	if req.StartValue != nil {
 		if err := validateMeasurementNumber(*req.StartValue, "startValue"); err != nil {
 			return ItemRunDTO{}, err
@@ -1184,6 +1190,9 @@ func (s *Store) ListRuns(ctx context.Context, itemID int64, after string, limit 
 
 // CreateEstimate records a delivery estimate on a measurement project.
 func (s *Store) CreateEstimate(ctx context.Context, itemID int64, req CreateEstimateRequest, now time.Time) (ProjectEstimateDTO, error) {
+	if err := validateTexts(textField{"note", req.Note, maxTextBytes}); err != nil {
+		return ProjectEstimateDTO{}, err
+	}
 	proj, err := s.loadMeasurementProject(ctx, itemID)
 	if err != nil {
 		return ProjectEstimateDTO{}, err

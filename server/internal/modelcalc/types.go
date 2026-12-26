@@ -18,6 +18,9 @@ const (
 	MaxFormulaNodes    = 512
 	HistogramBinCount  = 20
 	MaxScatterPoints   = 500
+
+	// maxMagnitude keeps the sum of squares over MaxSampleCount samples finite.
+	maxMagnitude = 1e150
 )
 
 // QuantityKind identifies whether a quantity is sampled directly or computed.

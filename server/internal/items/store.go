@@ -365,15 +365,31 @@ func (s *Store) DeleteLink(ctx context.Context, itemID int64, linkUUID string, n
 	if err := validateUUID(linkUUID, "linkUuid"); err != nil {
 		return err
 	}
-	tag, err := s.pool.Exec(ctx, `DELETE FROM dw_item_links WHERE item_id = $1 AND uuid = $2::uuid`, itemID, linkUUID)
-	if err != nil {
-		return fmt.Errorf("delete link: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return newProblem(404, CodeNotFound, "Not found", "Link not found for this item.")
-	}
-	_ = s.touchItem(ctx, itemID, now)
-	return nil
+	return s.inTx(ctx, func(tx pgx.Tx) error {
+		if err := lockItemTx(ctx, tx, itemID); err != nil {
+			return err
+		}
+		var lastWayIn bool
+		if err := tx.QueryRow(ctx, `
+			SELECT i.owner_principal_id IS NULL
+			   AND EXISTS (SELECT 1 FROM dw_item_links WHERE item_id = $1 AND uuid = $2::uuid AND link_role = $3)
+			   AND NOT EXISTS (SELECT 1 FROM dw_item_links WHERE item_id = $1 AND uuid <> $2::uuid AND link_role = $3)
+			FROM dw_items i WHERE i.id = $1
+		`, itemID, linkUUID, RoleOwner).Scan(&lastWayIn); err != nil {
+			return fmt.Errorf("check last owner link: %w", err)
+		}
+		if lastWayIn {
+			return newProblem(409, CodeConflict, "Last owner link", "Nobody could edit this item without its last owner link. Rotate the link, or claim or delete the item.")
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM dw_item_links WHERE item_id = $1 AND uuid = $2::uuid`, itemID, linkUUID)
+		if err != nil {
+			return fmt.Errorf("delete link: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return newProblem(404, CodeNotFound, "Not found", "Link not found for this item.")
+		}
+		return touchItemTx(ctx, tx, itemID, now)
+	})
 }
 
 // ClaimItem assigns an unowned item to principalID; repeat by same principal succeeds.

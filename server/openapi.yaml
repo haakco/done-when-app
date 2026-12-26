@@ -689,6 +689,7 @@ paths:
   /api/v1/app/item/links/{linkUuid}:
     delete:
       summary: Revoke a link on an item
+      description: The last owner link of an item without an owner account cannot be revoked and returns 409.
       tags: [App Links]
       security:
         - bearerAuth: []
@@ -705,6 +706,8 @@ paths:
           $ref: "#/components/responses/AppProblemForbidden"
         "404":
           $ref: "#/components/responses/AppProblemNotFound"
+        "409":
+          $ref: "#/components/responses/AppProblemConflict"
   /api/v1/app/item/entries:
     post:
       summary: Add a shared item to a link collection (dashboard)
@@ -1593,7 +1596,9 @@ components:
         default: 200
   responses:
     AppProblemBadRequest:
-      description: Invalid request input
+      description: >-
+        Invalid request input. Text with a NUL character is refused, and so are names over 1024 bytes, codes and
+        idempotency keys over 256 bytes, and descriptions, notes, and definitions of done over 64 KiB.
       content:
         application/json:
           schema:

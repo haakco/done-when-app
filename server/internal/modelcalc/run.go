@@ -219,8 +219,8 @@ func validateRunTargets(m *compiledModel, sensitivityOutput string, decision *De
 	if decision.Output == "" || m.quantities[decision.Output] == nil {
 		return newError(ErrUnknownOutput, decision.Output, errors.New("decision output is not a quantity"))
 	}
-	if math.IsNaN(decision.Threshold) || math.IsInf(decision.Threshold, 0) ||
-		math.IsNaN(decision.ValuePerUnit) || math.IsInf(decision.ValuePerUnit, 0) ||
+	if math.IsNaN(decision.Threshold) || math.Abs(decision.Threshold) > maxMagnitude ||
+		math.IsNaN(decision.ValuePerUnit) || decision.ValuePerUnit > maxMagnitude ||
 		decision.ValuePerUnit <= 0 {
 		return newError(ErrInvalidDecision, decision.Output,
 			errors.New("decision needs a finite threshold and a positive valuePerUnit"))
@@ -257,6 +257,10 @@ func (s *runState) evaluateAll() error {
 			s.failures[name] = fail
 			continue
 		}
+		if fail := outOfRange(name, samples); fail != nil {
+			s.failures[name] = fail
+			continue
+		}
 		s.values[name] = samples
 	}
 	return nil
@@ -266,6 +270,16 @@ func (s *runState) upstreamFailure(q *compiledQuantity) *Error {
 	for _, ref := range q.refs() {
 		if s.failures[ref] != nil {
 			return newError(ErrUpstreamFailed, q.name, fmt.Errorf("reads failed quantity %q", ref))
+		}
+	}
+	return nil
+}
+
+// outOfRange fails a quantity whose spread could not be computed without overflowing.
+func outOfRange(name string, samples []float64) *Error {
+	for i, v := range samples {
+		if math.Abs(v) > maxMagnitude {
+			return newError(ErrNonFinite, name, fmt.Errorf("sample %d is outside the supported range", i))
 		}
 	}
 	return nil

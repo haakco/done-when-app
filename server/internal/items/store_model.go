@@ -11,9 +11,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/haakco/done-when-app/server/internal/modelcalc"
 )
+
+// dataExceptionClass starts the PostgreSQL error codes for values it refuses, such as NUL text inside JSON.
+const dataExceptionClass = "22"
 
 type modelRow struct {
 	ID            int64
@@ -69,6 +73,9 @@ func insertModelVersionTx(
 	ctx context.Context, tx pgx.Tx, itemID, modelID int64,
 	versionNumber int, note string, quantities json.RawMessage, links modelLinkSource, now time.Time,
 ) (ModelVersionDTO, error) {
+	if err := validateTexts(textField{"note", note, maxTextBytes}); err != nil {
+		return ModelVersionDTO{}, err
+	}
 	parsed, err := validateModelQuantitiesJSON(quantities)
 	if err != nil {
 		return ModelVersionDTO{}, err
@@ -80,6 +87,10 @@ func insertModelVersionTx(
 		VALUES ($1::uuid, $2, $3, $4, $5, $6::jsonb, $7)
 		RETURNING id
 	`, verUUID, itemID, modelID, versionNumber, note, quantities, now).Scan(&versionID)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && strings.HasPrefix(pgErr.Code, dataExceptionClass) {
+		return ModelVersionDTO{}, newProblem(400, CodeInvalid, "Invalid quantities", "quantities contain text or numbers that cannot be stored.")
+	}
 	if err != nil {
 		return ModelVersionDTO{}, fmt.Errorf("insert model version: %w", err)
 	}

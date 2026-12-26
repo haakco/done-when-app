@@ -51,9 +51,12 @@ var (
 		"::1/128",     // IPv6 loopback
 		"100::/64",    // IPv6 discard
 		"2001:db8::/32",
-		"fc00::/7",  // IPv6 ULA
-		"fe80::/10", // IPv6 link-local
-		"ff00::/8",  // IPv6 multicast
+		"64:ff9b::/96",   // NAT64, reaches any IPv4 address
+		"64:ff9b:1::/48", // Local-use NAT64
+		"2002::/16",      // 6to4, reaches any IPv4 address
+		"fc00::/7",       // IPv6 ULA
+		"fe80::/10",      // IPv6 link-local
+		"ff00::/8",       // IPv6 multicast
 	)
 )
 
@@ -224,6 +227,7 @@ func NewHTTPAlertDispatcherWithResolver(client *http.Client, emailSender EmailAl
 		baseTransport = http.DefaultTransport.(*http.Transport).Clone()
 	}
 	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	baseTransport.Proxy = nil // a proxy would resolve the host itself and skip the address check
 	baseTransport.DialContext = buildSSRFSafeDialContext(dialer, resolver)
 	hardened := &http.Client{
 		Timeout:   timeout,
@@ -405,7 +409,7 @@ func (d *HTTPAlertDispatcher) postJSON(ctx context.Context, endpoint string, bod
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return AlertDispatchResult{ErrorClass: "invalid_request", Err: err}
+		return AlertDispatchResult{ErrorClass: "invalid_request", Err: errors.New("invalid webhook endpoint")}
 	}
 	for k, v := range headers {
 		if v != "" {
@@ -414,6 +418,11 @@ func (d *HTTPAlertDispatcher) postJSON(ctx context.Context, endpoint string, bod
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
+		// url.Error repeats the endpoint, whose path is the secret of a Slack webhook.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		if errors.Is(err, errWebhookNonPublicIP) || errors.Is(err, errWebhookRedirectBlocked) {
 			return AlertDispatchResult{ErrorClass: "ssrf_blocked", Err: err}
 		}

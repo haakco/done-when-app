@@ -247,6 +247,9 @@ func (s *Service) CreateItem(ctx context.Context, req CreateItemRequest, account
 }
 
 func validateCreateItem(req CreateItemRequest) error {
+	if err := req.validateTexts(); err != nil {
+		return err
+	}
 	switch req.Kind {
 	case KindMeasurementProject, KindLinkCollection, KindPlan, KindUncertaintyModel:
 	default:
@@ -394,6 +397,9 @@ func (s *Service) ClaimItem(ctx context.Context, linkToken string, account *Acco
 
 // UpdateSettings updates item settings, recomputing any existing forecast when deliveryTargetDate changes.
 func (s *Service) UpdateSettings(ctx context.Context, access AccessContext, req UpdateSettingsRequest) (ItemReadDTO, error) {
+	if err := req.validateTexts(); err != nil {
+		return ItemReadDTO{}, err
+	}
 	if req.IdleExpirySeconds != nil {
 		v := *req.IdleExpirySeconds
 		if v < MinIdleExpirySeconds || v > MaxIdleExpirySeconds {
