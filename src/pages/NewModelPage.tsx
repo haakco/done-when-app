@@ -1,7 +1,7 @@
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { useNavigate } from "react-router";
-import { ExpiryField } from "../components/ExpiryField";
+import { CreateExpiryField } from "../components/ExpiryField";
 import { Field } from "../components/Field";
 import { WriteError } from "../components/ItemStates";
 import { WithData } from "../components/WithData";
@@ -81,7 +81,7 @@ function ModelForm({ data }: { data: DoneWhenData }) {
           <Field label="Description" hint="Optional">
             {(control) => <textarea {...control} value={description} onChange={(event) => { setDescription(event.target.value); }} />}
           </Field>
-          <ExpiryField value={expiry} onChange={setExpiry} />
+          <CreateExpiryField value={expiry} onChange={setExpiry} />
         </div>
       </details>
       <WriteError error={create.error} />

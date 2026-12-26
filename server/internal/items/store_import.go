@@ -3,6 +3,7 @@ package items
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -76,11 +77,16 @@ func (s *Store) ImportBundle(ctx context.Context, bundle ExportBundle) (ImportSu
 func importItemsTx(ctx context.Context, tx pgx.Tx, list []ExportItem, m *importMaps, summary *ImportSummary) error {
 	for _, it := range list {
 		var id int64
+		var expiresAt *time.Time
+		if it.OwnerPrincipalID == nil || *it.OwnerPrincipalID == "" {
+			t := it.ExpiresAt
+			expiresAt = &t
+		}
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO dw_items (uuid, kind, owner_principal_id, name, revision, idle_expiry_seconds, created_at, updated_at, expires_at)
 			VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9)
 			ON CONFLICT (uuid) DO NOTHING
-		`, it.UUID, it.Kind, it.OwnerPrincipalID, it.Name, it.Revision, it.IdleExpirySeconds, it.CreatedAt, it.UpdatedAt, it.ExpiresAt)
+		`, it.UUID, it.Kind, it.OwnerPrincipalID, it.Name, it.Revision, it.IdleExpirySeconds, it.CreatedAt, it.UpdatedAt, expiresAt)
 		if err != nil {
 			return fmt.Errorf("import item %s: %w", it.UUID, err)
 		}

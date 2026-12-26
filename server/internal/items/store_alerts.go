@@ -125,7 +125,7 @@ func (s *Store) AddAlertRule(ctx context.Context, itemID int64, spec AlertRuleSp
 			UPDATE dw_items
 			SET idle_expiry_seconds = GREATEST(idle_expiry_seconds, $2),
 			    expires_at = $3::timestamptz + (GREATEST(idle_expiry_seconds, $2) * INTERVAL '1 second')
-			WHERE id = $1 AND idle_expiry_seconds < $2
+			WHERE id = $1 AND expires_at IS NOT NULL AND idle_expiry_seconds < $2
 		`, itemID, requiredExpiry, now); err != nil {
 			return AlertRuleDTO{}, fmt.Errorf("extend item expiry for stale rule: %w", err)
 		}
@@ -419,7 +419,7 @@ func (s *Store) ListStaleEstimateCandidates(ctx context.Context, now time.Time) 
 		FROM dw_item_alert_rules r
 		JOIN dw_items i ON i.id = r.item_id
 		JOIN dw_measurement_estimates e ON e.item_id = i.id
-		WHERE r.rule_type = $1 AND i.expires_at > $2
+		WHERE r.rule_type = $1 AND (i.expires_at IS NULL OR i.expires_at > $2)
 		GROUP BY i.id
 	`, AlertRuleEstimateStale, now.UTC())
 	if err != nil {

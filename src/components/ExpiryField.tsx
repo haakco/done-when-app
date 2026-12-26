@@ -1,5 +1,6 @@
 import { useId } from "react";
 import { EXPIRY_OPTIONS } from "../lib/expiry";
+import { useSession } from "./Session";
 
 type ExpiryFieldProps = { value: number; onChange: (seconds: number) => void };
 
@@ -27,4 +28,13 @@ export function ExpiryField({ value, onChange }: ExpiryFieldProps) {
       </span>
     </div>
   );
+}
+
+/** Expiry control on creation forms: signed-in items stay until deleted. */
+export function CreateExpiryField(props: ExpiryFieldProps) {
+  const session = useSession();
+  if (session.signedIn) {
+    return <p className="small muted">Kept in your account until you delete it.</p>;
+  }
+  return <ExpiryField {...props} />;
 }

@@ -517,7 +517,7 @@ export class FakeCustd {
         version: item.version,
         idleExpirySeconds: item.idleExpirySeconds,
         updatedAt: item.updatedAt,
-        expiresAt: new Date(Date.parse(item.updatedAt) + item.idleExpirySeconds * 1000).toISOString(),
+        expiresAt: item.ownerUser ? "" : new Date(Date.parse(item.updatedAt) + item.idleExpirySeconds * 1000).toISOString(),
       },
     };
     if (caller.role === "owner") {

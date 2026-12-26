@@ -8,7 +8,7 @@ import { parseMeasurementCsv, type CsvRowError } from "../lib/csv";
 import { dateInputToRfc3339 } from "../lib/dates";
 import { DEFAULT_EXPIRY_SECONDS } from "../lib/expiry";
 import { ownerPath } from "../lib/links";
-import { ExpiryField } from "./ExpiryField";
+import { CreateExpiryField } from "./ExpiryField";
 import { Field } from "./Field";
 import { MethodField } from "./MethodField";
 import { CsvField } from "./MeasurementForms";
@@ -83,7 +83,7 @@ export function CounterForm({ data, moreOpen = false }: CounterFormProps) {
             rowErrors={rowErrors}
           />
           <MethodField value={method} onChange={setMethod} />
-          <ExpiryField value={expiry} onChange={setExpiry} />
+          <CreateExpiryField value={expiry} onChange={setExpiry} />
         </div>
       </details>
       <WriteError error={create.error} />
