@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/haakco/done-when-app/server/internal/modelcalc"
 )
 
 type modelRow struct {
@@ -22,11 +26,24 @@ type modelRow struct {
 	UpdatedAt     time.Time
 }
 
+func validateModelQuantitiesJSON(quantities json.RawMessage) ([]modelcalc.Quantity, error) {
+	if len(quantities) == 0 || !json.Valid(quantities) {
+		return nil, newProblem(400, CodeInvalid, "Invalid quantities", "quantities must be valid JSON.")
+	}
+	var parsed []modelcalc.Quantity
+	if err := json.Unmarshal(quantities, &parsed); err != nil {
+		return nil, newProblem(400, CodeInvalid, "Invalid quantities", err.Error())
+	}
+	if err := modelcalc.ValidateQuantities(parsed); err != nil {
+		return nil, translateModelCalcErr(err)
+	}
+	return parsed, nil
+}
+
 func insertUncertaintyModelTx(ctx context.Context, tx pgx.Tx, itemID int64, req *CreateModelRequest, now time.Time) error {
-	if req == nil || req.Name == "" {
+	if req == nil || strings.TrimSpace(req.Name) == "" {
 		return newProblem(400, CodeInvalid, "Invalid model", "uncertaintyModel.name is required.")
 	}
-	latestVer := 0
 	var modelID int64
 	err := tx.QueryRow(ctx, `
 		INSERT INTO dw_uncertainty_models (uuid, item_id, name, description, latest_version, created_at, updated_at)
@@ -40,8 +57,7 @@ func insertUncertaintyModelTx(ctx context.Context, tx pgx.Tx, itemID int64, req 
 		if _, err := insertModelVersionTx(ctx, tx, itemID, modelID, 1, req.Note, req.Quantities, nil, now); err != nil {
 			return err
 		}
-		latestVer = 1
-		if _, err := tx.Exec(ctx, `UPDATE dw_uncertainty_models SET latest_version = $2 WHERE id = $1`, modelID, latestVer); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE dw_uncertainty_models SET latest_version = 1 WHERE id = $1`, modelID); err != nil {
 			return fmt.Errorf("update latest version: %w", err)
 		}
 	}
@@ -52,12 +68,13 @@ func insertModelVersionTx(
 	ctx context.Context, tx pgx.Tx, itemID, modelID int64,
 	versionNumber int, note string, quantities json.RawMessage, counterLinks []string, now time.Time,
 ) (ModelVersionDTO, error) {
-	if !json.Valid(quantities) {
-		return ModelVersionDTO{}, newProblem(400, CodeInvalid, "Invalid quantities", "quantities must be valid JSON.")
+	parsed, err := validateModelQuantitiesJSON(quantities)
+	if err != nil {
+		return ModelVersionDTO{}, err
 	}
 	var versionID int64
 	verUUID := uuid.NewString()
-	err := tx.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO dw_uncertainty_model_versions (uuid, item_id, model_id, version_number, note, quantities_json, created_at)
 		VALUES ($1::uuid, $2, $3, $4, $5, $6::jsonb, $7)
 		RETURNING id
@@ -65,7 +82,7 @@ func insertModelVersionTx(
 	if err != nil {
 		return ModelVersionDTO{}, fmt.Errorf("insert model version: %w", err)
 	}
-	if err := insertBindingsFromQuantitiesTx(ctx, tx, itemID, modelID, versionID, quantities, counterLinks, now); err != nil {
+	if err := insertBindingsFromQuantitiesTx(ctx, tx, itemID, modelID, versionID, parsed, counterLinks, now); err != nil {
 		return ModelVersionDTO{}, err
 	}
 	return ModelVersionDTO{
@@ -77,39 +94,39 @@ func insertModelVersionTx(
 	}, nil
 }
 
-type rawQuantity struct {
-	Name  string `json:"name"`
-	Kind  string `json:"kind"`
-	Input *struct {
-		Shape  string              `json:"shape"`
-		Source *ModelInputSourceDTO `json:"source"`
-	} `json:"input"`
-}
-
 func insertBindingsFromQuantitiesTx(
 	ctx context.Context, tx pgx.Tx, itemID, modelID, versionID int64,
-	quantities json.RawMessage, counterLinks []string, now time.Time,
+	parsed []modelcalc.Quantity, counterLinks []string, now time.Time,
 ) error {
-	var parsed []rawQuantity
-	if err := json.Unmarshal(quantities, &parsed); err != nil {
-		return nil
-	}
 	linkMap := make(map[string]int64)
 	for _, tok := range counterLinks {
+		trimmed := strings.TrimSpace(tok)
+		if trimmed == "" {
+			continue
+		}
 		var lid int64
-		var projUUID string
+		var itemUUID string
+		var projUUID, umUUID *string
 		err := tx.QueryRow(ctx, `
-			SELECT l.id, mp.uuid::text
+			SELECT l.id, i.uuid::text, mp.uuid::text, um.uuid::text
 			FROM dw_item_links l
-			JOIN dw_measurement_projects mp ON mp.item_id = l.item_id
-			WHERE l.token_hash = $1
-		`, HashToken(tok)).Scan(&lid, &projUUID)
+			JOIN dw_items i ON i.id = l.item_id
+			LEFT JOIN dw_measurement_projects mp ON mp.item_id = i.id
+			LEFT JOIN dw_uncertainty_models um ON um.item_id = i.id
+			WHERE l.token_hash = $1 AND i.expires_at > $2
+		`, HashToken(trimmed), now).Scan(&lid, &itemUUID, &projUUID, &umUUID)
 		if err == nil {
-			linkMap[projUUID] = lid
+			linkMap[itemUUID] = lid
+			if projUUID != nil {
+				linkMap[*projUUID] = lid
+			}
+			if umUUID != nil {
+				linkMap[*umUUID] = lid
+			}
 		}
 	}
 	for _, q := range parsed {
-		if q.Kind != "input" || q.Input == nil || q.Input.Shape != "bound" || q.Input.Source == nil {
+		if q.Kind != modelcalc.KindInput || q.Input == nil || q.Input.Shape != modelcalc.ShapeBound || q.Input.Source == nil {
 			continue
 		}
 		var sourceLinkID *int64
@@ -122,7 +139,7 @@ func insertBindingsFromQuantitiesTx(
 				source_project_uuid, source_field, source_link_id, created_at
 			) VALUES ($1, $2, $3, $4, $5, $6, $7::uuid, $8, $9, $10)
 			ON CONFLICT (version_id, quantity_name) DO NOTHING
-		`, uuid.NewString(), itemID, modelID, versionID, q.Name, q.Input.Source.Kind, q.Input.Source.ProjectUUID, q.Input.Source.Field, sourceLinkID, now)
+		`, uuid.NewString(), itemID, modelID, versionID, q.Name, string(q.Input.Source.Kind), q.Input.Source.ProjectUUID, string(q.Input.Source.Field), sourceLinkID, now)
 		if err != nil {
 			return fmt.Errorf("insert model input binding: %w", err)
 		}
@@ -165,7 +182,7 @@ func (s *Store) readModelView(ctx context.Context, itemID int64) (*UncertaintyMo
 		}
 	}
 	if m.LatestVersion > 0 {
-		ver, err := s.loadModelVersion(ctx, m.ID, m.LatestVersion)
+		ver, _, err := s.loadModelVersionWithID(ctx, m.ID, m.LatestVersion)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -176,21 +193,27 @@ func (s *Store) readModelView(ctx context.Context, itemID int64) (*UncertaintyMo
 }
 
 func (s *Store) loadModelVersion(ctx context.Context, modelID int64, versionNumber int) (ModelVersionDTO, error) {
+	ver, _, err := s.loadModelVersionWithID(ctx, modelID, versionNumber)
+	return ver, err
+}
+
+func (s *Store) loadModelVersionWithID(ctx context.Context, modelID int64, versionNumber int) (ModelVersionDTO, int64, error) {
 	var v ModelVersionDTO
+	var versionID int64
 	var createdAt time.Time
 	err := s.pool.QueryRow(ctx, `
-		SELECT uuid::text, version_number, note, quantities_json, created_at
+		SELECT id, uuid::text, version_number, note, quantities_json, created_at
 		FROM dw_uncertainty_model_versions
 		WHERE model_id = $1 AND version_number = $2
-	`, modelID, versionNumber).Scan(&v.VersionUUID, &v.VersionNumber, &v.Note, &v.Quantities, &createdAt)
+	`, modelID, versionNumber).Scan(&versionID, &v.VersionUUID, &v.VersionNumber, &v.Note, &v.Quantities, &createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ModelVersionDTO{}, newProblem(404, CodeNotFound, "Version not found", "No matching model version.")
+		return ModelVersionDTO{}, 0, newProblem(404, CodeNotFound, "Version not found", "No matching model version.")
 	}
 	if err != nil {
-		return ModelVersionDTO{}, fmt.Errorf("load model version: %w", err)
+		return ModelVersionDTO{}, 0, fmt.Errorf("load model version: %w", err)
 	}
 	v.CreatedAt = createdAt.UTC().Format(time.RFC3339Nano)
-	return v, nil
+	return v, versionID, nil
 }
 
 func (s *Store) loadModelPreview(ctx context.Context, modelID int64) *ModelPreviewDTO {
@@ -234,6 +257,9 @@ func (s *Store) loadModelPreview(ctx context.Context, modelID int64) *ModelPrevi
 
 // AddModelVersion appends a new immutable version to an uncertainty model.
 func (s *Store) AddModelVersion(ctx context.Context, itemID int64, req ModelVersionCreateRequest, now time.Time) (ModelVersionDTO, error) {
+	if _, err := validateModelQuantitiesJSON(req.Quantities); err != nil {
+		return ModelVersionDTO{}, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return ModelVersionDTO{}, fmt.Errorf("begin add model version: %w", err)
@@ -267,9 +293,27 @@ func (s *Store) AddModelVersion(ctx context.Context, itemID int64, req ModelVers
 	return ver, nil
 }
 
-// LoadModelCalcInput loads the model version and bound inputs for ModelCalculator.
-func (s *Store) LoadModelCalcInput(ctx context.Context, itemID int64, versionNum int, seed int64, sampleCount int, overrides []ModelInputOverrideDTO, outputs []string, sensitivityOutput string, decision *ModelDecisionDTO, now time.Time) (ModelCalcInput, int64, error) {
-	m, err := s.loadModelRow(ctx, itemID)
+// LoadModelCalcInput loads the model version and resolves live bound inputs for ModelCalculator.
+func (s *Store) LoadModelCalcInput(
+	ctx context.Context,
+	access AccessContext,
+	versionNum int,
+	seed int64,
+	sampleCount int,
+	overrides []ModelInputOverrideDTO,
+	outputs []string,
+	sensitivityOutput string,
+	decision *ModelDecisionDTO,
+	now time.Time,
+) (ModelCalcInput, int64, error) {
+	if sampleCount == 0 {
+		sampleCount = modelcalc.DefaultSampleCount
+	}
+	if sampleCount < modelcalc.MinSampleCount || sampleCount > modelcalc.MaxSampleCount {
+		return ModelCalcInput{}, 0, newProblem(400, CodeInvalid, "Invalid sampleCount",
+			fmt.Sprintf("sampleCount must be between %d and %d.", modelcalc.MinSampleCount, modelcalc.MaxSampleCount))
+	}
+	m, err := s.loadModelRow(ctx, access.ItemID)
 	if err != nil {
 		return ModelCalcInput{}, 0, err
 	}
@@ -279,15 +323,13 @@ func (s *Store) LoadModelCalcInput(ctx context.Context, itemID int64, versionNum
 	if versionNum <= 0 {
 		return ModelCalcInput{}, 0, newProblem(422, CodeModelRunInvalid, "No model version", "Save a model version before running.")
 	}
-	ver, err := s.loadModelVersion(ctx, m.ID, versionNum)
+	ver, versionID, err := s.loadModelVersionWithID(ctx, m.ID, versionNum)
 	if err != nil {
 		return ModelCalcInput{}, 0, err
 	}
-	if sampleCount <= 0 {
-		sampleCount = 2000
-	}
-	if sampleCount > 10000 {
-		sampleCount = 10000
+	boundValues, err := s.resolveModelBoundInputs(ctx, access, access.ItemID, versionID, ver.Quantities, overrides, now)
+	if err != nil {
+		return ModelCalcInput{}, 0, err
 	}
 	return ModelCalcInput{
 		ModelUUID:         m.UUID,
@@ -295,12 +337,305 @@ func (s *Store) LoadModelCalcInput(ctx context.Context, itemID int64, versionNum
 		Seed:              seed,
 		SampleCount:       sampleCount,
 		Quantities:        ver.Quantities,
+		BoundValues:       boundValues,
 		Overrides:         overrides,
 		Outputs:           outputs,
 		SensitivityOutput: sensitivityOutput,
 		Decision:          decision,
 		Now:               now,
 	}, m.ID, nil
+}
+
+func (s *Store) resolveModelBoundInputs(
+	ctx context.Context,
+	access AccessContext,
+	modelItemID, versionID int64,
+	quantitiesRaw json.RawMessage,
+	overrides []ModelInputOverrideDTO,
+	now time.Time,
+) ([]BoundInputDTO, error) {
+	quantities, err := validateModelQuantitiesJSON(quantitiesRaw)
+	if err != nil {
+		return nil, err
+	}
+	overriddenNonBound, err := collectOverriddenNonBound(overrides)
+	if err != nil {
+		return nil, err
+	}
+	storedLinks, err := s.loadVersionBindingLinks(ctx, versionID)
+	if err != nil {
+		return nil, err
+	}
+	bound := make([]BoundInputDTO, 0)
+	for _, q := range quantities {
+		if q.Kind != modelcalc.KindInput || q.Input == nil || q.Input.Shape != modelcalc.ShapeBound || q.Input.Source == nil {
+			continue
+		}
+		if overriddenNonBound[q.Name] {
+			continue
+		}
+		resolved, err := s.resolveSingleBoundInput(ctx, access, modelItemID, q.Name, *q.Input.Source, storedLinks[q.Name], now)
+		if err != nil {
+			return nil, err
+		}
+		bound = append(bound, resolved)
+	}
+	return bound, nil
+}
+
+func collectOverriddenNonBound(overrides []ModelInputOverrideDTO) (map[string]bool, error) {
+	out := make(map[string]bool, len(overrides))
+	for _, o := range overrides {
+		var in modelcalc.QuantityInput
+		if err := json.Unmarshal(o.Input, &in); err != nil {
+			return nil, newProblem(400, CodeInvalid, "Invalid override", fmt.Sprintf("override for %q must be valid input JSON.", o.Name))
+		}
+		if in.Shape != modelcalc.ShapeBound {
+			out[o.Name] = true
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) loadVersionBindingLinks(ctx context.Context, versionID int64) (map[string]*int64, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT quantity_name, source_link_id
+		FROM dw_uncertainty_model_input_bindings
+		WHERE version_id = $1
+	`, versionID)
+	if err != nil {
+		return nil, fmt.Errorf("load model binding links: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]*int64)
+	for rows.Next() {
+		var name string
+		var linkID *int64
+		if err := rows.Scan(&name, &linkID); err != nil {
+			return nil, err
+		}
+		out[name] = linkID
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) resolveSingleBoundInput(
+	ctx context.Context,
+	access AccessContext,
+	modelItemID int64,
+	quantityName string,
+	src modelcalc.InputSource,
+	storedLinkID *int64,
+	now time.Time,
+) (BoundInputDTO, error) {
+	if err := validateUUID(src.ProjectUUID, "source.projectUuid"); err != nil {
+		return BoundInputDTO{}, err
+	}
+	target, err := s.lookupBoundTargetItem(ctx, src.ProjectUUID, now)
+	if err != nil {
+		return BoundInputDTO{}, err
+	}
+	if err := s.verifyLinkedItemAccess(ctx, access, target, storedLinkID); err != nil {
+		return BoundInputDTO{}, err
+	}
+	dtoSrc := ModelInputSourceDTO{
+		Kind:        string(src.Kind),
+		ProjectUUID: src.ProjectUUID,
+		Field:       string(src.Field),
+	}
+	switch src.Kind {
+	case modelcalc.SourceCounterForecast:
+		return s.resolveCounterForecastBound(ctx, quantityName, dtoSrc, src.Field, target, now)
+	case modelcalc.SourceModelOutput:
+		if err := s.detectLinkedModelCycle(ctx, modelItemID, target.ID, map[int64]bool{modelItemID: true}, now); err != nil {
+			return BoundInputDTO{}, err
+		}
+		return s.resolveModelOutputBound(ctx, quantityName, dtoSrc, string(src.Field), target)
+	default:
+		return BoundInputDTO{}, newProblem(400, CodeInvalid, "Unsupported source kind", fmt.Sprintf("unsupported bound source kind %q.", src.Kind))
+	}
+}
+
+func (s *Store) lookupBoundTargetItem(ctx context.Context, targetUUID string, now time.Time) (ItemRecord, error) {
+	var rec ItemRecord
+	err := s.pool.QueryRow(ctx, `
+		SELECT i.id, i.uuid::text, i.kind, i.owner_principal_id, i.name, i.revision,
+		       i.idle_expiry_seconds, i.created_at, i.updated_at, i.expires_at
+		FROM dw_items i
+		LEFT JOIN dw_measurement_projects mp ON mp.item_id = i.id
+		LEFT JOIN dw_uncertainty_models um ON um.item_id = i.id
+		WHERE i.expires_at > $2
+		  AND (i.uuid = $1::uuid OR mp.uuid = $1::uuid OR um.uuid = $1::uuid)
+		LIMIT 1
+	`, targetUUID, now).Scan(
+		&rec.ID, &rec.UUID, &rec.Kind, &rec.OwnerPrincipalID, &rec.Name,
+		&rec.Revision, &rec.IdleExpirySeconds, &rec.CreatedAt, &rec.UpdatedAt, &rec.ExpiresAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ItemRecord{}, newProblem(404, CodeNotFound, "Bound source not found", "Linked item for bound input does not exist or has expired.")
+	}
+	if err != nil {
+		return ItemRecord{}, fmt.Errorf("lookup bound target item: %w", err)
+	}
+	return rec, nil
+}
+
+func (s *Store) detectLinkedModelCycle(ctx context.Context, rootItemID, currentItemID int64, visited map[int64]bool, now time.Time) error {
+	if currentItemID == rootItemID || visited[currentItemID] {
+		return newProblem(400, CodeInvalid, "Cyclic linked model", "Linked model inputs contain a cycle.")
+	}
+	visited[currentItemID] = true
+	rows, err := s.pool.Query(ctx, `
+		SELECT b.source_project_uuid::text
+		FROM dw_uncertainty_models um
+		JOIN dw_uncertainty_model_versions v ON v.model_id = um.id AND v.version_number = um.latest_version
+		JOIN dw_uncertainty_model_input_bindings b ON b.version_id = v.id
+		WHERE um.item_id = $1 AND b.source_kind = $2
+	`, currentItemID, string(modelcalc.SourceModelOutput))
+	if err != nil {
+		return fmt.Errorf("check model binding cycle: %w", err)
+	}
+	var nextUUIDs []string
+	for rows.Next() {
+		var u string
+		if err := rows.Scan(&u); err != nil {
+			rows.Close()
+			return err
+		}
+		nextUUIDs = append(nextUUIDs, u)
+	}
+	rows.Close()
+	for _, u := range nextUUIDs {
+		next, err := s.lookupBoundTargetItem(ctx, u, now)
+		if err != nil {
+			continue
+		}
+		if err := s.detectLinkedModelCycle(ctx, rootItemID, next.ID, visited, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) resolveCounterForecastBound(
+	ctx context.Context, quantityName string, src ModelInputSourceDTO, field modelcalc.ForecastField, target ItemRecord, now time.Time,
+) (BoundInputDTO, error) {
+	if target.Kind != KindMeasurementProject {
+		return BoundInputDTO{}, newProblem(400, CodeWrongKind, "Broken bound link", "counter_forecast source must reference a measurement project.")
+	}
+	run, err := s.GetLatestForecastRun(ctx, target.ID)
+	if err != nil {
+		return BoundInputDTO{}, err
+	}
+	val, err := extractCounterForecastField(run, field, now)
+	if err != nil {
+		return BoundInputDTO{}, err
+	}
+	return BoundInputDTO{
+		Quantity:            quantityName,
+		Source:              src,
+		State:               "resolved",
+		Value:               &val,
+		ForecastRunUUID:     run.ForecastRunUUID,
+		ForecastGeneratedAt: run.GeneratedAt,
+	}, nil
+}
+
+func extractCounterForecastField(run ForecastRunDTO, field modelcalc.ForecastField, now time.Time) (float64, error) {
+	switch field {
+	case modelcalc.FieldCompletionDays:
+		if run.Status == "completed" {
+			return 0, nil
+		}
+		p50Raw := run.Percentiles["p50"]
+		if p50Raw == "" {
+			return 0, newProblem(400, CodeModelRunInvalid, "Unavailable bound input", "Linked counter forecast has no p50 completion date yet.")
+		}
+		p50, err := parseTimeRFC3339(p50Raw)
+		if err != nil {
+			return 0, newProblem(400, CodeModelRunInvalid, "Invalid forecast percentile", err.Error())
+		}
+		anchor := now.UTC()
+		if genAt, err := parseTimeRFC3339(run.GeneratedAt); err == nil {
+			anchor = genAt
+		}
+		days := max(0.0, p50.Sub(anchor).Hours()/24)
+		return days, nil
+	case modelcalc.FieldDeadlineProbability:
+		var counter ForecastCounterDTO
+		if len(run.Counter) == 0 || json.Unmarshal(run.Counter, &counter) != nil || counter.DeadlineProbability == nil {
+			return 0, newProblem(400, CodeModelRunInvalid, "Unavailable bound input", "Linked counter forecast has no deadlineProbability.")
+		}
+		v := *counter.DeadlineProbability
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, newProblem(400, CodeModelRunInvalid, "Invalid bound input", "deadlineProbability is not finite.")
+		}
+		return v, nil
+	case modelcalc.FieldRatePerDay:
+		var counter ForecastCounterDTO
+		if len(run.Counter) == 0 || json.Unmarshal(run.Counter, &counter) != nil {
+			return 0, newProblem(400, CodeModelRunInvalid, "Unavailable bound input", "Linked counter forecast has no rate_per_day.")
+		}
+		v := counter.Rate.PerDay
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, newProblem(400, CodeModelRunInvalid, "Invalid bound input", "rate_per_day is not finite.")
+		}
+		return v, nil
+	default:
+		return 0, newProblem(400, CodeInvalid, "Unsupported source field", fmt.Sprintf("unsupported counter_forecast field %q.", field))
+	}
+}
+
+func (s *Store) resolveModelOutputBound(
+	ctx context.Context, quantityName string, src ModelInputSourceDTO, outputName string, target ItemRecord,
+) (BoundInputDTO, error) {
+	if target.Kind != KindUncertaintyModel {
+		return BoundInputDTO{}, newProblem(400, CodeWrongKind, "Broken bound link", "model_output source must reference an uncertainty model.")
+	}
+	run, err := s.GetLatestModelRun(ctx, target.ID)
+	if err != nil {
+		return BoundInputDTO{}, err
+	}
+	val, ok := extractModelOutputP50(run.Quantities, outputName)
+	if !ok {
+		return BoundInputDTO{}, newProblem(400, CodeModelRunInvalid, "Unavailable bound output", fmt.Sprintf("Linked model has no output %q.", outputName))
+	}
+	return BoundInputDTO{
+		Quantity:            quantityName,
+		Source:              src,
+		State:               "resolved",
+		Value:               &val,
+		ForecastRunUUID:     run.RunUUID,
+		ForecastGeneratedAt: run.CreatedAt,
+	}, nil
+}
+
+func extractModelOutputP50(quantities json.RawMessage, outputName string) (float64, bool) {
+	if len(quantities) == 0 {
+		return 0, false
+	}
+	var list []struct {
+		Name    string `json:"name"`
+		Summary *struct {
+			Mean        float64 `json:"mean"`
+			Percentiles struct {
+				P50 float64 `json:"p50"`
+			} `json:"percentiles"`
+		} `json:"summary"`
+	}
+	if json.Unmarshal(quantities, &list) != nil {
+		return 0, false
+	}
+	for _, q := range list {
+		if q.Name == outputName && q.Summary != nil {
+			v := q.Summary.Percentiles.P50
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return 0, false
+			}
+			return v, true
+		}
+	}
+	return 0, false
 }
 
 // SaveModelRun persists a computed uncertainty model run.
@@ -357,6 +692,9 @@ func (s *Store) GetLatestModelRun(ctx context.Context, itemID int64) (ModelRunDT
 
 // GetModelRunByUUID returns a specific model run belonging to itemID.
 func (s *Store) GetModelRunByUUID(ctx context.Context, itemID int64, runUUID string) (ModelRunDTO, error) {
+	if err := validateUUID(runUUID, "runUuid"); err != nil {
+		return ModelRunDTO{}, err
+	}
 	var raw []byte
 	err := s.pool.QueryRow(ctx, `
 		SELECT result_json FROM dw_uncertainty_model_runs

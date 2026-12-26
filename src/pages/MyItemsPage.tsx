@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { Link } from "react-router";
-import { WriteError } from "../components/ItemStates";
+import { ItemFailed } from "../components/ItemStates";
 import { KIND_LABEL, RecentList } from "../components/RecentList";
 import { useSession } from "../components/Session";
 import { WithData } from "../components/WithData";
@@ -55,7 +55,17 @@ function ItemList({ data }: { data: DoneWhenData }) {
   const items = useQuery({ queryKey: ["my-items"], queryFn: () => data.listMyItems() });
   const listed = useMemo(() => new Set((items.data ?? []).map((item) => item.itemUuid)), [items.data]);
   if (items.isPending) return <p role="status" className="muted">Loading your items…</p>;
-  if (items.isError) return <WriteError error={items.error} />;
+  if (items.isError) {
+    return (
+      <ItemFailed
+        error={items.error}
+        what="items"
+        retry={() => {
+          void items.refetch();
+        }}
+      />
+    );
+  }
   return (
     <>
       {items.data.length === 0 ? (

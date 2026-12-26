@@ -5,10 +5,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use done_when_core::{CommandAction, MachineAction, MeetingSection, MeetingTemplate};
 use done_when_desktop_logic::{
     ActionDecision, ActionEffect, ActionError, ActionPattern, ActionRule, ActionRuleStore,
-    ActionSpec, DEFAULT_BACKGROUND_COLOR, DEFAULT_OPACITY, OverlayError, OverlaySettings,
-    actions_inventory, evaluate_action, execute_command, execute_shortcut, load_action_rule_store,
+    ActionSpec, DEFAULT_BACKGROUND_COLOR, DEFAULT_OPACITY, DesktopHostError, OverlayError,
+    OverlaySettings, actions_inventory, authorize_action_execution, evaluate_action,
+    execute_command, execute_shortcut, is_shell_interpreter, load_action_rule_store,
     load_overlay_settings, parse_rule_pattern, reset_to_meeting_hud, save_action_rule_store,
-    save_overlay_settings,
+    save_overlay_settings, set_allow_everything_checked, validate_action_spec,
+    validate_summary_save_path,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -364,4 +366,268 @@ fn shortcuts_return_unsupported_off_macos() {
         execute_shortcut("Weekly Sync"),
         Err(ActionError::UnsupportedPlatform { .. })
     ));
+}
+
+#[test]
+fn wire_contract_camel_case_round_trips_and_enforces_arg_patterns() {
+    let store_wire = r#"{"allowEverything":false,"rules":[{"id":"rule-allow-git","effect":"allow","pattern":{"kind":"command","program":"git","argPatterns":["*"]}},{"id":"rule-deny-push","effect":"deny","pattern":{"kind":"command","program":"git","argPatterns":["push","*"]}},{"id":"rule-shortcut","effect":"allow","pattern":{"kind":"shortcut","pattern":"Weekly *"}}]}"#;
+    let store: ActionRuleStore = serde_json::from_str(store_wire)
+        .expect("camelCase ActionRuleStore wire payload must parse");
+    assert_eq!(
+        store.rules[1].pattern,
+        ActionPattern::Command {
+            program: "git".to_owned(),
+            arg_patterns: vec!["push".to_owned(), "*".to_owned()],
+        }
+    );
+
+    let push_spec_wire = r#"{"kind":"command","program":"git","args":["push","--force"]}"#;
+    let push_spec: ActionSpec =
+        serde_json::from_str(push_spec_wire).expect("camelCase ActionSpec must parse");
+    assert_eq!(evaluate_action(&push_spec, &store), ActionDecision::Blocked);
+
+    let status_spec_wire = r#"{"kind":"command","program":"git","args":["status"]}"#;
+    let status_spec: ActionSpec =
+        serde_json::from_str(status_spec_wire).expect("status ActionSpec must parse");
+    assert_eq!(
+        evaluate_action(&status_spec, &store),
+        ActionDecision::AllowedByRule
+    );
+
+    let shortcut_spec_wire = r#"{"kind":"shortcut","name":"Weekly Notes"}"#;
+    let shortcut_spec: ActionSpec =
+        serde_json::from_str(shortcut_spec_wire).expect("shortcut ActionSpec must parse");
+    assert_eq!(
+        evaluate_action(&shortcut_spec, &store),
+        ActionDecision::AllowedByRule
+    );
+
+    let reencoded = serde_json::to_string(&store).expect("serialize store");
+    assert_eq!(reencoded, store_wire);
+    assert!(!reencoded.contains("arg_patterns"));
+
+    let overlay_wire =
+        r##"{"backgroundColor":"#1a2b3c","opacity":70,"alwaysOnTop":true,"clickThrough":false}"##;
+    let overlay: OverlaySettings =
+        serde_json::from_str(overlay_wire).expect("camelCase OverlaySettings must parse");
+    assert_eq!(
+        serde_json::to_string(&overlay).expect("serialize overlay"),
+        overlay_wire
+    );
+}
+
+#[test]
+fn wire_contract_rejects_snake_case_and_unknown_fields_fail_closed() {
+    let snake_arg_patterns = r#"{"kind":"command","program":"git","arg_patterns":["push","*"]}"#;
+    assert!(
+        serde_json::from_str::<ActionPattern>(snake_arg_patterns).is_err(),
+        "snake_case arg_patterns must fail closed"
+    );
+
+    let typo_arg_pattern = r#"{"kind":"command","program":"git","argPattern":["push"]}"#;
+    assert!(
+        serde_json::from_str::<ActionPattern>(typo_arg_pattern).is_err(),
+        "typo argPattern must fail closed"
+    );
+
+    let snake_store = r#"{"allow_everything":true,"rules":[]}"#;
+    assert!(
+        serde_json::from_str::<ActionRuleStore>(snake_store).is_err(),
+        "snake_case allow_everything must fail closed"
+    );
+
+    let extra_rule_field =
+        r#"{"id":"r1","effect":"allow","pattern":{"kind":"shortcut","pattern":"Daily"},"extra":1}"#;
+    assert!(
+        serde_json::from_str::<ActionRule>(extra_rule_field).is_err(),
+        "unknown field on ActionRule must fail closed"
+    );
+
+    let extra_spec_field = r#"{"kind":"command","program":"git","args":["status"],"shell":true}"#;
+    assert!(
+        serde_json::from_str::<ActionSpec>(extra_spec_field).is_err(),
+        "unknown field on ActionSpec must fail closed"
+    );
+
+    let snake_overlay = r##"{"background_color":"#0d1117","opacity":100,"always_on_top":false,"click_through":false}"##;
+    assert!(
+        serde_json::from_str::<OverlaySettings>(snake_overlay).is_err(),
+        "snake_case OverlaySettings must fail closed"
+    );
+}
+
+#[test]
+fn action_authorization_enforces_validation_shell_guard_and_confirmation() {
+    let empty_cmd = ActionSpec::Command {
+        program: "  ".to_owned(),
+        args: vec![],
+    };
+    assert!(matches!(
+        validate_action_spec(&empty_cmd),
+        Err(ActionError::EmptyProgram)
+    ));
+
+    let empty_shortcut = ActionSpec::Shortcut {
+        name: " ".to_owned(),
+    };
+    assert!(matches!(
+        validate_action_spec(&empty_shortcut),
+        Err(ActionError::EmptyShortcut)
+    ));
+
+    assert!(is_shell_interpreter("sh"));
+    assert!(is_shell_interpreter("/bin/bash"));
+    assert!(is_shell_interpreter("/usr/bin/zsh"));
+    assert!(is_shell_interpreter("C:\\Windows\\System32\\cmd.exe"));
+    assert!(is_shell_interpreter("PowerShell.EXE"));
+    assert!(is_shell_interpreter("pwsh"));
+    assert!(!is_shell_interpreter("git"));
+    assert!(!is_shell_interpreter("ssh"));
+
+    let git_status = ActionSpec::Command {
+        program: "git".to_owned(),
+        args: vec!["status".to_owned()],
+    };
+    let empty_store = ActionRuleStore::default();
+
+    // WillAsk requires BOTH allow_once=true AND confirmed=true.
+    assert!(matches!(
+        authorize_action_execution(&git_status, &empty_store, false, false),
+        Err(ActionError::ConfirmationRequired)
+    ));
+    assert!(matches!(
+        authorize_action_execution(&git_status, &empty_store, true, false),
+        Err(ActionError::ConfirmationRequired)
+    ));
+    assert!(authorize_action_execution(&git_status, &empty_store, true, true).is_ok());
+
+    // Shell interpreters are rejected even under allow_everything or wildcard rules or allow_once.
+    let bash_cmd = ActionSpec::Command {
+        program: "/bin/bash".to_owned(),
+        args: vec!["-c".to_owned(), "echo hi".to_owned()],
+    };
+    let allow_all_store = ActionRuleStore {
+        allow_everything: true,
+        rules: vec![ActionRule {
+            id: "wildcard-prog".to_owned(),
+            effect: ActionEffect::Allow,
+            pattern: ActionPattern::Command {
+                program: "*".to_owned(),
+                arg_patterns: vec!["*".to_owned()],
+            },
+        }],
+    };
+    assert!(matches!(
+        authorize_action_execution(&bash_cmd, &allow_all_store, true, true),
+        Err(ActionError::ShellInterpreterNotAllowed { .. })
+    ));
+
+    // An explicit non-wildcard Allow rule for that shell command permits it (unless denied).
+    let explicit_bash_store = ActionRuleStore {
+        allow_everything: false,
+        rules: vec![ActionRule {
+            id: "allow-script".to_owned(),
+            effect: ActionEffect::Allow,
+            pattern: ActionPattern::Command {
+                program: "/bin/bash".to_owned(),
+                arg_patterns: vec!["-c".to_owned(), "echo hi".to_owned()],
+            },
+        }],
+    };
+    assert!(authorize_action_execution(&bash_cmd, &explicit_bash_store, false, false).is_ok());
+
+    // Deny rule still overrides explicit allow rule and confirmation.
+    let denied_bash_store = ActionRuleStore {
+        allow_everything: true,
+        rules: vec![
+            explicit_bash_store.rules[0].clone(),
+            ActionRule {
+                id: "deny-bash".to_owned(),
+                effect: ActionEffect::Deny,
+                pattern: ActionPattern::Command {
+                    program: "/bin/bash".to_owned(),
+                    arg_patterns: vec!["*".to_owned()],
+                },
+            },
+        ],
+    };
+    assert!(matches!(
+        authorize_action_execution(&bash_cmd, &denied_bash_store, true, true),
+        Err(ActionError::Blocked)
+    ));
+
+    // set_allow_everything requires explicit confirmation to enable.
+    let mut store = ActionRuleStore::default();
+    assert!(matches!(
+        set_allow_everything_checked(&mut store, true, false),
+        Err(ActionError::ConfirmationRequired)
+    ));
+    assert!(!store.allow_everything);
+    assert!(set_allow_everything_checked(&mut store, true, true).is_ok());
+    assert!(store.allow_everything);
+    assert!(set_allow_everything_checked(&mut store, false, false).is_ok());
+    assert!(!store.allow_everything);
+}
+
+#[test]
+fn validate_summary_save_path_blocks_traversal_non_md_and_outside_roots() {
+    let base = temp_path("summary-roots");
+    let docs = base.join("Documents");
+    let downloads = base.join("Downloads");
+    let evil_sibling = base.join("DocumentsEvil");
+    let outside = base.join("Outside");
+    fs::create_dir_all(&docs).expect("create docs");
+    fs::create_dir_all(&downloads).expect("create downloads");
+    fs::create_dir_all(&evil_sibling).expect("create sibling");
+    fs::create_dir_all(&outside).expect("create outside");
+
+    let roots = vec![docs.clone(), downloads.clone()];
+
+    // Valid nested markdown file inside Documents.
+    let valid_path = docs.join("DoneWhen").join("2026-12-25-weekly.md");
+    let validated =
+        validate_summary_save_path(&valid_path.to_string_lossy(), &roots).expect("valid path");
+    assert!(validated.ends_with("DoneWhen/2026-12-25-weekly.md"));
+
+    // Reject traversal, non-.md, outside roots, prefix-spoofed sibling, relative, empty.
+    let traversal = docs.join("DoneWhen").join("..").join("..").join("pwn.md");
+    let non_md = docs.join("DoneWhen").join("bashrc");
+    let hidden_md = docs.join("DoneWhen").join(".md");
+    let sibling_file = evil_sibling.join("note.md");
+    let outside_file = outside.join("authorized_keys.md");
+
+    for bad in [
+        "".to_owned(),
+        "relative/summary.md".to_owned(),
+        traversal.to_string_lossy().into_owned(),
+        non_md.to_string_lossy().into_owned(),
+        hidden_md.to_string_lossy().into_owned(),
+        sibling_file.to_string_lossy().into_owned(),
+        outside_file.to_string_lossy().into_owned(),
+    ] {
+        assert!(
+            matches!(
+                validate_summary_save_path(&bad, &roots),
+                Err(DesktopHostError::InvalidSummaryPath(_))
+            ),
+            "expected summary path rejection for {bad:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let escaped_dir = docs.join("escape-link");
+        symlink(&outside, &escaped_dir).expect("create dir symlink");
+        let via_symlink = escaped_dir.join("note.md");
+        assert!(
+            matches!(
+                validate_summary_save_path(&via_symlink.to_string_lossy(), &roots),
+                Err(DesktopHostError::InvalidSummaryPath(_))
+            ),
+            "symlink directory escape must be rejected"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
 }

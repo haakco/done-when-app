@@ -837,3 +837,133 @@ fn meeting_types_start_finish_and_sync_round_trip() {
     assert_eq!(synced["pulledRunId"], run_id);
     assert!(!out.contains(OWNER_TOKEN));
 }
+
+#[test]
+fn meeting_commands_work_offline_against_unreachable_host() {
+    let config_dir = crate::support::temp_config_dir();
+    let unreachable = "http://127.0.0.1:1";
+
+    // Write a template file and save it locally while completely offline (NO --owner-token, NO --api-url!).
+    std::fs::create_dir_all(&*config_dir).unwrap();
+    let yaml_file = config_dir.join("standup.yaml");
+    std::fs::write(&yaml_file, STANDUP_YAML).unwrap();
+
+    let run_offline = |args: &[&str]| {
+        let mut full = vec!["done-when", "--host", unreachable];
+        full.extend_from_slice(args);
+        let cli = Cli::try_parse_from(full).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = execute(
+            cli,
+            config_dir.to_path_buf(),
+            &mut std::io::empty(),
+            &mut out,
+            &mut err,
+        );
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    };
+
+    let (code, _, err) = run_offline(&[
+        "meeting",
+        "types",
+        "--save",
+        "standup",
+        "--file",
+        yaml_file.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "saving type offline must succeed: {err}");
+
+    let (code, out, err) = run_offline(&["meeting", "types", "--json"]);
+    assert_eq!(code, 0, "listing local types offline must succeed: {err}");
+    let listed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(listed["types"][0]["id"], "standup");
+
+    let (code, out, err) = run_offline(&["meeting", "start", "standup", "--json"]);
+    assert_eq!(code, 0, "starting run offline must succeed: {err}");
+    let started: Value = serde_json::from_str(&out).unwrap();
+    let run_id = started["runId"].as_str().unwrap().to_owned();
+
+    let (code, md, err) = run_offline(&["meeting", "summary", &run_id]);
+    assert_eq!(code, 0, "rendering summary offline must succeed: {err}");
+    assert!(md.contains("Daily Standup"), "{md}");
+}
+
+#[test]
+fn meeting_outbox_cli_lists_and_discards_parked_ops() {
+    let server = MeetingMockServer::start();
+    let config_dir = crate::support::temp_config_dir();
+    let ctx = done_when::context::Context::new(&server.base_url, config_dir.to_path_buf())
+        .with_api_url(Some(server.base_url.clone()))
+        .with_owner_token(Some(OWNER_TOKEN.to_owned()));
+
+    // Seed a parked op in the scoped local DB.
+    let mut sync = ctx.meeting_sync_client().unwrap();
+    let started = chrono::Utc::now();
+    sync.store()
+        .upsert_run(&done_when_client::MeetingRun {
+            id: "missing-on-server".into(),
+            template_id: "standup".into(),
+            template_hash: "h".into(),
+            resolved_template_yaml: STANDUP_YAML.into(),
+            started_at: started,
+            duration_minutes: 15,
+            active_path: Some("go-around/alice".into()),
+            completed_at: None,
+            change_seq: 1,
+            finish_summary: None,
+            created_at: started,
+            updated_at: started,
+        })
+        .unwrap();
+    // Updating bounds on a run that does not exist on the server triggers 404 -> parks op.
+    sync.update_bounds("missing-on-server", started, 25)
+        .unwrap();
+    let parked = sync.list_parked_ops().unwrap();
+    assert_eq!(parked.len(), 1);
+    let op_id = parked[0].seq;
+    drop(sync);
+
+    let (code, out, err) = run_meeting(
+        &server.base_url,
+        &config_dir,
+        &["meeting", "outbox", "list", "--json"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let listed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(listed["parked"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["parked"][0]["id"], op_id);
+
+    // Retry while still 404 re-parks cleanly without crashing.
+    let id_str = op_id.to_string();
+    let (code, out, err) = run_meeting(
+        &server.base_url,
+        &config_dir,
+        &["meeting", "outbox", "retry", &id_str, "--json"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let retried: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(retried["parked"], 1);
+
+    // Discard removes the parked op.
+    let (code, out, err) = run_meeting(
+        &server.base_url,
+        &config_dir,
+        &["meeting", "outbox", "discard", &id_str, "--json"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let discarded: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(discarded["discarded"], true);
+
+    let (code, out, err) = run_meeting(
+        &server.base_url,
+        &config_dir,
+        &["meeting", "outbox", "list", "--json"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let after: Value = serde_json::from_str(&out).unwrap();
+    assert!(after["parked"].as_array().unwrap().is_empty());
+}

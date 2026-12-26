@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import {
   formatDuration,
@@ -33,6 +33,11 @@ export interface HudHeaderProps {
   readonly showOverlayToggle?: boolean | undefined;
   readonly overlayOpen?: boolean | undefined;
   readonly onToggleOverlay?: (() => void) | undefined;
+  readonly shareUrl?: string | null | undefined;
+  readonly shareBusy?: boolean | undefined;
+  readonly shareError?: string | null | undefined;
+  readonly onShare?: (() => void) | undefined;
+  readonly onRotateShareLink?: (() => void) | undefined;
 }
 
 export function HudHeader({
@@ -55,8 +60,52 @@ export function HudHeader({
   showOverlayToggle = false,
   overlayOpen = false,
   onToggleOverlay,
+  shareUrl,
+  shareBusy = false,
+  shareError,
+  onShare,
+  onRotateShareLink,
 }: HudHeaderProps) {
   const rollCallBtnRef = useRef<HTMLButtonElement | null>(null);
+  const shareBtnRef = useRef<HTMLButtonElement | null>(null);
+  const shareDialogRef = useRef<HTMLDivElement | null>(null);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [copiedNotice, setCopiedNotice] = useState(false);
+
+  useEffect(() => {
+    if (!shareOpen) return undefined;
+    shareDialogRef.current?.focus();
+    function onKeyDown(event: KeyboardEvent): void {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setShareOpen(false);
+        shareBtnRef.current?.focus();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [shareOpen]);
+
+  function handleShareClick(): void {
+    if (shareOpen) {
+      setShareOpen(false);
+      return;
+    }
+    setShareOpen(true);
+    setCopiedNotice(false);
+    onShare?.();
+  }
+
+  function handleCopyShareUrl(): void {
+    if (!shareUrl || typeof navigator === "undefined") return;
+    const clipboard = navigator.clipboard as Clipboard | undefined;
+    if (!clipboard) return;
+    void clipboard.writeText(shareUrl).then(() => {
+      setCopiedNotice(true);
+    }).catch(() => undefined);
+  }
   const startedAtMs = Date.parse(startedAt);
   const endsAtMs = startedAtMs + durationMinutes * 60_000;
   const isCompleted = Boolean(completedAt);
@@ -95,6 +144,80 @@ export function HudHeader({
           )}
           <span className="hud-date">{formatShortDate(startedAt)}</span>
           <div className="hud-header-actions">
+            {!readOnly && onShare ? (
+              <div className="hud-rollcall-anchor">
+                <button
+                  ref={shareBtnRef}
+                  type="button"
+                  className="hud-chip hud-chip--select"
+                  aria-expanded={shareOpen}
+                  aria-haspopup="dialog"
+                  onClick={handleShareClick}
+                >
+                  Share
+                </button>
+                {shareOpen ? (
+                  <div
+                    ref={shareDialogRef}
+                    tabIndex={-1}
+                    className="hud-popover"
+                    role="dialog"
+                    aria-label="Share live view"
+                  >
+                    <div className="hud-popover-head">
+                      <h2 className="hud-popover-title">Share live view</h2>
+                      <button
+                        type="button"
+                        className="hud-chip hud-chip--quiet"
+                        onClick={() => {
+                          setShareOpen(false);
+                          shareBtnRef.current?.focus();
+                        }}
+                      >
+                        Close
+                      </button>
+                    </div>
+                    {shareBusy && !shareUrl ? (
+                      <p className="hud-tone-muted" role="status">
+                        Loading link…
+                      </p>
+                    ) : null}
+                    {shareUrl ? (
+                      <div className="hud-share-body">
+                        <code className="hud-share-url">{shareUrl}</code>
+                        <div className="hud-popover-row">
+                          <button
+                            type="button"
+                            className="hud-chip hud-chip--select"
+                            onClick={handleCopyShareUrl}
+                          >
+                            {copiedNotice ? "Copied" : "Copy link"}
+                          </button>
+                          {onRotateShareLink ? (
+                            <button
+                              type="button"
+                              className="hud-chip hud-chip--quiet"
+                              disabled={shareBusy}
+                              onClick={() => {
+                                setCopiedNotice(false);
+                                onRotateShareLink();
+                              }}
+                            >
+                              {shareBusy ? "Replacing…" : "Replace link"}
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : null}
+                    {shareError ? (
+                      <p className="hud-field-error" role="alert">
+                        {shareError}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             {hasParticipants && !readOnly && !isCompleted ? (
               <div className="hud-rollcall-anchor">
                 <button

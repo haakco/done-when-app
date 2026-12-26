@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect } from "react";
 import { NewPlanPage } from "./pages/NewPlanPage";
 import { Navigate, Outlet, Route, Routes, useLocation } from "react-router";
 import { isTauriDesktop } from "./components/desktop/desktop-bridge";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Layout } from "./components/Layout";
 import { DEFAULT_DESCRIPTION, DEFAULT_TITLE, publicRouteFor } from "./public-routes";
 import { ApiPage } from "./pages/ApiPage";
@@ -11,7 +12,6 @@ import { ModelEmbedPage, OwnerPage, SharePage } from "./pages/ItemPage";
 import { MyItemsPage } from "./pages/MyItemsPage";
 import { NewCounterPage } from "./pages/NewCounterPage";
 import { NewDashboardPage } from "./pages/NewDashboardPage";
-import { NewMeetingPage } from "./pages/NewMeetingPage";
 import { NewModelPage } from "./pages/NewModelPage";
 import { NewProjectPage } from "./pages/NewProjectPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
@@ -22,6 +22,7 @@ const ProjectExample = lazy(() => import("./pages/ProjectExample"));
 const ModelExample = lazy(() => import("./pages/ModelExample"));
 const DashboardExample = lazy(() => import("./pages/DashboardExample"));
 const ForecastingGuide = lazy(() => import("./pages/ForecastingGuide").then(({ ForecastingGuide }) => ({ default: ForecastingGuide })));
+const NewMeetingPage = lazy(() => import("./pages/NewMeetingPage"));
 const MeetingLibraryPage = lazy(() => import("./pages/MeetingLibraryPage"));
 const MeetingTypePage = lazy(() => import("./pages/MeetingTypePage"));
 const MeetingSummaryPage = lazy(() => import("./pages/MeetingSummaryPage"));
@@ -44,6 +45,7 @@ function usePublicRouteMeta() {
 export function App() {
   usePublicRouteMeta();
   return (
+    <ErrorBoundary>
     <Routes>
       <Route path="embed/model/:token" element={<ModelEmbedPage />} />
       <Route path="meet/run/:runId" element={<Suspense fallback={<p role="status">Loading HUD…</p>}><MeetingHudPage /></Suspense>} />
@@ -68,7 +70,7 @@ export function App() {
         <Route path="new/counter" element={<NewCounterPage />} />
         <Route path="new/project" element={<NewProjectPage />} />
         <Route path="new/model" element={<NewModelPage />} />
-        <Route path="new/meeting" element={<NewMeetingPage />} />
+        <Route path="new/meeting" element={<Suspense fallback={<p role="status">Loading meeting form…</p>}><NewMeetingPage /></Suspense>} />
         <Route path="new/plan" element={<NewPlanPage />} />
         <Route path="plan/:token" element={<SharePage />} />
         <Route path="new/dashboard" element={<NewDashboardPage />} />
@@ -86,5 +88,6 @@ export function App() {
         <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>
+    </ErrorBoundary>
   );
 }

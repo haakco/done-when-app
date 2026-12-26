@@ -11,6 +11,22 @@ use thiserror::Error;
 /// Prefix marking a shortcut rule pattern in `parse_rule_pattern`.
 const SHORTCUT_PREFIX: &str = "shortcut:";
 
+/// Shell interpreters blocked from automatic/wildcard execution unless explicitly allowed.
+const SHELL_INTERPRETERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "fish",
+    "cmd",
+    "powershell",
+    "pwsh",
+];
+
 /// Errors raised while parsing, storing, or executing desktop actions.
 #[derive(Debug, Error)]
 pub enum ActionError {
@@ -20,6 +36,16 @@ pub enum ActionError {
     EmptyShortcut,
     #[error("action rule pattern must not be empty")]
     EmptyPattern,
+    #[error("invalid action specification: {0}")]
+    InvalidSpec(String),
+    #[error("action is blocked by a device-local deny rule")]
+    Blocked,
+    #[error("action requires explicit confirmation before running")]
+    ConfirmationRequired,
+    #[error(
+        "shell interpreter {program:?} is blocked unless explicitly allowed by a device-local rule"
+    )]
+    ShellInterpreterNotAllowed { program: String },
     #[error("{action} is not supported on this platform")]
     UnsupportedPlatform { action: &'static str },
     #[error("failed to access action rules file {path}: {source}")]
@@ -44,7 +70,12 @@ pub enum ActionError {
 
 /// Concrete action declared by a `kind: machineAction` meeting section.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum ActionSpec {
     Shortcut { name: String },
     Command { program: String, args: Vec<String> },
@@ -101,7 +132,12 @@ pub enum ActionDecision {
 
 /// Exact or `*`-wildcard pattern matched token-by-token against an `ActionSpec`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum ActionPattern {
     Shortcut {
         pattern: String,
@@ -135,7 +171,7 @@ impl ActionPattern {
 
 /// Single saved device-local action rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ActionRule {
     pub id: String,
     pub effect: ActionEffect,
@@ -144,7 +180,7 @@ pub struct ActionRule {
 
 /// Per-device store of allow/deny rules. Never synced from Done When servers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ActionRuleStore {
     #[serde(default)]
     pub allow_everything: bool,
@@ -219,6 +255,108 @@ pub fn evaluate_action(spec: &ActionSpec, store: &ActionRuleStore) -> ActionDeci
     } else {
         ActionDecision::WillAsk
     }
+}
+
+/// Validates that an `ActionSpec` has a non-empty target and no NUL bytes.
+pub fn validate_action_spec(spec: &ActionSpec) -> Result<(), ActionError> {
+    match spec {
+        ActionSpec::Shortcut { name } => {
+            if name.trim().is_empty() {
+                return Err(ActionError::EmptyShortcut);
+            }
+            if name.contains('\0') {
+                return Err(ActionError::InvalidSpec(
+                    "shortcut name must not contain NUL bytes".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        ActionSpec::Command { program, args } => {
+            if program.trim().is_empty() {
+                return Err(ActionError::EmptyProgram);
+            }
+            if program.contains('\0') {
+                return Err(ActionError::InvalidSpec(
+                    "command program must not contain NUL bytes".to_owned(),
+                ));
+            }
+            if args.iter().any(|arg| arg.contains('\0')) {
+                return Err(ActionError::InvalidSpec(
+                    "command arguments must not contain NUL bytes".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Returns `true` when `program` refers to a shell interpreter binary.
+#[must_use]
+pub fn is_shell_interpreter(program: &str) -> bool {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = leaf.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .unwrap_or(&lower);
+    SHELL_INTERPRETERS.contains(&stem)
+}
+
+fn has_explicit_allow_rule(spec: &ActionSpec, store: &ActionRuleStore) -> bool {
+    store.rules.iter().any(|rule| {
+        if rule.effect != ActionEffect::Allow || !rule.pattern.matches(spec) {
+            return false;
+        }
+        match &rule.pattern {
+            ActionPattern::Command { program, .. } => !program.contains('*'),
+            ActionPattern::Shortcut { pattern } => !pattern.contains('*'),
+        }
+    })
+}
+
+/// Validates and authorizes executing `spec` against `store`, failing closed on
+/// invalid specs, deny rules, unapproved shell interpreters, or missing confirmation.
+pub fn authorize_action_execution(
+    spec: &ActionSpec,
+    store: &ActionRuleStore,
+    allow_once: bool,
+    confirmed: bool,
+) -> Result<(), ActionError> {
+    validate_action_spec(spec)?;
+    let decision = evaluate_action(spec, store);
+    if decision == ActionDecision::Blocked {
+        return Err(ActionError::Blocked);
+    }
+    if let ActionSpec::Command { program, .. } = spec
+        && is_shell_interpreter(program)
+        && !has_explicit_allow_rule(spec, store)
+    {
+        return Err(ActionError::ShellInterpreterNotAllowed {
+            program: program.clone(),
+        });
+    }
+    if decision == ActionDecision::WillAsk && !(allow_once && confirmed) {
+        return Err(ActionError::ConfirmationRequired);
+    }
+    Ok(())
+}
+
+/// Updates `store.allow_everything`, requiring `confirmed == true` when enabling.
+pub fn set_allow_everything_checked(
+    store: &mut ActionRuleStore,
+    enabled: bool,
+    confirmed: bool,
+) -> Result<(), ActionError> {
+    if enabled && !confirmed {
+        return Err(ActionError::ConfirmationRequired);
+    }
+    store.allow_everything = enabled;
+    Ok(())
 }
 
 /// Parses a human-entered pattern such as `"shortcut: Weekly *"` or `"git *"`.

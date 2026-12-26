@@ -33,6 +33,7 @@ export interface HudAgendaProps {
   readonly readOnly: boolean;
   readonly isCompleted: boolean;
   readonly isFinishing?: boolean;
+  readonly confirmingFinish?: boolean;
   readonly onSelectPath: (path: string) => void;
   readonly onToggleComplete: (path: string, nextCompleted: boolean) => void;
   readonly onToggleEqualizeWeights: () => void;
@@ -42,6 +43,8 @@ export interface HudAgendaProps {
     score: number | null,
   ) => void;
   readonly onFinish?: (() => void) | undefined;
+  readonly onConfirmFinish?: (() => void) | undefined;
+  readonly onCancelConfirmFinish?: (() => void) | undefined;
 }
 
 interface RatingRowsProps {
@@ -320,11 +323,14 @@ export function HudAgenda({
   readOnly,
   isCompleted,
   isFinishing = false,
+  confirmingFinish = false,
   onSelectPath,
   onToggleComplete,
   onToggleEqualizeWeights,
   onRatingChange,
   onFinish,
+  onConfirmFinish,
+  onCancelConfirmFinish,
 }: HudAgendaProps) {
   const doneRef = useRef<HTMLDivElement | null>(null);
   const doneActive = activePath === DONE_ROW_PATH;
@@ -471,6 +477,28 @@ export function HudAgenda({
                 Saved → View meeting summary
               </Link>
             </>
+          ) : confirmingFinish ? (
+            <div className="hud-done-confirm" role="alert">
+              <span>Finish meeting? Press Space/Enter again or confirm.</span>
+              <div className="hud-done-confirm-actions">
+                <button
+                  type="button"
+                  className="hud-chip hud-chip--select"
+                  disabled={isFinishing}
+                  onClick={onConfirmFinish ?? onFinish}
+                >
+                  {isFinishing ? "Finishing…" : "Confirm finish"}
+                </button>
+                <button
+                  type="button"
+                  className="hud-chip hud-chip--quiet"
+                  disabled={isFinishing}
+                  onClick={onCancelConfirmFinish}
+                >
+                  Keep going
+                </button>
+              </div>
+            </div>
           ) : (
             <button
               type="button"

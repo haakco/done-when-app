@@ -7,8 +7,13 @@ func (h *Handler) handleListMeasurements(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	limit, err := parseLimitQuery(r)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 	q := r.URL.Query()
-	res, err := h.svc.Store().ListMeasurements(r.Context(), access.ItemID, q.Get("run"), q.Get("after"), parseLimitQuery(r))
+	res, err := h.svc.Store().ListMeasurements(r.Context(), access.ItemID, q.Get("run"), q.Get("after"), limit)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -55,7 +60,12 @@ func (h *Handler) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	res, err := h.svc.Store().ListRuns(r.Context(), access.ItemID, r.URL.Query().Get("after"), parseLimitQuery(r))
+	limit, err := parseLimitQuery(r)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	res, err := h.svc.Store().ListRuns(r.Context(), access.ItemID, r.URL.Query().Get("after"), limit)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -93,7 +103,7 @@ func (h *Handler) handleCreateEstimate(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req) {
 		return
 	}
-	res, err := h.svc.Store().CreateEstimate(r.Context(), access.ItemID, req, h.svc.Now())
+	res, err := h.svc.CreateEstimate(r.Context(), access, req)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -219,11 +229,7 @@ func (h *Handler) handleUpdatePlan(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req) {
 		return
 	}
-	if err := h.svc.Store().UpdatePlan(r.Context(), access.ItemID, req, h.svc.Now()); err != nil {
-		h.writeErr(w, r, err)
-		return
-	}
-	read, _, err := h.svc.ReadItem(r.Context(), access)
+	read, err := h.svc.UpdatePlan(r.Context(), access, req)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -236,7 +242,7 @@ func (h *Handler) handlePlanForecast(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	res, err := h.svc.Store().ComputeAndStorePlanForecast(r.Context(), access.ItemID, h.svc.Now())
+	res, err := h.svc.PlanForecast(r.Context(), access)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -349,11 +355,7 @@ func (h *Handler) handleGetAlerts(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	principalID := ""
-	if access.Account != nil {
-		principalID = access.Account.PrincipalID
-	}
-	res, err := h.svc.Store().GetAlertSettings(r.Context(), access.ItemID, principalID)
+	res, err := h.svc.GetAlertSettings(r.Context(), access)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -412,7 +414,7 @@ func (h *Handler) handleAddAlertWebhook(w http.ResponseWriter, r *http.Request) 
 	if !decodeJSONBody(w, r, &req) {
 		return
 	}
-	res, err := h.svc.Store().AddAlertWebhook(r.Context(), access.ItemID, AlertDestWebhook, req.Endpoint, h.svc.Now())
+	res, err := h.svc.AddAlertWebhook(r.Context(), access, AlertDestWebhook, req.Endpoint)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -429,7 +431,7 @@ func (h *Handler) handleAddAlertSlack(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req) {
 		return
 	}
-	res, err := h.svc.Store().AddAlertWebhook(r.Context(), access.ItemID, AlertDestSlack, req.WebhookURL, h.svc.Now())
+	res, err := h.svc.AddAlertWebhook(r.Context(), access, AlertDestSlack, req.WebhookURL)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -454,11 +456,7 @@ func (h *Handler) handleSubscribeAlertEmail(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	if access.Account == nil || access.Account.PrincipalID == "" {
-		h.writeErr(w, r, newProblem(401, CodeSignInRequired, "Sign in required", "Sign in to subscribe to email alerts."))
-		return
-	}
-	res, err := h.svc.Store().UpsertAlertSubscription(r.Context(), access.ItemID, *access.Account, h.svc.Now())
+	res, err := h.svc.SubscribeAlertEmail(r.Context(), access)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return

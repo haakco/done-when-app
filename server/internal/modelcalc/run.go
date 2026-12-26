@@ -2,6 +2,7 @@ package modelcalc
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -10,6 +11,8 @@ import (
 	"slices"
 	"sort"
 )
+
+const cancelCheckInterval = 64
 
 var quantityNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 
@@ -150,6 +153,17 @@ func kahnOrder(declared []string, inDegree map[string]int, dependents map[string
 
 // Run executes a deterministic seeded Monte Carlo simulation across all quantities.
 func Run(req RunRequest) (RunResult, error) {
+	return RunContext(context.Background(), req)
+}
+
+// RunContext executes a deterministic seeded Monte Carlo simulation, stopping promptly if ctx is cancelled.
+func RunContext(ctx context.Context, req RunRequest) (RunResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return RunResult{}, err
+	}
 	count, err := resolveSampleCount(req.SampleCount)
 	if err != nil {
 		return RunResult{}, err
@@ -162,6 +176,7 @@ func Run(req RunRequest) (RunResult, error) {
 		return RunResult{}, err
 	}
 	state := &runState{
+		ctx:      ctx,
 		model:    model,
 		count:    count,
 		rng:      newSeededRNG(req.Seed),
@@ -169,13 +184,17 @@ func Run(req RunRequest) (RunResult, error) {
 		values:   make(map[string][]float64, len(model.order)),
 		failures: make(map[string]*Error),
 	}
-	state.evaluateAll()
+	if err := state.evaluateAll(); err != nil {
+		return RunResult{}, err
+	}
 	result := RunResult{
 		Seed:        req.Seed,
 		SampleCount: count,
 		Quantities:  state.summaries(),
 	}
-	state.populateAnalysis(&req, &result)
+	if err := state.populateAnalysis(&req, &result); err != nil {
+		return RunResult{}, err
+	}
 	return result, nil
 }
 
@@ -210,6 +229,7 @@ func validateRunTargets(m *compiledModel, sensitivityOutput string, decision *De
 }
 
 type runState struct {
+	ctx      context.Context
 	model    *compiledModel
 	count    int
 	rng      *rand.Rand
@@ -218,21 +238,28 @@ type runState struct {
 	failures map[string]*Error
 }
 
-func (s *runState) evaluateAll() {
+func (s *runState) evaluateAll() error {
 	env := make(map[string]float64, len(s.model.order))
 	for _, name := range s.model.order {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
 		q := s.model.quantities[name]
 		if fail := s.upstreamFailure(q); fail != nil {
 			s.failures[name] = fail
 			continue
 		}
-		samples, fail := s.evalQuantity(q, env)
+		samples, fail, err := s.evalQuantity(q, env)
+		if err != nil {
+			return err
+		}
 		if fail != nil {
 			s.failures[name] = fail
 			continue
 		}
 		s.values[name] = samples
 	}
+	return nil
 }
 
 func (s *runState) upstreamFailure(q *compiledQuantity) *Error {
@@ -244,45 +271,55 @@ func (s *runState) upstreamFailure(q *compiledQuantity) *Error {
 	return nil
 }
 
-func (s *runState) evalQuantity(q *compiledQuantity, env map[string]float64) ([]float64, *Error) {
+func (s *runState) evalQuantity(q *compiledQuantity, env map[string]float64) ([]float64, *Error, error) {
 	if q.kind == KindInput {
 		return s.sampleInput(q)
 	}
 	samples := make([]float64, s.count)
 	for i := range s.count {
+		if i%cancelCheckInterval == 0 {
+			if err := s.ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+		}
 		for _, ref := range q.refs() {
 			env[ref] = s.values[ref][i]
 		}
 		val, err := q.formula.Eval(env)
 		if err != nil {
-			return nil, newError(ErrFormulaEval, q.name, fmt.Errorf("trial %d: %w", i, err))
+			return nil, newError(ErrFormulaEval, q.name, fmt.Errorf("trial %d: %w", i, err)), nil
 		}
 		samples[i] = val
 	}
-	return samples, nil
+	return samples, nil, nil
 }
 
-func (s *runState) sampleInput(q *compiledQuantity) ([]float64, *Error) {
+func (s *runState) sampleInput(q *compiledQuantity) ([]float64, *Error, error) {
 	if q.input.bound {
 		val, fail := resolveBound(q.name, s.bound, q.input.scale)
 		if fail != nil {
-			return nil, fail
+			return nil, fail, nil
 		}
 		samples := make([]float64, s.count)
 		for i := range samples {
 			samples[i] = val
 		}
-		return samples, nil
+		return samples, nil, nil
 	}
 	samples := make([]float64, s.count)
 	for i := range samples {
+		if i%cancelCheckInterval == 0 {
+			if err := s.ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+		}
 		v := q.input.draw(s.rng) * q.input.scale
 		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return nil, newError(ErrNonFinite, q.name, fmt.Errorf("sample %d is not finite", i))
+			return nil, newError(ErrNonFinite, q.name, fmt.Errorf("sample %d is not finite", i)), nil
 		}
 		samples[i] = v
 	}
-	return samples, nil
+	return samples, nil, nil
 }
 
 func resolveBound(name string, bound map[string]BoundValue, scale float64) (float64, *Error) {
@@ -391,15 +428,24 @@ func buildHistogram(sorted []float64) Histogram {
 	return Histogram{Min: lo, Max: hi, Counts: counts, Bins: bins}
 }
 
-func (s *runState) populateAnalysis(req *RunRequest, result *RunResult) {
+func (s *runState) populateAnalysis(req *RunRequest, result *RunResult) error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
 	inputs := s.successfulInputs()
 	scratch := newRankScratch(s.count)
 	inputRanks := make(map[string][]float64, len(inputs))
 	for _, name := range inputs {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
 		inputRanks[name] = slices.Clone(scratch.ranks(s.values[name]))
 	}
 	primary := primarySensitivityOutput(s.model, req)
 	for _, name := range s.model.declared {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
 		if s.model.quantities[name].kind != KindFormula || s.values[name] == nil {
 			continue
 		}
@@ -411,13 +457,20 @@ func (s *runState) populateAnalysis(req *RunRequest, result *RunResult) {
 		}
 	}
 	if result.Sensitivity == nil && primary != "" && s.values[primary] != nil {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
 		sens := s.computeSensitivity(primary, inputs, inputRanks, scratch)
 		result.Sensitivity = &sens
 	}
 	if req.Decision != nil && s.values[req.Decision.Output] != nil {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
 		dec := evaluateDecision(req.Decision, s.values[req.Decision.Output], inputs, s.values, scratch)
 		result.Decision = &dec
 	}
+	return nil
 }
 
 func primarySensitivityOutput(m *compiledModel, req *RunRequest) string {
@@ -616,84 +669,4 @@ func binnedEVPPI(scratch *rankScratch, input, trialValues []float64, act bool) f
 		total += recoveredValue(act, binTotal)
 	}
 	return total / float64(count)
-}
-
-// Calculate performs deterministic point evaluation using optional input overrides.
-func Calculate(req CalculateRequest) (CalculateResult, error) {
-	model, err := compileModel(req.Quantities)
-	if err != nil {
-		return CalculateResult{}, err
-	}
-	if err := validateOverrides(model, req.Overrides); err != nil {
-		return CalculateResult{}, err
-	}
-	env := make(map[string]float64, len(model.order))
-	failures := make(map[string]*Error)
-	for _, name := range model.order {
-		q := model.quantities[name]
-		val, fail := calculateQuantity(q, req.Overrides, req.BoundValues, env, failures)
-		if fail != nil {
-			failures[name] = fail
-			continue
-		}
-		env[name] = val
-	}
-	return buildCalculateResult(model.declared, env, failures), nil
-}
-
-func validateOverrides(m *compiledModel, overrides map[string]float64) error {
-	for name, v := range overrides {
-		if m.quantities[name] == nil {
-			return newError(ErrUnknownReference, name, errors.New("override references unknown quantity"))
-		}
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return newError(ErrNonFinite, name, errors.New("override value must be finite"))
-		}
-	}
-	return nil
-}
-
-func calculateQuantity(
-	q *compiledQuantity,
-	overrides map[string]float64,
-	bound map[string]BoundValue,
-	env map[string]float64,
-	failures map[string]*Error,
-) (float64, *Error) {
-	if ov, ok := overrides[q.name]; ok {
-		return ov, nil
-	}
-	if q.kind == KindInput {
-		if q.input.bound {
-			return resolveBound(q.name, bound, q.input.scale)
-		}
-		val := q.input.point * q.input.scale
-		if math.IsNaN(val) || math.IsInf(val, 0) {
-			return 0, newError(ErrNonFinite, q.name, errors.New("point value is not finite"))
-		}
-		return val, nil
-	}
-	for _, ref := range q.refs() {
-		if failures[ref] != nil {
-			return 0, newError(ErrUpstreamFailed, q.name, fmt.Errorf("reads failed quantity %q", ref))
-		}
-	}
-	val, err := q.formula.Eval(env)
-	if err != nil {
-		return 0, newError(ErrFormulaEval, q.name, err)
-	}
-	return val, nil
-}
-
-func buildCalculateResult(declared []string, env map[string]float64, failures map[string]*Error) CalculateResult {
-	values := make([]CalculateValue, 0, len(declared))
-	for _, name := range declared {
-		entry := CalculateValue{Name: name, Error: failures[name]}
-		if entry.Error == nil {
-			v := env[name]
-			entry.Value = &v
-		}
-		values = append(values, entry)
-	}
-	return CalculateResult{Values: values}
 }

@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -68,11 +67,22 @@ func runExpire(cfg config.Config, logger *slog.Logger) error {
 	}
 	defer pool.Close()
 
-	deleted, err := items.NewService(items.NewStore(pool), nil, nil, nil).ExpireIdle(ctx, time.Now().UTC())
+	now := time.Now().UTC()
+	itemSvc := items.NewService(items.NewStore(pool), nil, nil, nil)
+	deleted, err := itemSvc.ExpireIdle(ctx, now)
 	if err != nil {
 		return err
 	}
-	logger.Info("idle_expiry_completed", "deleted", deleted)
+	pruned, err := itemSvc.PruneOldRuns(ctx, now)
+	if err != nil {
+		return err
+	}
+	logger.Info("idle_expiry_completed",
+		"deleted_items", deleted,
+		"pruned_forecast_runs", pruned.ForecastRunsDeleted,
+		"pruned_plan_forecast_runs", pruned.PlanForecastRunsDeleted,
+		"pruned_model_runs", pruned.ModelRunsDeleted,
+	)
 	return nil
 }
 
@@ -125,27 +135,41 @@ func runServe(cfg config.Config, logger *slog.Logger) error {
 	}
 	defer closePublisher()
 
+	errReporter, closeErrReporter := buildErrorReporter(cfg, logger)
+	defer closeErrReporter()
+
+	alertDispatcher, closeAlertDispatcher := buildAlertDispatcher(cfg, logger)
+	defer closeAlertDispatcher()
+
 	repo := store.New(pool)
 	svc := service.New(repo, nil, service.WithPublisher(publisher), service.WithLogger(logger))
-	hudHandler := api.NewServer(svc, auth.NewMiddleware(verifier), repo, logger).Handler()
+	hudLogger := slog.New(suppressInnerHTTPRequestLogHandler{next: logger.Handler()})
+	hudHandler := api.NewServer(svc, auth.NewMiddleware(verifier), repo, hudLogger).Handler()
 
 	itemStore := items.NewStore(pool)
 	itemSvc := items.NewService(itemStore, forecastAdapter{}, modelCalcAdapter{}, nil)
+	itemSvc.SetLogger(logger)
+	itemSvc.SetAlertDispatcher(alertDispatcher)
 	itemMux := http.NewServeMux()
 	items.NewHandler(itemSvc, items.HandlerConfig{
 		VerifyAccount: buildAccountVerifier(verifier),
-		InternalToken: cfg.InternalToken,
+		Logger:        logger,
+		WriteErrorHook: func(r *http.Request, err error) {
+			errReporter.Report(r.Context(), err, false)
+		},
 	}).Register(itemMux)
 
-	go runIdleExpiryLoop(rootCtx, itemSvc, logger)
+	go runMaintenanceLoop(rootCtx, itemSvc, logger)
 
-	rootHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/v1/app/") || r.URL.Path == "/api/v1/internal/expire" {
-			itemMux.ServeHTTP(w, r)
-			return
-		}
-		hudHandler.ServeHTTP(w, r)
-	})
+	ssrHandler, err := buildSSRProxyHandler(cfg.SSRUpstreamURL, logger)
+	if err != nil {
+		return err
+	}
+	if ssrHandler != nil {
+		logger.Info("ssr_upstream_enabled", "upstream", cfg.SSRUpstreamURL)
+	}
+
+	rootHandler := buildRootHandlerWithSSR(itemMux, hudHandler, ssrHandler, logger, errReporter)
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           rootHandler,
@@ -157,7 +181,7 @@ func runServe(cfg config.Config, logger *slog.Logger) error {
 	return serveGracefully(rootCtx, httpServer, logger)
 }
 
-func runIdleExpiryLoop(ctx context.Context, svc *items.Service, logger *slog.Logger) {
+func runMaintenanceLoop(ctx context.Context, svc *items.Service, logger *slog.Logger) {
 	ticker := time.NewTicker(idleExpiryInterval)
 	defer ticker.Stop()
 	for {
@@ -165,13 +189,25 @@ func runIdleExpiryLoop(ctx context.Context, svc *items.Service, logger *slog.Log
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			deleted, err := svc.ExpireIdle(ctx, now.UTC())
-			if err != nil {
+			utcNow := now.UTC()
+			if deleted, err := svc.ExpireIdle(ctx, utcNow); err != nil {
 				logger.Error("idle_expiry_failed", "err", err)
-				continue
-			}
-			if deleted > 0 {
+			} else if deleted > 0 {
 				logger.Info("idle_expiry_completed", "deleted", deleted)
+			}
+			if pruned, err := svc.PruneOldRuns(ctx, utcNow); err != nil {
+				logger.Error("run_pruning_failed", "err", err)
+			} else if pruned.ForecastRunsDeleted+pruned.PlanForecastRunsDeleted+pruned.ModelRunsDeleted > 0 {
+				logger.Info("runs_pruned",
+					"forecast_runs", pruned.ForecastRunsDeleted,
+					"plan_forecast_runs", pruned.PlanForecastRunsDeleted,
+					"model_runs", pruned.ModelRunsDeleted,
+				)
+			}
+			if triggered, err := svc.EvaluateStaleEstimateAlerts(ctx, utcNow); err != nil {
+				logger.Error("stale_estimate_alerts_failed", "err", err)
+			} else if triggered > 0 {
+				logger.Info("stale_estimate_alerts_triggered", "count", triggered)
 			}
 		}
 	}
@@ -192,8 +228,9 @@ func buildPublisher(cfg config.Config, logger *slog.Logger) (realtime.Publisher,
 		return realtime.NoopPublisher{}, func() {}, nil
 	}
 	pubCfg := realtime.CustdPublisherConfig{
-		BaseURL: cfg.RealtimeAPIURL,
-		AppSlug: cfg.RealtimeAppSlug,
+		BaseURL:       cfg.RealtimeAPIURL,
+		EnvironmentID: cfg.RealtimeTargetID(),
+		AppSlug:       cfg.RealtimeAppSlug,
 	}
 	authMode := "static_token"
 	if cfg.RealtimeClientCredsConfigured() {

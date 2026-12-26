@@ -11,16 +11,25 @@ import {
   MeetingApiError,
   MeetingHudApiClient,
   clearNoteDraft,
-  createBrowserMeetingClient,
+  dismissParkedOp,
+  enqueueOrReplaceNoteOp,
   enqueuePendingOp,
   flushPendingOps,
+  listParkedOps,
   listPendingOps,
   loadNoteDrafts,
   meetingQueryKeys,
+  mergeConflictingNoteBodies,
+  parkPendingOp,
+  retryParkedOp,
   saveNoteDraft,
   useMeetingRun,
   type AppendEventItemDto,
+  type ParkedOp,
+  type PendingOp,
+  type PendingOpPayload,
   type RunSnapshotDto,
+  type UpsertNoteRequestDto,
 } from "../data/meeting-hud-api";
 import {
   applyingRollCall,
@@ -35,45 +44,93 @@ import {
 } from "../lib/meeting-hud-core";
 import type { DesktopBridge } from "../components/desktop/desktop-bridge";
 import { HudView } from "../components/hud/HudView";
+import { WithMeetingClient } from "../components/hud/use-meeting-session-client";
 import {
   DONE_ROW_PATH,
   computeSyncStatus,
   createClientId,
   deriveRatingsByPath,
+  getFirstCheckablePath,
 } from "../components/hud/hud-helpers";
 import "../styles/hud.css";
 
 const NOTE_DEBOUNCE_MS = 400;
+const BASE_RETRY_MS = 1000;
+const MAX_RETRY_MS = 30_000;
+
+interface PendingDebouncedNote {
+  readonly noteId: string;
+  readonly path: string;
+  readonly body: string;
+  readonly revision: number;
+  readonly baseRevision: number;
+  readonly updatedAt: string;
+}
+
+function noteIdentityKey(note: {
+  readonly id: string;
+  readonly path: string | null;
+  readonly kind: string;
+}): string {
+  return note.kind === "item" && note.path ? `item:${note.path}` : `id:${note.id}`;
+}
 
 function mergeNotesWithDrafts(
   runId: string,
   serverNotes: readonly RunNote[],
   localNotes: readonly RunNote[],
+  unsentNoteIds: ReadonlySet<string>,
 ): RunNote[] {
   const byKey = new Map<string, RunNote>();
-  const noteKey = (note: { id: string; path: string | null; kind: string }) =>
-    note.kind === "item" && note.path ? `item:${note.path}` : `id:${note.id}`;
 
   for (const n of serverNotes) {
-    byKey.set(noteKey(n), n);
+    byKey.set(noteIdentityKey(n), n);
   }
+
   for (const draft of loadNoteDrafts(runId)) {
-    byKey.set(
-      noteKey({ id: draft.noteId, path: draft.path, kind: draft.kind }),
-      {
-        id: draft.noteId,
-        runId: draft.runId,
-        path: draft.path,
-        kind: draft.kind,
-        body: draft.body,
-        revision: draft.revision,
-        updatedAt: draft.updatedAt,
-      },
-    );
+    const key = noteIdentityKey({
+      id: draft.noteId,
+      path: draft.path,
+      kind: draft.kind,
+    });
+    const serverNote = byKey.get(key);
+    const serverRev = serverNote?.revision ?? 0;
+    const isAcknowledged =
+      serverNote !== undefined &&
+      !unsentNoteIds.has(draft.noteId) &&
+      (serverNote.body === draft.body || serverRev >= draft.revision);
+    if (isAcknowledged) continue;
+
+    const draftBase = draft.baseRevision ?? Math.max(0, draft.revision - 1);
+    const body =
+      serverNote && serverRev > draftBase && serverNote.body !== draft.body
+        ? mergeConflictingNoteBodies(serverNote.body, draft.body)
+        : draft.body;
+
+    byKey.set(key, {
+      id: serverNote?.id ?? draft.noteId,
+      runId: draft.runId,
+      path: draft.path,
+      kind: draft.kind,
+      body,
+      revision: Math.max(draft.revision, serverRev),
+      updatedAt: draft.updatedAt,
+    });
   }
+
   for (const n of localNotes) {
-    byKey.set(noteKey(n), n);
+    const key = noteIdentityKey(n);
+    const serverNote = byKey.get(key);
+    const serverRev = serverNote?.revision ?? 0;
+    const localRev = n.revision ?? 0;
+    const isAcknowledged =
+      serverNote !== undefined &&
+      !unsentNoteIds.has(n.id) &&
+      (serverNote.body === n.body || serverRev >= localRev);
+    if (isAcknowledged) continue;
+    byKey.set(key, n);
   }
+
   return Array.from(byKey.values());
 }
 
@@ -101,34 +158,357 @@ function HudRunWorkspace({
   const [pendingCount, setPendingCount] = useState(
     () => listPendingOps(runId).length,
   );
+  const [parkedOps, setParkedOps] = useState<readonly ParkedOp[]>(() =>
+    listParkedOps(runId),
+  );
   const [isFinishing, setIsFinishing] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
 
+  const [shareUrl, setShareUrl] = useState<string | null>(null);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareError, setShareError] = useState<string | null>(null);
+
   const [localEvents, setLocalEvents] = useState<TimingEvent[]>([]);
   const [localNotes, setLocalNotes] = useState<RunNote[]>([]);
-  const [localRollCall, setLocalRollCall] = useState<RollCallData | null>(null);
-  const [localRatings, setLocalRatings] = useState<
-    Record<string, Record<string, number | null>>
-  >({});
-  const [activePath, setActivePath] = useState<string | null>(() => {
-    return snapshot.run.activePath ?? getLastActivated(snapshot.events);
-  });
+  const [debouncedNoteIds, setDebouncedNoteIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [localRollCall, setLocalRollCall] = useState<{
+    readonly data: RollCallData;
+    readonly revision: number;
+  } | null>(null);
+  const [localRatings, setLocalRatings] = useState<{
+    readonly baseSeq: number;
+    readonly updates: Record<string, Record<string, number | null>>;
+  }>({ baseSeq: -1, updates: {} });
+  const [localActiveOverride, setLocalActiveOverride] = useState<{
+    readonly path: string;
+    readonly baseSeq: number;
+  } | null>(null);
 
   const noteTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
     new Map(),
   );
+  const pendingDebouncedNotesRef = useRef<Map<string, PendingDebouncedNote>>(
+    new Map(),
+  );
   const noteRevRef = useRef<Map<string, number>>(new Map());
   const rollCallRevRef = useRef<number>(snapshot.rollCall?.revision ?? 0);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryAttemptsRef = useRef(0);
+  const drainPromiseRef = useRef<Promise<void> | null>(null);
+  const drainAgainRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  const parsedTemplate = useMemo<MeetingTemplate | null>(() => {
+    const parsed = parseMeetingYaml(snapshot.run.resolvedTemplateYaml);
+    return parsed.ok ? parsed.template : null;
+  }, [snapshot.run.resolvedTemplateYaml]);
+
+  const rollCall = useMemo<RollCallData>(() => {
+    const serverRev = snapshot.rollCall?.revision ?? 0;
+    if (localRollCall && localRollCall.revision > serverRev) {
+      return localRollCall.data;
+    }
+    if (snapshot.rollCall) return snapshot.rollCall.data;
+    const original = parsedTemplate?.participants ?? [];
+    return { original, present: original, additional: [] };
+  }, [localRollCall, parsedTemplate, snapshot.rollCall]);
+
+  const template = useMemo<MeetingTemplate | null>(() => {
+    if (!parsedTemplate) return null;
+    return applyingRollCall(parsedTemplate, rollCall, runId);
+  }, [parsedTemplate, rollCall, runId]);
+
+  const serverActivePath = useMemo(() => {
+    const fromRun = snapshot.run.activePath?.trim();
+    if (fromRun) return fromRun;
+    const fromEvents = getLastActivated(snapshot.events);
+    if (fromEvents) return fromEvents;
+    return template ? getFirstCheckablePath(template) : null;
+  }, [snapshot.events, snapshot.run.activePath, template]);
+
+  const activePath = useMemo(() => {
+    if (
+      localActiveOverride &&
+      (localActiveOverride.path === DONE_ROW_PATH ||
+        snapshot.run.changeSeq <= localActiveOverride.baseSeq)
+    ) {
+      return localActiveOverride.path;
+    }
+    return serverActivePath;
+  }, [localActiveOverride, serverActivePath, snapshot.run.changeSeq]);
+
+  const clearRetryTimer = useCallback((): void => {
+    if (retryTimerRef.current !== null) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, []);
+
+  const syncQueueStateFromStorage = useCallback((): void => {
+    if (!mountedRef.current) return;
+    setPendingCount(listPendingOps(runId).length);
+    setParkedOps(listParkedOps(runId));
+  }, [runId]);
+
+  const drainQueueRef = useRef<() => Promise<void>>(() => Promise.resolve());
+
+  const scheduleBoundedRetry = useCallback((): void => {
+    if (!mountedRef.current || retryTimerRef.current !== null) return;
+    const delay = Math.min(
+      BASE_RETRY_MS * 2 ** retryAttemptsRef.current,
+      MAX_RETRY_MS,
+    );
+    retryAttemptsRef.current = Math.min(retryAttemptsRef.current + 1, 10);
+    retryTimerRef.current = setTimeout(() => {
+      retryTimerRef.current = null;
+      void drainQueueRef.current();
+    }, delay);
+  }, []);
+
+  const drainQueue = useCallback(async (): Promise<void> => {
+    if (drainPromiseRef.current) {
+      drainAgainRef.current = true;
+      await drainPromiseRef.current;
+      return;
+    }
+
+    const runDrain = async (): Promise<void> => {
+      clearRetryTimer();
+      if (listPendingOps(runId).length === 0) {
+        syncQueueStateFromStorage();
+        return;
+      }
+
+      if (mountedRef.current) setIsSaving(true);
+      let hadFlushed = false;
+      let hadTransientRemaining = false;
+
+      try {
+        const shouldDrainAgain = (): boolean => drainAgainRef.current;
+        do {
+          drainAgainRef.current = false;
+          const result = await flushPendingOps(client, runId, {
+            onNoteConflict: (entry, mergedBody, latest) => {
+              if (!mountedRef.current) return;
+              queryClient.setQueryData(meetingQueryKeys.run(runId), latest);
+              if (entry.op.type === "note") {
+                const targetId = entry.op.noteId;
+                setLocalNotes((prev) =>
+                  prev.map((note) =>
+                    note.id === targetId ? { ...note, body: mergedBody } : note,
+                  ),
+                );
+              }
+            },
+          });
+          if (result.flushed > 0) {
+            hadFlushed = true;
+            retryAttemptsRef.current = 0;
+            if (mountedRef.current) setIsOffline(false);
+          }
+          if (result.remaining > 0) {
+            hadTransientRemaining = true;
+            if (mountedRef.current && typeof navigator !== "undefined" && !navigator.onLine) {
+              setIsOffline(true);
+            }
+          }
+          syncQueueStateFromStorage();
+        } while (shouldDrainAgain() && !hadTransientRemaining && listPendingOps(runId).length > 0);
+      } catch (err) {
+        if (err instanceof MeetingApiError && err.isNetwork && mountedRef.current) {
+          setIsOffline(true);
+        }
+        syncQueueStateFromStorage();
+      } finally {
+        if (mountedRef.current) setIsSaving(false);
+      }
+
+      if (hadFlushed) {
+        await queryClient.invalidateQueries({
+          queryKey: meetingQueryKeys.run(runId),
+        });
+      }
+      if (hadTransientRemaining || listPendingOps(runId).length > 0) {
+        scheduleBoundedRetry();
+      }
+    };
+
+    const promise = runDrain().finally(() => {
+      drainPromiseRef.current = null;
+    });
+    drainPromiseRef.current = promise;
+    await promise;
+  }, [
+    clearRetryTimer,
+    client,
+    queryClient,
+    runId,
+    scheduleBoundedRetry,
+    syncQueueStateFromStorage,
+  ]);
 
   useEffect(() => {
-    const timers = noteTimersRef.current;
-    return () => {
-      for (const timer of timers.values()) {
-        clearTimeout(timer);
+    drainQueueRef.current = drainQueue;
+  }, [drainQueue]);
+
+  const enqueueOp = useCallback(
+    (payload: PendingOpPayload): PendingOp => {
+      const entry: PendingOp = {
+        opId: createClientId(),
+        runId,
+        createdAt: client.serverNow().toISOString(),
+        op: payload,
+      };
+      if (payload.type === "note") {
+        enqueueOrReplaceNoteOp(entry);
+      } else {
+        enqueuePendingOp(entry);
       }
-      timers.clear();
+      syncQueueStateFromStorage();
+      return entry;
+    },
+    [client, runId, syncQueueStateFromStorage],
+  );
+
+  const flushDebouncedNotesToQueue = useCallback((): void => {
+    const timers = noteTimersRef.current;
+    for (const timer of timers.values()) {
+      clearTimeout(timer);
+    }
+    timers.clear();
+
+    const pendingNotes = pendingDebouncedNotesRef.current;
+    if (pendingNotes.size === 0) return;
+    for (const draft of pendingNotes.values()) {
+      const payload: UpsertNoteRequestDto = {
+        path: draft.path,
+        kind: "item",
+        body: draft.body,
+        revision: draft.revision,
+      };
+      enqueueOp({ type: "note", noteId: draft.noteId, payload });
+    }
+    pendingNotes.clear();
+    if (mountedRef.current) {
+      setDebouncedNoteIds(new Set());
+    }
+  }, [enqueueOp]);
+
+  // Re-send any persisted drafts from localStorage on mount/load (F3) and reconcile with server (F8)
+  const restoredDraftsRef = useRef(false);
+  useEffect(() => {
+    if (restoredDraftsRef.current || snapshot.run.completedAt) return;
+    restoredDraftsRef.current = true;
+
+    const existingPendingNoteIds = new Set(
+      listPendingOps(runId)
+        .filter((entry) => entry.op.type === "note")
+        .map((entry) => (entry.op.type === "note" ? entry.op.noteId : "")),
+    );
+    const drafts = loadNoteDrafts(runId);
+    let queuedAny = false;
+
+    for (const draft of drafts) {
+      const serverNote = snapshot.notes.find(
+        (n) =>
+          n.id === draft.noteId ||
+          (draft.kind === "item" && n.kind === "item" && n.path === draft.path),
+      );
+      if (serverNote && serverNote.body === draft.body) {
+        clearNoteDraft(runId, draft.noteId);
+        continue;
+      }
+      if (existingPendingNoteIds.has(draft.noteId)) {
+        queuedAny = true;
+        continue;
+      }
+      const serverRev = serverNote?.revision ?? 0;
+      const draftBase = draft.baseRevision ?? Math.max(0, draft.revision - 1);
+      const bodyToSend =
+        serverNote && serverRev > draftBase && serverNote.body !== draft.body
+          ? mergeConflictingNoteBodies(serverNote.body, draft.body)
+          : draft.body;
+      const targetId = serverNote?.id ?? draft.noteId;
+      const nextRev = Math.max(serverRev, draft.revision) + (serverNote && serverRev >= draft.revision ? 1 : 0);
+      noteRevRef.current.set(targetId, nextRev);
+      enqueueOp({
+        type: "note",
+        noteId: targetId,
+        payload: {
+          path: draft.path ?? undefined,
+          kind: draft.kind,
+          body: bodyToSend,
+          revision: nextRev,
+        },
+      });
+      queuedAny = true;
+    }
+
+    if (queuedAny || listPendingOps(runId).length > 0) {
+      void drainQueue();
+    }
+  }, [drainQueue, enqueueOp, runId, snapshot.notes, snapshot.run.completedAt]);
+
+  // Clear acknowledged localStorage drafts and update revision watermarks when server snapshot catches up (F8)
+  useEffect(() => {
+    const pendingIds = new Set<string>(pendingDebouncedNotesRef.current.keys());
+    for (const op of listPendingOps(runId)) {
+      if (op.op.type === "note") pendingIds.add(op.op.noteId);
+    }
+
+    const serverByKey = new Map<string, { id: string; body: string; revision: number }>();
+    for (const n of snapshot.notes) {
+      serverByKey.set(
+        noteIdentityKey({ id: n.id, path: n.path ?? null, kind: n.kind }),
+        { id: n.id, body: n.body, revision: n.revision },
+      );
+      const prevKnownRev = noteRevRef.current.get(n.id) ?? 0;
+      if (n.revision > prevKnownRev) {
+        noteRevRef.current.set(n.id, n.revision);
+      }
+    }
+
+    for (const draft of loadNoteDrafts(runId)) {
+      if (pendingIds.has(draft.noteId)) continue;
+      const serverNote = serverByKey.get(
+        noteIdentityKey({ id: draft.noteId, path: draft.path, kind: draft.kind }),
+      );
+      if (
+        serverNote &&
+        (serverNote.body === draft.body || serverNote.revision >= draft.revision)
+      ) {
+        clearNoteDraft(runId, draft.noteId);
+      }
+    }
+
+    if (snapshot.rollCall && snapshot.rollCall.revision > rollCallRevRef.current) {
+      rollCallRevRef.current = snapshot.rollCall.revision;
+    }
+  }, [runId, snapshot.notes, snapshot.rollCall]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const handleBeforeLeave = (): void => {
+      flushDebouncedNotesToQueue();
+      if (listPendingOps(runId).length > 0) {
+        void drainQueueRef.current();
+      }
     };
-  }, []);
+    window.addEventListener("pagehide", handleBeforeLeave);
+    window.addEventListener("beforeunload", handleBeforeLeave);
+    return () => {
+      mountedRef.current = false;
+      window.removeEventListener("pagehide", handleBeforeLeave);
+      window.removeEventListener("beforeunload", handleBeforeLeave);
+      clearRetryTimer();
+      flushDebouncedNotesToQueue();
+      if (listPendingOps(runId).length > 0) {
+        void flushPendingOps(client, runId).catch(() => undefined);
+      }
+    };
+  }, [clearRetryTimer, client, flushDebouncedNotesToQueue, runId]);
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -139,52 +519,11 @@ function HudRunWorkspace({
     };
   }, [client]);
 
-  const flushQueue = useCallback(async (): Promise<void> => {
-    if (listPendingOps(runId).length === 0) return;
-    try {
-      const result = await flushPendingOps(client, runId);
-      setPendingCount(result.remaining);
-      if (result.flushed > 0) {
-        setIsOffline(false);
-        await queryClient.invalidateQueries({
-          queryKey: meetingQueryKeys.run(runId),
-        });
-      }
-    } catch (err) {
-      if (err instanceof MeetingApiError && err.isNetwork) {
-        setIsOffline(true);
-      }
-      setPendingCount(listPendingOps(runId).length);
-    }
-  }, [client, queryClient, runId]);
-
   useEffect(() => {
-    let active = true;
-    const initial = listPendingOps(runId);
-    if (initial.length > 0) {
-      void flushPendingOps(client, runId)
-        .then(async (result) => {
-          if (!active) return;
-          setPendingCount(result.remaining);
-          if (result.flushed > 0) {
-            setIsOffline(false);
-            await queryClient.invalidateQueries({
-              queryKey: meetingQueryKeys.run(runId),
-            });
-          }
-        })
-        .catch((err: unknown) => {
-          if (!active) return;
-          if (err instanceof MeetingApiError && err.isNetwork) {
-            setIsOffline(true);
-          }
-          setPendingCount(listPendingOps(runId).length);
-        });
-    }
-
     function handleOnline(): void {
       setIsOffline(false);
-      void flushQueue();
+      retryAttemptsRef.current = 0;
+      void drainQueue();
     }
     function handleOffline(): void {
       setIsOffline(true);
@@ -192,28 +531,10 @@ function HudRunWorkspace({
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
     return () => {
-      active = false;
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
     };
-  }, [client, flushQueue, queryClient, runId]);
-
-  const parsedTemplate = useMemo<MeetingTemplate | null>(() => {
-    const parsed = parseMeetingYaml(snapshot.run.resolvedTemplateYaml);
-    return parsed.ok ? parsed.template : null;
-  }, [snapshot.run.resolvedTemplateYaml]);
-
-  const rollCall = useMemo<RollCallData>(() => {
-    if (localRollCall) return localRollCall;
-    if (snapshot.rollCall) return snapshot.rollCall.data;
-    const original = parsedTemplate?.participants ?? [];
-    return { original, present: original, additional: [] };
-  }, [localRollCall, parsedTemplate, snapshot.rollCall]);
-
-  const template = useMemo<MeetingTemplate | null>(() => {
-    if (!parsedTemplate) return null;
-    return applyingRollCall(parsedTemplate, rollCall, runId);
-  }, [parsedTemplate, rollCall, runId]);
+  }, [drainQueue]);
 
   const events = useMemo<TimingEvent[]>(() => {
     const seen = new Set<string>();
@@ -232,6 +553,10 @@ function HudRunWorkspace({
   }, [localEvents, snapshot.events]);
 
   const notes = useMemo<RunNote[]>(() => {
+    const unsentIds = new Set<string>(debouncedNoteIds);
+    for (const op of listPendingOps(runId)) {
+      if (op.op.type === "note") unsentIds.add(op.op.noteId);
+    }
     const serverNotes: RunNote[] = snapshot.notes.map((n) => ({
       id: n.id,
       runId: n.runId,
@@ -242,12 +567,18 @@ function HudRunWorkspace({
       createdAt: n.createdAt,
       updatedAt: n.updatedAt,
     }));
-    return mergeNotesWithDrafts(runId, serverNotes, localNotes);
-  }, [localNotes, runId, snapshot.notes]);
+    return mergeNotesWithDrafts(runId, serverNotes, localNotes, unsentIds);
+  }, [debouncedNoteIds, localNotes, runId, snapshot.notes]);
 
   const ratings = useMemo(() => {
     const merged = deriveRatingsByPath(snapshot.ratings);
-    for (const [path, bucket] of Object.entries(localRatings)) {
+    const hasPendingRatings = listPendingOps(runId).some(
+      (entry) => entry.op.type === "ratings",
+    );
+    if (!hasPendingRatings && snapshot.run.changeSeq > localRatings.baseSeq) {
+      return merged;
+    }
+    for (const [path, bucket] of Object.entries(localRatings.updates)) {
       const existing = merged[path] ?? {};
       const nextBucket: Record<string, number> = {};
       for (const [participant, score] of Object.entries(existing)) {
@@ -263,10 +594,10 @@ function HudRunWorkspace({
       merged[path] = nextBucket;
     }
     return merged;
-  }, [localRatings, snapshot.ratings]);
+  }, [localRatings, runId, snapshot.ratings, snapshot.run.changeSeq]);
 
   const sendEvents = useCallback(
-    async (items: readonly AppendEventItemDto[]): Promise<void> => {
+    (items: readonly AppendEventItemDto[]): void => {
       if (items.length === 0) return;
       const optimistic: TimingEvent[] = items.map((item) => ({
         id: item.id,
@@ -276,34 +607,18 @@ function HudRunWorkspace({
         timestamp: item.timestamp,
       }));
       setLocalEvents((prev) => [...prev, ...optimistic]);
-      setIsSaving(true);
-      try {
-        await client.appendEvents(runId, items);
-        setIsOffline(false);
-        await queryClient.invalidateQueries({
-          queryKey: meetingQueryKeys.run(runId),
-        });
-      } catch (err) {
-        if (err instanceof MeetingApiError && err.isNetwork) {
-          setIsOffline(true);
-          enqueuePendingOp({
-            opId: createClientId(),
-            runId,
-            createdAt: client.serverNow().toISOString(),
-            op: { type: "events", events: items },
-          });
-          setPendingCount(listPendingOps(runId).length);
-        }
-      } finally {
-        setIsSaving(false);
-      }
+      enqueueOp({ type: "events", events: items });
+      void drainQueue();
     },
-    [client, queryClient, runId],
+    [drainQueue, enqueueOp, runId],
   );
 
   const handleActivePathChange = useCallback(
     (nextPath: string, prevPath: string | null): void => {
-      setActivePath(nextPath);
+      setLocalActiveOverride({
+        path: nextPath,
+        baseSeq: snapshot.run.changeSeq,
+      });
       if (snapshot.run.completedAt || nextPath === DONE_ROW_PATH) return;
       const ts = client.serverNow().toISOString();
       const batch: AppendEventItemDto[] = [];
@@ -321,16 +636,16 @@ function HudRunWorkspace({
         eventType: "activated",
         timestamp: ts,
       });
-      void sendEvents(batch);
+      sendEvents(batch);
     },
-    [client, sendEvents, snapshot.run.completedAt],
+    [client, sendEvents, snapshot.run.changeSeq, snapshot.run.completedAt],
   );
 
   const handleToggleComplete = useCallback(
     (path: string, nextCompleted: boolean): void => {
       if (snapshot.run.completedAt) return;
       const ts = client.serverNow().toISOString();
-      void sendEvents([
+      sendEvents([
         {
           id: createClientId(),
           path,
@@ -345,12 +660,25 @@ function HudRunWorkspace({
   const handleNoteChange = useCallback(
     (path: string, body: string): void => {
       if (snapshot.run.completedAt) return;
+      const serverNote = snapshot.notes.find(
+        (entry) => entry.kind === "item" && entry.path === path,
+      );
       const existing = notes.find(
         (entry) => entry.kind === "item" && entry.path === path,
       );
-      const noteId = existing?.id ?? `note-${path.replace(/[^a-z0-9-]/gi, "-")}`;
-      const baseRev = noteRevRef.current.get(noteId) ?? existing?.revision ?? 0;
-      const nextRev = baseRev + 1;
+      const noteId =
+        serverNote?.id ??
+        existing?.id ??
+        `note-${path.replace(/[^a-z0-9-]/gi, "-")}`;
+      const serverRev = serverNote?.revision ?? 0;
+      const prevPending = pendingDebouncedNotesRef.current.get(noteId);
+      const baseRevision = prevPending?.baseRevision ?? serverRev;
+      const currentRev = Math.max(
+        noteRevRef.current.get(noteId) ?? 0,
+        serverRev,
+        existing?.revision ?? 0,
+      );
+      const nextRev = currentRev + 1;
       noteRevRef.current.set(noteId, nextRev);
       const updatedAt = client.serverNow().toISOString();
 
@@ -361,8 +689,19 @@ function HudRunWorkspace({
         kind: "item",
         body,
         revision: nextRev,
+        baseRevision,
         updatedAt,
       });
+
+      pendingDebouncedNotesRef.current.set(noteId, {
+        noteId,
+        path,
+        body,
+        revision: nextRev,
+        baseRevision,
+        updatedAt,
+      });
+      setDebouncedNoteIds(new Set(pendingDebouncedNotesRef.current.keys()));
 
       setLocalNotes((prev) => {
         const rest = prev.filter(
@@ -387,38 +726,25 @@ function HudRunWorkspace({
 
       const timer = setTimeout(() => {
         noteTimersRef.current.delete(noteId);
-        const payload = {
-          path,
-          kind: "item" as const,
-          body,
-          revision: nextRev,
-        };
-        setIsSaving(true);
-        client
-          .upsertNote(runId, noteId, payload)
-          .then(() => {
-            clearNoteDraft(runId, noteId);
-            setIsOffline(false);
-          })
-          .catch((err: unknown) => {
-            if (err instanceof MeetingApiError && err.isNetwork) {
-              setIsOffline(true);
-              enqueuePendingOp({
-                opId: createClientId(),
-                runId,
-                createdAt: client.serverNow().toISOString(),
-                op: { type: "note", noteId, payload },
-              });
-              setPendingCount(listPendingOps(runId).length);
-            }
-          })
-          .finally(() => {
-            setIsSaving(false);
-          });
+        const latest = pendingDebouncedNotesRef.current.get(noteId);
+        if (!latest) return;
+        pendingDebouncedNotesRef.current.delete(noteId);
+        setDebouncedNoteIds(new Set(pendingDebouncedNotesRef.current.keys()));
+        enqueueOp({
+          type: "note",
+          noteId: latest.noteId,
+          payload: {
+            path: latest.path,
+            kind: "item",
+            body: latest.body,
+            revision: latest.revision,
+          },
+        });
+        void drainQueue();
       }, NOTE_DEBOUNCE_MS);
       noteTimersRef.current.set(noteId, timer);
     },
-    [client, notes, runId, snapshot.run.completedAt],
+    [client, drainQueue, enqueueOp, notes, runId, snapshot.notes, snapshot.run.completedAt],
   );
 
   const handleAddSpinOff = useCallback(
@@ -426,9 +752,9 @@ function HudRunWorkspace({
       if (snapshot.run.completedAt) return;
       const noteId = createClientId();
       const updatedAt = client.serverNow().toISOString();
-      const payload = {
+      const payload: UpsertNoteRequestDto = {
         path: path ?? undefined,
-        kind: "spin-off" as const,
+        kind: "spin-off",
         body,
         revision: 1,
       };
@@ -444,68 +770,27 @@ function HudRunWorkspace({
           updatedAt,
         },
       ]);
-      setIsSaving(true);
-      client
-        .upsertNote(runId, noteId, payload)
-        .then(() => {
-          setIsOffline(false);
-          return queryClient.invalidateQueries({
-            queryKey: meetingQueryKeys.run(runId),
-          });
-        })
-        .catch((err: unknown) => {
-          if (err instanceof MeetingApiError && err.isNetwork) {
-            setIsOffline(true);
-            enqueuePendingOp({
-              opId: createClientId(),
-              runId,
-              createdAt: updatedAt,
-              op: { type: "note", noteId, payload },
-            });
-            setPendingCount(listPendingOps(runId).length);
-          }
-        })
-        .finally(() => {
-          setIsSaving(false);
-        });
+      enqueueOp({ type: "note", noteId, payload });
+      void drainQueue();
     },
-    [client, queryClient, runId, snapshot.run.completedAt],
+    [client, drainQueue, enqueueOp, runId, snapshot.run.completedAt],
   );
 
   const handleRollCallChange = useCallback(
     (next: RollCallData, fallback: FallbackTransition | null): void => {
       if (snapshot.run.completedAt) return;
-      setLocalRollCall(next);
       const nextRev = rollCallRevRef.current + 1;
       rollCallRevRef.current = nextRev;
-      const payload = { data: next, revision: nextRev };
-
-      setIsSaving(true);
-      client
-        .upsertRollCall(runId, payload)
-        .then(() => {
-          setIsOffline(false);
-        })
-        .catch((err: unknown) => {
-          if (err instanceof MeetingApiError && err.isNetwork) {
-            setIsOffline(true);
-            enqueuePendingOp({
-              opId: createClientId(),
-              runId,
-              createdAt: client.serverNow().toISOString(),
-              op: { type: "rollCall", payload },
-            });
-            setPendingCount(listPendingOps(runId).length);
-          }
-        })
-        .finally(() => {
-          setIsSaving(false);
-        });
+      setLocalRollCall({ data: next, revision: nextRev });
+      enqueueOp({ type: "rollCall", payload: { data: next, revision: nextRev } });
 
       if (fallback) {
         const ts = client.serverNow().toISOString();
-        setActivePath(fallback.activatedPath);
-        void sendEvents([
+        setLocalActiveOverride({
+          path: fallback.activatedPath,
+          baseSeq: snapshot.run.changeSeq,
+        });
+        sendEvents([
           {
             id: createClientId(),
             path: fallback.deactivatedPath,
@@ -519,64 +804,64 @@ function HudRunWorkspace({
             timestamp: ts,
           },
         ]);
+      } else {
+        void drainQueue();
       }
     },
-    [client, runId, sendEvents, snapshot.run.completedAt],
+    [client, drainQueue, enqueueOp, sendEvents, snapshot.run.changeSeq, snapshot.run.completedAt],
   );
 
   const handleRatingChange = useCallback(
     (path: string, participant: string, score: number | null): void => {
       if (snapshot.run.completedAt) return;
       setLocalRatings((prev) => ({
-        ...prev,
-        [path]: {
-          ...(prev[path] ?? {}),
-          [participant]: score,
+        baseSeq: snapshot.run.changeSeq,
+        updates: {
+          ...prev.updates,
+          [path]: {
+            ...(prev.updates[path] ?? {}),
+            [participant]: score,
+          },
         },
       }));
-      const update = [{ path, participant, score }];
-      setIsSaving(true);
-      client
-        .updateRatings(runId, update)
-        .then(() => {
-          setIsOffline(false);
-        })
-        .catch((err: unknown) => {
-          if (err instanceof MeetingApiError && err.isNetwork) {
-            setIsOffline(true);
-            enqueuePendingOp({
-              opId: createClientId(),
-              runId,
-              createdAt: client.serverNow().toISOString(),
-              op: { type: "ratings", ratings: update },
-            });
-            setPendingCount(listPendingOps(runId).length);
-          }
-        })
-        .finally(() => {
-          setIsSaving(false);
-        });
+      enqueueOp({ type: "ratings", ratings: [{ path, participant, score }] });
+      void drainQueue();
     },
-    [client, runId, snapshot.run.completedAt],
+    [drainQueue, enqueueOp, snapshot.run.changeSeq, snapshot.run.completedAt],
   );
 
   const handleFinish = useCallback((): void => {
     if (!template || isFinishing || snapshot.run.completedAt) return;
     setIsFinishing(true);
-    const completedAtMs = client.serverNow().getTime();
-    const startedAtMs = Date.parse(snapshot.run.startedAt);
-    const summary = buildFinishSummary(
-      template,
-      events,
-      startedAtMs,
-      completedAtMs,
-    );
-    client
-      .finishRun(runId, {
+
+    void (async () => {
+      // Flush all debounced note edits AND queued ops before finishing (F3)
+      flushDebouncedNotesToQueue();
+      await drainQueue();
+
+      const completedAtMs = client.serverNow().getTime();
+      const startedAtMs = Date.parse(snapshot.run.startedAt);
+      const summary = buildFinishSummary(
+        template,
+        events,
+        startedAtMs,
+        completedAtMs,
+      );
+      const finishPayload = {
         completedAt: new Date(completedAtMs).toISOString(),
         summary,
-      })
-      .then(async () => {
+      };
+
+      if (listPendingOps(runId).length > 0) {
+        // Still offline / transient backlog: queue finish after pending ops
+        enqueueOp({ type: "finish", payload: finishPayload });
+        scheduleBoundedRetry();
+        if (mountedRef.current) setIsFinishing(false);
+        return;
+      }
+
+      try {
+        await client.finishRun(runId, finishPayload);
         await Promise.all([
           queryClient.invalidateQueries({
             queryKey: meetingQueryKeys.run(runId),
@@ -586,38 +871,156 @@ function HudRunWorkspace({
           }),
         ]);
         await navigate(`/meet/summary/${encodeURIComponent(runId)}`);
-      })
-      .catch(() => {
-        setIsFinishing(false);
-      });
+      } catch (err) {
+        if (err instanceof MeetingApiError && err.isTransient) {
+          if (err.isNetwork && mountedRef.current) setIsOffline(true);
+          enqueueOp({ type: "finish", payload: finishPayload });
+          scheduleBoundedRetry();
+        } else if (err instanceof MeetingApiError) {
+          const op: PendingOp = {
+            opId: createClientId(),
+            runId,
+            createdAt: client.serverNow().toISOString(),
+            op: { type: "finish", payload: finishPayload },
+          };
+          parkPendingOp(op, err, client.serverNow().toISOString());
+          syncQueueStateFromStorage();
+        }
+        if (mountedRef.current) setIsFinishing(false);
+      }
+    })();
   }, [
     client,
+    drainQueue,
+    enqueueOp,
     events,
+    flushDebouncedNotesToQueue,
     isFinishing,
     navigate,
     queryClient,
     runId,
+    scheduleBoundedRetry,
     snapshot.run.completedAt,
     snapshot.run.startedAt,
+    syncQueueStateFromStorage,
     template,
   ]);
 
   const handleConfirmCancel = useCallback((): void => {
     if (isDeleting) return;
     setIsDeleting(true);
-    client
-      .deleteRun(runId)
-      .then(async () => {
+
+    void (async () => {
+      try {
+        await client.deleteRun(runId);
         queryClient.removeQueries({ queryKey: meetingQueryKeys.run(runId) });
         await queryClient.invalidateQueries({
           queryKey: meetingQueryKeys.library(),
         });
         await navigate("/meet");
+      } catch (err) {
+        if (err instanceof MeetingApiError && err.isTransient) {
+          if (err.isNetwork && mountedRef.current) setIsOffline(true);
+          enqueueOp({ type: "cancel" });
+          scheduleBoundedRetry();
+        } else if (err instanceof MeetingApiError) {
+          const op: PendingOp = {
+            opId: createClientId(),
+            runId,
+            createdAt: client.serverNow().toISOString(),
+            op: { type: "cancel" },
+          };
+          parkPendingOp(op, err, client.serverNow().toISOString());
+          syncQueueStateFromStorage();
+        }
+        if (mountedRef.current) setIsDeleting(false);
+      }
+    })();
+  }, [
+    client,
+    enqueueOp,
+    isDeleting,
+    navigate,
+    queryClient,
+    runId,
+    scheduleBoundedRetry,
+    syncQueueStateFromStorage,
+  ]);
+
+  const handleRetryParked = useCallback(
+    (opId: string): void => {
+      const retried = retryParkedOp(opId);
+      syncQueueStateFromStorage();
+      if (retried) {
+        void drainQueue();
+      }
+    },
+    [drainQueue, syncQueueStateFromStorage],
+  );
+
+  const handleDismissParked = useCallback(
+    (opId: string): void => {
+      dismissParkedOp(opId);
+      syncQueueStateFromStorage();
+    },
+    [syncQueueStateFromStorage],
+  );
+
+  const handleShare = useCallback((): void => {
+    if (shareBusy) return;
+    setShareError(null);
+    setShareBusy(true);
+    void client
+      .createShareLink(runId)
+      .then((res) => {
+        const origin = typeof window !== "undefined" ? window.location.origin : "";
+        const url = `${origin}/meet/share/${encodeURIComponent(res.shareToken)}`;
+        setShareUrl(url);
+        const clipboard =
+          typeof navigator !== "undefined"
+            ? (navigator.clipboard as Clipboard | undefined)
+            : undefined;
+        if (clipboard) {
+          void clipboard.writeText(url).catch(() => undefined);
+        }
       })
-      .catch(() => {
-        setIsDeleting(false);
+      .catch((err: unknown) => {
+        setShareError(
+          err instanceof Error ? err.message : "Could not create share link.",
+        );
+      })
+      .finally(() => {
+        setShareBusy(false);
       });
-  }, [client, isDeleting, navigate, queryClient, runId]);
+  }, [client, runId, shareBusy]);
+
+  const handleRotateShareLink = useCallback((): void => {
+    if (shareBusy) return;
+    setShareError(null);
+    setShareBusy(true);
+    void client
+      .rotateShareLink(runId)
+      .then((res) => {
+        const origin = typeof window !== "undefined" ? window.location.origin : "";
+        const url = `${origin}/meet/share/${encodeURIComponent(res.shareToken)}`;
+        setShareUrl(url);
+        const clipboard =
+          typeof navigator !== "undefined"
+            ? (navigator.clipboard as Clipboard | undefined)
+            : undefined;
+        if (clipboard) {
+          void clipboard.writeText(url).catch(() => undefined);
+        }
+      })
+      .catch((err: unknown) => {
+        setShareError(
+          err instanceof Error ? err.message : "Could not replace share link.",
+        );
+      })
+      .finally(() => {
+        setShareBusy(false);
+      });
+  }, [client, runId, shareBusy]);
 
   if (!template) {
     return (
@@ -644,6 +1047,7 @@ function HudRunWorkspace({
     isOffline,
     isSaving,
     pendingCount,
+    parkedCount: parkedOps.length,
     channelStatus,
   });
 
@@ -672,6 +1076,14 @@ function HudRunWorkspace({
       onRatingChange={handleRatingChange}
       onFinish={handleFinish}
       onConfirmCancel={handleConfirmCancel}
+      parkedOps={parkedOps}
+      onRetryParked={handleRetryParked}
+      onDismissParked={handleDismissParked}
+      shareUrl={shareUrl}
+      shareBusy={shareBusy}
+      shareError={shareError}
+      onShare={handleShare}
+      onRotateShareLink={handleRotateShareLink}
       desktopBridge={desktopBridge}
     />
   );
@@ -683,17 +1095,17 @@ export interface MeetingHudPageProps {
   readonly desktopBridge?: DesktopBridge | null;
 }
 
-export function MeetingHudPage({
+function MeetingHudPageContent({
+  client,
   watchChannel,
-  client: providedClient,
   desktopBridge,
-}: MeetingHudPageProps = {}) {
+}: {
+  readonly client: MeetingHudApiClient;
+  readonly watchChannel?: UseChannelOptions<RunSnapshotDto>["watchChannel"];
+  readonly desktopBridge?: DesktopBridge | null | undefined;
+}) {
   const { runId } = useParams<{ runId: string }>();
   const queryClient = useQueryClient();
-  const client = useMemo(
-    () => providedClient ?? createBrowserMeetingClient(),
-    [providedClient],
-  );
   const query = useMeetingRun(client, runId);
   const channel = useChannel<RunSnapshotDto>(runId ? `run.${runId}` : null, {
     load: async () => {
@@ -780,6 +1192,24 @@ export function MeetingHudPage({
       channelStatus={channel.status}
       desktopBridge={desktopBridge}
     />
+  );
+}
+
+export function MeetingHudPage({
+  watchChannel,
+  client: providedClient,
+  desktopBridge,
+}: MeetingHudPageProps = {}) {
+  return (
+    <WithMeetingClient client={providedClient}>
+      {(client) => (
+        <MeetingHudPageContent
+          client={client}
+          watchChannel={watchChannel}
+          desktopBridge={desktopBridge}
+        />
+      )}
+    </WithMeetingClient>
   );
 }
 

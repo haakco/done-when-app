@@ -58,13 +58,17 @@ func insertRunIfAbsent(ctx context.Context, tx pgx.Tx, owner model.Owner, run mo
 
 func insertInitialRunState(ctx context.Context, tx pgx.Tx, owner model.Owner, params service.CreateRunParams) error {
 	ev := params.InitialEvent
-	_, err := tx.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		INSERT INTO meeting_timing_events (id, run_id, seq, path, event_type, timestamp, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (id) DO NOTHING`,
 		ev.ID, ev.RunID, ev.Seq, ev.Path, ev.EventType, ev.Timestamp, ev.CreatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("store: insert initial event: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: initial event id already exists", model.ErrConflict)
 	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO meeting_session_state (owner_kind, owner_id, latest_run_id, updated_at)
@@ -132,6 +136,19 @@ func (s *Store) loadSnapshotChildren(ctx context.Context, run model.MeetingRun, 
 	events, err := loadEvents(ctx, s.pool, run.ID, sinceSeq)
 	if err != nil {
 		return model.RunSnapshot{}, err
+	}
+	if sinceSeq == 0 {
+		if len(events) > 0 {
+			run.ActivePath = model.DeriveActivePath(events)
+		}
+	} else {
+		activePath, hasEvents, err := deriveActivePath(ctx, s.pool, run.ID)
+		if err != nil {
+			return model.RunSnapshot{}, err
+		}
+		if hasEvents {
+			run.ActivePath = activePath
+		}
 	}
 	notes, err := loadNotes(ctx, s.pool, run.ID)
 	if err != nil {
@@ -225,41 +242,60 @@ func (s *Store) FinishRun(ctx context.Context, owner model.Owner, params service
 	return updated, true, nil
 }
 
-// SetShareTokenHash stores a new SHA-256 share token hash on an owner-scoped run.
-func (s *Store) SetShareTokenHash(ctx context.Context, owner model.Owner, runID, tokenHash string, now time.Time) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE meeting_runs
-		SET share_token_hash = $4, updated_at = $5
-		WHERE id = $1 AND owner_kind = $2 AND owner_id = $3`,
-		runID, owner.Kind, owner.ID, tokenHash, now,
-	)
+// EnsureShareToken returns an existing share token when rotate is false, or atomically stores
+// and returns the newly generated token and hash when absent or when rotate is true.
+func (s *Store) EnsureShareToken(ctx context.Context, owner model.Owner, runID, token, tokenHash string, rotate bool, now time.Time) (string, error) {
+	var stored string
+	var err error
+	if rotate {
+		err = s.pool.QueryRow(ctx, `
+			UPDATE meeting_runs
+			SET share_token_hash = $4, share_token = $5, updated_at = $6
+			WHERE id = $1 AND owner_kind = $2 AND owner_id = $3
+			RETURNING share_token`,
+			runID, owner.Kind, owner.ID, tokenHash, token, now,
+		).Scan(&stored)
+	} else {
+		err = s.pool.QueryRow(ctx, `
+			UPDATE meeting_runs
+			SET share_token_hash = CASE WHEN share_token IS NOT NULL AND share_token <> '' THEN share_token_hash ELSE $4 END,
+			    share_token      = CASE WHEN share_token IS NOT NULL AND share_token <> '' THEN share_token ELSE $5 END,
+			    updated_at       = CASE WHEN share_token IS NOT NULL AND share_token <> '' THEN updated_at ELSE $6 END
+			WHERE id = $1 AND owner_kind = $2 AND owner_id = $3
+			RETURNING share_token`,
+			runID, owner.Kind, owner.ID, tokenHash, token, now,
+		).Scan(&stored)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", model.ErrNotFound
+	}
 	if err != nil {
-		return fmt.Errorf("store: set share token hash: %w", err)
+		return "", fmt.Errorf("store: ensure share token: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return model.ErrNotFound
-	}
-	return nil
+	return stored, nil
 }
 
 // DeleteRun removes a run and all child records in one transaction; latest_run_id becomes NULL via FK.
-func (s *Store) DeleteRun(ctx context.Context, owner model.Owner, runID string, now time.Time) error {
+// Returns the next monotonic revision (deleted change_seq + 1) for realtime notifications.
+func (s *Store) DeleteRun(ctx context.Context, owner model.Owner, runID string, now time.Time) (int64, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("store: begin delete run: %w", err)
+		return 0, fmt.Errorf("store: begin delete run: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	tag, err := tx.Exec(ctx, `
+	var prevChangeSeq int64
+	err = tx.QueryRow(ctx, `
 		DELETE FROM meeting_runs
-		WHERE id = $1 AND owner_kind = $2 AND owner_id = $3`,
+		WHERE id = $1 AND owner_kind = $2 AND owner_id = $3
+		RETURNING change_seq`,
 		runID, owner.Kind, owner.ID,
-	)
-	if err != nil {
-		return fmt.Errorf("store: delete run: %w", err)
+	).Scan(&prevChangeSeq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, model.ErrNotFound
 	}
-	if tag.RowsAffected() == 0 {
-		return model.ErrNotFound
+	if err != nil {
+		return 0, fmt.Errorf("store: delete run: %w", err)
 	}
 	_, err = tx.Exec(ctx, `
 		UPDATE meeting_session_state
@@ -268,12 +304,12 @@ func (s *Store) DeleteRun(ctx context.Context, owner model.Owner, runID string, 
 		owner.Kind, owner.ID, now,
 	)
 	if err != nil {
-		return fmt.Errorf("store: touch session state after delete: %w", err)
+		return 0, fmt.Errorf("store: touch session state after delete: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("store: commit delete run: %w", err)
+		return 0, fmt.Errorf("store: commit delete run: %w", err)
 	}
-	return nil
+	return prevChangeSeq + 1, nil
 }
 
 func lockOpenRun(ctx context.Context, tx pgx.Tx, owner model.Owner, runID string) (int64, error) {

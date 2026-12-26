@@ -13,7 +13,12 @@ func (s *Server) handleGetLibrary(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	view, err := s.svc.GetLibrary(r.Context(), owner)
+	page, err := parsePageParams(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_input", "limit must be between 1 and 200 and offset must be non-negative")
+		return
+	}
+	view, err := s.svc.GetLibrary(r.Context(), owner, page)
 	if err != nil {
 		s.writeDomainError(w, err)
 		return
@@ -26,13 +31,20 @@ func (s *Server) handleListMeetingTypes(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	types, err := s.svc.ListMeetingTypes(r.Context(), owner)
+	page, err := parsePageParams(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_input", "limit must be between 1 and 200 and offset must be non-negative")
+		return
+	}
+	types, err := s.svc.ListMeetingTypes(r.Context(), owner, page)
 	if err != nil {
 		s.writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, MeetingTypeListResponse{
 		Types:      types,
+		Limit:      page.Limit,
+		Offset:     page.Offset,
 		ServerTime: s.svc.ServerTime(),
 	})
 }

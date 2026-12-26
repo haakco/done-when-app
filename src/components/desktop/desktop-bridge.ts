@@ -1,4 +1,10 @@
-import type { MachineAction } from "../../lib/meeting-hud-core";
+import type {
+  FinishSummary,
+  MachineAction,
+  RollCallData,
+} from "../../lib/meeting-hud-core";
+
+export const CLICK_THROUGH_DISABLED_EVENT = "desktop:click-through-disabled";
 
 export interface PlatformCapabilities {
   readonly os: string;
@@ -154,6 +160,89 @@ export interface DesktopImportReport {
   readonly ratingsImported?: number;
 }
 
+export interface DesktopLocalMeetingTypeSummary {
+  readonly id: string;
+  readonly title: string;
+  readonly contentHash: string;
+  readonly version: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface DesktopLocalMeetingRun {
+  readonly id: string;
+  readonly templateId: string;
+  readonly templateHash: string;
+  readonly resolvedTemplateYaml: string;
+  readonly startedAt: string;
+  readonly durationMinutes: number;
+  readonly activePath?: string | null;
+  readonly completedAt?: string | null;
+  readonly changeSeq: number;
+  readonly finishSummary?: FinishSummary | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface DesktopLocalTimingEvent {
+  readonly id: string;
+  readonly runId: string;
+  readonly seq: number;
+  readonly path: string;
+  readonly eventType: string;
+  readonly timestamp: string;
+  readonly createdAt: string;
+}
+
+export interface DesktopLocalRunNote {
+  readonly id: string;
+  readonly runId: string;
+  readonly path?: string | null;
+  readonly kind: string;
+  readonly body: string;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface DesktopLocalRunRollCall {
+  readonly runId: string;
+  readonly data: RollCallData;
+  readonly revision: number;
+  readonly updatedAt: string;
+}
+
+export interface DesktopLocalRunRating {
+  readonly runId: string;
+  readonly path: string;
+  readonly participant: string;
+  readonly score: number;
+  readonly updatedAt: string;
+}
+
+export interface DesktopLocalRunSnapshot {
+  readonly run: DesktopLocalMeetingRun;
+  readonly events: readonly DesktopLocalTimingEvent[];
+  readonly notes: readonly DesktopLocalRunNote[];
+  readonly rollCall: DesktopLocalRunRollCall | null;
+  readonly ratings: readonly DesktopLocalRunRating[];
+}
+
+export interface DesktopLocalLibrary {
+  readonly types: readonly DesktopLocalMeetingTypeSummary[];
+  readonly runs: readonly DesktopLocalMeetingRun[];
+  readonly latestRunId: string | null;
+  readonly pendingOutboxCount: number;
+}
+
+export interface DesktopSyncReport {
+  readonly flushed: number;
+  readonly remaining: number;
+  readonly online: boolean;
+  readonly lastError: string | null;
+  readonly latestRunId: string | null;
+}
+
 export interface DesktopBridge {
   getDesktopSession(): Promise<DesktopSessionInfo>;
   desktopSignIn(): Promise<DesktopSessionInfo>;
@@ -171,14 +260,29 @@ export interface DesktopBridge {
   getActionStore(): Promise<ActionRuleStore>;
   saveActionRule(rule: ActionRule): Promise<ActionRuleStore>;
   deleteActionRule(ruleId: string): Promise<ActionRuleStore>;
-  setAllowEverything(enabled: boolean): Promise<ActionRuleStore>;
+  setAllowEverything(
+    enabled: boolean,
+    confirmed?: boolean,
+  ): Promise<ActionRuleStore>;
   evaluateAction(spec: ActionSpec): Promise<ActionDecision>;
   runAction(
     spec: ActionSpec,
     allowOnce: boolean,
+    confirmed?: boolean,
   ): Promise<ActionExecutionResult>;
   saveSummaryMarkdown(path: string, markdown: string): Promise<void>;
   revealInFileManager(path: string): Promise<void>;
+  readonly getLocalLibrary?: () => Promise<DesktopLocalLibrary>;
+  readonly getLocalRun?: (
+    runId: string,
+  ) => Promise<DesktopLocalRunSnapshot | null>;
+  readonly syncLocalNow?: (runId?: string) => Promise<DesktopSyncReport>;
+}
+
+export interface DesktopBridgeWithLocalSync extends DesktopBridge {
+  getLocalLibrary(): Promise<DesktopLocalLibrary>;
+  getLocalRun(runId: string): Promise<DesktopLocalRunSnapshot | null>;
+  syncLocalNow(runId?: string): Promise<DesktopSyncReport>;
 }
 
 function createWindowTransport(): DesktopTransport {
@@ -205,7 +309,7 @@ async function invokeVoid(
 
 export function createDesktopBridge(
   transport: DesktopTransport = createWindowTransport(),
-): DesktopBridge {
+): DesktopBridgeWithLocalSync {
   return {
     getDesktopSession: () =>
       transport.invoke<DesktopSessionInfo>("desktop_get_session"),
@@ -241,19 +345,34 @@ export function createDesktopBridge(
       transport.invoke<ActionRuleStore>("save_action_rule", { rule }),
     deleteActionRule: (ruleId) =>
       transport.invoke<ActionRuleStore>("delete_action_rule", { ruleId }),
-    setAllowEverything: (enabled) =>
-      transport.invoke<ActionRuleStore>("set_allow_everything", { enabled }),
+    setAllowEverything: (enabled, confirmed = enabled) =>
+      transport.invoke<ActionRuleStore>("set_allow_everything", {
+        enabled,
+        confirmed,
+      }),
     evaluateAction: (spec) =>
       transport.invoke<ActionDecision>("evaluate_action", { spec }),
-    runAction: (spec, allowOnce) =>
+    runAction: (spec, allowOnce, confirmed = allowOnce) =>
       transport.invoke<ActionExecutionResult>("run_action", {
         spec,
         allowOnce,
+        confirmed,
       }),
     saveSummaryMarkdown: (path, markdown) =>
       invokeVoid(transport, "save_summary_markdown", { path, markdown }),
     revealInFileManager: (path) =>
       invokeVoid(transport, "reveal_in_file_manager", { path }),
+    getLocalLibrary: () =>
+      transport.invoke<DesktopLocalLibrary>("desktop_local_library"),
+    getLocalRun: (runId) =>
+      transport.invoke<DesktopLocalRunSnapshot | null>("desktop_local_run", {
+        runId,
+      }),
+    syncLocalNow: (runId) =>
+      transport.invoke<DesktopSyncReport>(
+        "desktop_sync_now",
+        runId !== undefined ? { runId } : {},
+      ),
   };
 }
 
@@ -574,5 +693,157 @@ export function buildActionsInventory(
     willAskCount,
     blockedCount,
     allowedCount,
+  };
+}
+
+function asStrictRecord(
+  value: unknown,
+  label: string,
+  allowedKeys: readonly string[],
+): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`${label} must be a JSON object`);
+  }
+  const record = value as Record<string, unknown>;
+  const allowed = new Set(allowedKeys);
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) {
+      throw new Error(`Unknown field "${key}" in ${label}`);
+    }
+  }
+  return record;
+}
+
+function asString(value: unknown, label: string): string {
+  if (typeof value !== "string") {
+    throw new Error(`${label} must be a string`);
+  }
+  return value;
+}
+
+function asStringArray(value: unknown, label: string): readonly string[] {
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+    throw new Error(`${label} must be an array of strings`);
+  }
+  return value as readonly string[];
+}
+
+function asBoolean(value: unknown, label: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new Error(`${label} must be a boolean`);
+  }
+  return value;
+}
+
+export function parseActionSpecWire(value: unknown): ActionSpec {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("ActionSpec must be a JSON object");
+  }
+  const kind = (value as Record<string, unknown>)["kind"];
+  if (kind === "shortcut") {
+    const rec = asStrictRecord(value, "ActionSpec.shortcut", ["kind", "name"]);
+    return { kind: "shortcut", name: asString(rec["name"], "ActionSpec.name") };
+  }
+  if (kind === "command") {
+    const rec = asStrictRecord(value, "ActionSpec.command", [
+      "kind",
+      "program",
+      "args",
+    ]);
+    return {
+      kind: "command",
+      program: asString(rec["program"], "ActionSpec.program"),
+      args: asStringArray(rec["args"], "ActionSpec.args"),
+    };
+  }
+  throw new Error(`Unknown ActionSpec kind: ${String(kind)}`);
+}
+
+export function parseActionPatternWire(value: unknown): ActionPattern {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("ActionPattern must be a JSON object");
+  }
+  const kind = (value as Record<string, unknown>)["kind"];
+  if (kind === "shortcut") {
+    const rec = asStrictRecord(value, "ActionPattern.shortcut", [
+      "kind",
+      "pattern",
+    ]);
+    return {
+      kind: "shortcut",
+      pattern: asString(rec["pattern"], "ActionPattern.pattern"),
+    };
+  }
+  if (kind === "command") {
+    const rec = asStrictRecord(value, "ActionPattern.command", [
+      "kind",
+      "program",
+      "argPatterns",
+    ]);
+    return {
+      kind: "command",
+      program: asString(rec["program"], "ActionPattern.program"),
+      argPatterns:
+        rec["argPatterns"] === undefined
+          ? []
+          : asStringArray(rec["argPatterns"], "ActionPattern.argPatterns"),
+    };
+  }
+  throw new Error(`Unknown ActionPattern kind: ${String(kind)}`);
+}
+
+export function parseActionRuleWire(value: unknown): ActionRule {
+  const rec = asStrictRecord(value, "ActionRule", ["id", "effect", "pattern"]);
+  const effect = rec["effect"];
+  if (effect !== "allow" && effect !== "deny") {
+    throw new Error(`Unknown ActionRule effect: ${String(effect)}`);
+  }
+  return {
+    id: asString(rec["id"], "ActionRule.id"),
+    effect,
+    pattern: parseActionPatternWire(rec["pattern"]),
+  };
+}
+
+export function parseActionRuleStoreWire(value: unknown): ActionRuleStore {
+  const rec = asStrictRecord(value, "ActionRuleStore", [
+    "allowEverything",
+    "rules",
+  ]);
+  const rawRules = rec["rules"] ?? [];
+  if (!Array.isArray(rawRules)) {
+    throw new Error("ActionRuleStore.rules must be an array");
+  }
+  return {
+    allowEverything:
+      rec["allowEverything"] === undefined
+        ? false
+        : asBoolean(rec["allowEverything"], "ActionRuleStore.allowEverything"),
+    rules: rawRules.map((rule) => parseActionRuleWire(rule)),
+  };
+}
+
+export function parseOverlaySettingsWire(value: unknown): OverlaySettings {
+  const rec = asStrictRecord(value, "OverlaySettings", [
+    "backgroundColor",
+    "opacity",
+    "alwaysOnTop",
+    "clickThrough",
+  ]);
+  const opacity = rec["opacity"];
+  if (typeof opacity !== "number" || !Number.isInteger(opacity)) {
+    throw new Error("OverlaySettings.opacity must be an integer");
+  }
+  return {
+    backgroundColor: asString(
+      rec["backgroundColor"],
+      "OverlaySettings.backgroundColor",
+    ),
+    opacity,
+    alwaysOnTop: asBoolean(rec["alwaysOnTop"], "OverlaySettings.alwaysOnTop"),
+    clickThrough: asBoolean(
+      rec["clickThrough"],
+      "OverlaySettings.clickThrough",
+    ),
   };
 }

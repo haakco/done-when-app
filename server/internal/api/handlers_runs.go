@@ -227,8 +227,46 @@ func (s *Server) handleCreateShareLink(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	rotate := false
+	if r.URL.Query().Has("rotate") {
+		switch r.URL.Query().Get("rotate") {
+		case "true":
+			rotate = true
+		case "false", "":
+			rotate = false
+		default:
+			writeError(w, http.StatusBadRequest, "invalid_input", "rotate must be true or false")
+			return
+		}
+	}
 	runID := r.PathValue("id")
-	token, err := s.svc.CreateShareLink(r.Context(), owner, runID)
+	var (
+		token string
+		err   error
+	)
+	if rotate {
+		token, err = s.svc.RotateShareLink(r.Context(), owner, runID)
+	} else {
+		token, err = s.svc.CreateShareLink(r.Context(), owner, runID)
+	}
+	if err != nil {
+		s.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ShareLinkResponse{
+		RunID:      runID,
+		ShareToken: token,
+		ServerTime: s.svc.ServerTime(),
+	})
+}
+
+func (s *Server) handleRotateShareLink(w http.ResponseWriter, r *http.Request) {
+	owner, ok := ownerOrFail(w, r)
+	if !ok {
+		return
+	}
+	runID := r.PathValue("id")
+	token, err := s.svc.RotateShareLink(r.Context(), owner, runID)
 	if err != nil {
 		s.writeDomainError(w, err)
 		return

@@ -65,6 +65,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/meeting-runs/{id}/ratings", s.auth.RequireOwner(s.handleUpdateRatings))
 	mux.HandleFunc("POST /api/v1/meeting-runs/{id}/finish", s.auth.RequireOwner(s.handleFinishRun))
 	mux.HandleFunc("POST /api/v1/meeting-runs/{id}/share-link", s.auth.RequireOwner(s.handleCreateShareLink))
+	mux.HandleFunc("POST /api/v1/meeting-runs/{id}/share-link/rotate", s.auth.RequireOwner(s.handleRotateShareLink))
 	mux.HandleFunc("POST /api/v1/meeting-runs/{id}/realtime-grant", s.auth.RequireOwner(s.handleCreateRunRealtimeGrant))
 	mux.HandleFunc("DELETE /api/v1/meeting-runs/{id}", s.auth.RequireOwner(s.handleDeleteRun))
 
@@ -139,6 +140,28 @@ func parseSinceSeq(r *http.Request) (int64, bool) {
 		return 0, false
 	}
 	return seq, true
+}
+
+func parsePageParams(r *http.Request) (model.PageParams, error) {
+	q := r.URL.Query()
+	page := model.PageParams{Limit: model.DefaultPageLimit}
+	if q.Has("limit") {
+		rawLimit := q.Get("limit")
+		limit, err := strconv.Atoi(rawLimit)
+		if err != nil || limit <= 0 || limit > model.MaxPageLimit {
+			return model.PageParams{}, model.ErrInvalidInput
+		}
+		page.Limit = limit
+	}
+	if q.Has("offset") {
+		rawOffset := q.Get("offset")
+		offset, err := strconv.Atoi(rawOffset)
+		if err != nil || offset < 0 {
+			return model.PageParams{}, model.ErrInvalidInput
+		}
+		page.Offset = offset
+	}
+	return page, nil
 }
 
 func ownerOrFail(w http.ResponseWriter, r *http.Request) (model.Owner, bool) {

@@ -144,14 +144,29 @@ func TestPostgresTenantIsolationAndLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrConflict on cross-run event id, got %v", err)
 	}
 
-	// Share-token lookup works without owner scope.
-	shareHash := auth.HashToken("share-token-" + suffix)
-	if err := st.SetShareTokenHash(ctx, acctA, r2ID, shareHash, now); err != nil {
-		t.Fatalf("set share token: %v", err)
+	// Share-token lookup works without owner scope; EnsureShareToken reuses token until rotated.
+	rawShareTok := "share-token-" + suffix
+	shareHash := auth.HashToken(rawShareTok)
+	gotTok1, err := st.EnsureShareToken(ctx, acctA, r2ID, rawShareTok, shareHash, false, now)
+	if err != nil || gotTok1 != rawShareTok {
+		t.Fatalf("set share token: got=%q err=%v", gotTok1, err)
+	}
+	altTok := "share-token-alt-" + suffix
+	gotTok2, err := st.EnsureShareToken(ctx, acctA, r2ID, altTok, auth.HashToken(altTok), false, now)
+	if err != nil || gotTok2 != rawShareTok {
+		t.Fatalf("second non-rotate EnsureShareToken must reuse %q, got %q err=%v", rawShareTok, gotTok2, err)
 	}
 	shared, err := st.GetRunByShareTokenHash(ctx, shareHash, 2)
 	if err != nil || shared.Run.ID != r2ID || len(shared.Events) != 3 {
 		t.Fatalf("unexpected shared run snapshot: id=%s events=%d err=%v", shared.Run.ID, len(shared.Events), err)
+	}
+	rotatedTok := "share-token-rot-" + suffix
+	gotRot, err := st.EnsureShareToken(ctx, acctA, r2ID, rotatedTok, auth.HashToken(rotatedTok), true, now)
+	if err != nil || gotRot != rotatedTok {
+		t.Fatalf("rotate share token: got=%q err=%v", gotRot, err)
+	}
+	if _, err := st.GetRunByShareTokenHash(ctx, shareHash, 0); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("old share hash must be invalidated after rotate, got %v", err)
 	}
 
 	// Revision-guarded note and roll-call writes.
@@ -183,11 +198,12 @@ func TestPostgresTenantIsolationAndLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrRunFinished, got %v", err)
 	}
 
-	// Delete latest run -> latest_run_id becomes NULL (does NOT resurrect r1ID).
-	if err := st.DeleteRun(ctx, acctA, r2ID, now); err != nil {
-		t.Fatalf("delete latest run: %v", err)
+	// Delete latest run -> latest_run_id becomes NULL (does NOT resurrect r1ID) and returns next revision.
+	delRev, err := st.DeleteRun(ctx, acctA, r2ID, now)
+	if err != nil || delRev <= 1 {
+		t.Fatalf("delete latest run: rev=%d err=%v", delRev, err)
 	}
-	lib, err := st.LoadLibraryData(ctx, acctA)
+	lib, err := st.LoadLibraryData(ctx, acctA, model.PageParams{})
 	if err != nil || lib.LatestRunID != nil {
 		t.Fatalf("expected LatestRunID nil after deleting latest, got %v err=%v", lib.LatestRunID, err)
 	}
@@ -214,6 +230,30 @@ func TestPostgresClaimOwnerLink(t *testing.T) {
 	if _, err := st.SaveMeetingType(ctx, link, model.MeetingType{ID: uniqueID, Title: "Link Retro", YAMLContent: "title: Link Retro\n", ContentHash: "lr1"}, now); err != nil {
 		t.Fatalf("save link unique type: %v", err)
 	}
+	acctRunID := "acct-run-" + suffix
+	if _, _, err := st.CreateRun(ctx, acct, service.CreateRunParams{
+		Run: model.MeetingRun{
+			ID: acctRunID, TemplateID: sharedID, TemplateHash: "ah1", ResolvedTemplateYAML: "title: Acct Standup\n",
+			StartedAt: now, DurationMinutes: 15, ChangeSeq: 1, CreatedAt: now, UpdatedAt: now,
+		},
+		InitialEvent: model.TimingEvent{
+			ID: "init-" + acctRunID, RunID: acctRunID, Seq: 1, Path: "s/a", EventType: model.EventActivated, Timestamp: now, CreatedAt: now,
+		},
+	}); err != nil {
+		t.Fatalf("create acct run: %v", err)
+	}
+	linkClashRunID := "claim-clash-run-" + suffix
+	if _, _, err := st.CreateRun(ctx, link, service.CreateRunParams{
+		Run: model.MeetingRun{
+			ID: linkClashRunID, TemplateID: sharedID, TemplateHash: "lh1", ResolvedTemplateYAML: "title: Link Standup\n",
+			StartedAt: now, DurationMinutes: 20, ChangeSeq: 1, CreatedAt: now, UpdatedAt: now,
+		},
+		InitialEvent: model.TimingEvent{
+			ID: "init-" + linkClashRunID, RunID: linkClashRunID, Seq: 1, Path: "s/a", EventType: model.EventActivated, Timestamp: now, CreatedAt: now,
+		},
+	}); err != nil {
+		t.Fatalf("create link clash run: %v", err)
+	}
 	runID := "claim-run-" + suffix
 	if _, _, err := st.CreateRun(ctx, link, service.CreateRunParams{
 		Run: model.MeetingRun{
@@ -227,15 +267,19 @@ func TestPostgresClaimOwnerLink(t *testing.T) {
 		t.Fatalf("create link run: %v", err)
 	}
 
-	res, err := st.ClaimOwnerLink(ctx, link, acct, now)
+	outcome, err := st.ClaimOwnerLink(ctx, link, acct, now)
 	if err != nil {
 		t.Fatalf("claim owner link: %v", err)
 	}
-	if res.MovedTypes != 1 || res.SkippedConflictTypes != 1 || res.MovedRuns != 1 || !res.UpdatedSessionState {
-		t.Fatalf("unexpected claim result: %+v", res)
+	res := outcome.Result
+	if res.MovedTypes != 2 || res.RenamedConflictTypes != 1 || res.SkippedConflictTypes != 0 || res.MovedRuns != 2 {
+		t.Fatalf("expected all 2 types moved (1 renamed) without dropping clash and 2 runs moved, got: %+v", res)
+	}
+	if len(outcome.ActiveRuns) != 2 {
+		t.Fatalf("expected 2 active claimed runs for realtime broadcast, got %+v", outcome.ActiveRuns)
 	}
 
-	// Account keeps its own standup, gains retro & run, and link now owns nothing.
+	// Account keeps its own standup, keeps renamed link standup, gains retro & both runs.
 	kept, err := st.GetMeetingType(ctx, acct, sharedID)
 	if err != nil || kept.Title != "Acct Standup" {
 		t.Fatalf("account standup should be preserved: %+v err=%v", kept, err)
@@ -243,10 +287,215 @@ func TestPostgresClaimOwnerLink(t *testing.T) {
 	if _, err := st.GetMeetingType(ctx, acct, uniqueID); err != nil {
 		t.Fatalf("account should now own retro: %v", err)
 	}
+	allTypes, err := st.ListMeetingTypes(ctx, acct, model.PageParams{})
+	if err != nil || len(allTypes) != 3 {
+		t.Fatalf("expected 3 meeting types after non-destructive claim, got %d (%+v) err=%v", len(allTypes), allTypes, err)
+	}
+	var renamedID string
+	for _, mt := range allTypes {
+		if mt.Title == "Link Standup" {
+			renamedID = mt.ID
+		}
+	}
+	if renamedID == "" || renamedID == sharedID {
+		t.Fatalf("expected clashing link standup preserved under new id, got %q in %+v", renamedID, allTypes)
+	}
+	acctSnap, err := st.GetRunSnapshot(ctx, acct, acctRunID, 0)
+	if err != nil || acctSnap.Run.TemplateID != sharedID {
+		t.Fatalf("account run template_id should remain %q, got %q err=%v", sharedID, acctSnap.Run.TemplateID, err)
+	}
+	clashSnap, err := st.GetRunSnapshot(ctx, acct, linkClashRunID, 0)
+	if err != nil || clashSnap.Run.TemplateID != renamedID {
+		t.Fatalf("claimed clash run template_id should be updated to %q, got %q err=%v", renamedID, clashSnap.Run.TemplateID, err)
+	}
 	if _, err := st.GetRunSnapshot(ctx, acct, runID, 0); err != nil {
 		t.Fatalf("account should now own claimed run: %v", err)
 	}
 	if _, err := st.GetRunSnapshot(ctx, link, runID, 0); !errors.Is(err, model.ErrNotFound) {
 		t.Fatalf("link should no longer own run, got %v", err)
+	}
+}
+
+func TestPostgresNotesDoNotCollideAcrossRunsOrOwners(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := t.Context()
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	suffix := uuid.NewString()[:8]
+	ownerA := model.Owner{Kind: model.OwnerKindAccount, ID: "https://iss|notes-a-" + suffix}
+	ownerB := model.Owner{Kind: model.OwnerKindAccount, ID: "https://iss|notes-b-" + suffix}
+
+	createRun := func(owner model.Owner, id string) {
+		t.Helper()
+		p := "check-in/alice"
+		_, _, err := st.CreateRun(ctx, owner, service.CreateRunParams{
+			Run: model.MeetingRun{
+				ID: id, TemplateID: "daily", TemplateHash: "h1", ResolvedTemplateYAML: "title: Daily\n",
+				StartedAt: now, DurationMinutes: 15, ActivePath: &p, ChangeSeq: 1, CreatedAt: now, UpdatedAt: now,
+			},
+			InitialEvent: model.TimingEvent{
+				ID: "init-" + id, RunID: id, Seq: 1, Path: p, EventType: model.EventActivated, Timestamp: now, CreatedAt: now,
+			},
+		})
+		if err != nil {
+			t.Fatalf("create run %s: %v", id, err)
+		}
+	}
+
+	runA1 := "notes-a1-" + suffix
+	runA2 := "notes-a2-" + suffix
+	runB1 := "notes-b1-" + suffix
+	createRun(ownerA, runA1)
+	createRun(ownerA, runA2)
+	createRun(ownerB, runB1)
+
+	path := "check-in"
+	sharedNoteID := "note-check-in"
+
+	nA1, _, err := st.UpsertNote(ctx, ownerA, service.UpsertNoteParams{
+		ID: sharedNoteID, RunID: runA1, Path: &path, Kind: model.NoteKindItem, Body: "Owner A run 1", Revision: 1, Now: now,
+	})
+	if err != nil || nA1.Body != "Owner A run 1" {
+		t.Fatalf("save note on runA1: %+v err=%v", nA1, err)
+	}
+	nA2, _, err := st.UpsertNote(ctx, ownerA, service.UpsertNoteParams{
+		ID: sharedNoteID, RunID: runA2, Path: &path, Kind: model.NoteKindItem, Body: "Owner A run 2", Revision: 1, Now: now,
+	})
+	if err != nil || nA2.Body != "Owner A run 2" {
+		t.Fatalf("save same note id on runA2: %+v err=%v", nA2, err)
+	}
+	nB1, _, err := st.UpsertNote(ctx, ownerB, service.UpsertNoteParams{
+		ID: sharedNoteID, RunID: runB1, Path: &path, Kind: model.NoteKindItem, Body: "Owner B run 1", Revision: 1, Now: now,
+	})
+	if err != nil || nB1.Body != "Owner B run 1" {
+		t.Fatalf("save same note id on runB1: %+v err=%v", nB1, err)
+	}
+
+	snapA1, err := st.GetRunSnapshot(ctx, ownerA, runA1, 0)
+	if err != nil || len(snapA1.Notes) != 1 || snapA1.Notes[0].Body != "Owner A run 1" {
+		t.Fatalf("runA1 note corrupted: %+v err=%v", snapA1.Notes, err)
+	}
+	snapA2, err := st.GetRunSnapshot(ctx, ownerA, runA2, 0)
+	if err != nil || len(snapA2.Notes) != 1 || snapA2.Notes[0].Body != "Owner A run 2" {
+		t.Fatalf("runA2 note corrupted: %+v err=%v", snapA2.Notes, err)
+	}
+	snapB1, err := st.GetRunSnapshot(ctx, ownerB, runB1, 0)
+	if err != nil || len(snapB1.Notes) != 1 || snapB1.Notes[0].Body != "Owner B run 1" {
+		t.Fatalf("runB1 note corrupted: %+v err=%v", snapB1.Notes, err)
+	}
+}
+
+func TestPostgresActivePathDerivedOnAppendAndRead(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := t.Context()
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+
+	suffix := uuid.NewString()[:8]
+	owner := model.Owner{Kind: model.OwnerKindAccount, ID: "https://iss|active-" + suffix}
+	runID := "active-run-" + suffix
+	initPath := "open/check-in"
+	_, _, err := st.CreateRun(ctx, owner, service.CreateRunParams{
+		Run: model.MeetingRun{
+			ID: runID, TemplateID: "weekly", TemplateHash: "h1", ResolvedTemplateYAML: "title: Weekly\n",
+			StartedAt: now, DurationMinutes: 30, ActivePath: &initPath, ChangeSeq: 1, CreatedAt: now, UpdatedAt: now,
+		},
+		InitialEvent: model.TimingEvent{
+			ID: "init-" + runID, RunID: runID, Seq: 1, Path: initPath, EventType: model.EventActivated, Timestamp: now, CreatedAt: now,
+		},
+	})
+	if err != nil {
+		t.Fatalf("create run: %v", err)
+	}
+
+	_, _, err = st.AppendEvents(ctx, owner, runID, []service.EventBatchItem{
+		{ID: "ev2-" + suffix, Path: initPath, EventType: model.EventCompleted, Timestamp: now.Add(time.Minute)},
+		{ID: "ev3-" + suffix, Path: "agenda/topic-2", EventType: model.EventActivated, Timestamp: now.Add(time.Minute)},
+	}, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("append events: %v", err)
+	}
+
+	snap, err := st.GetRunSnapshot(ctx, owner, runID, 0)
+	if err != nil || snap.Run.ActivePath == nil || *snap.Run.ActivePath != "agenda/topic-2" {
+		t.Fatalf("expected activePath=agenda/topic-2, got %v err=%v", snap.Run.ActivePath, err)
+	}
+	snapDelta, err := st.GetRunSnapshot(ctx, owner, runID, 3)
+	if err != nil || snapDelta.Run.ActivePath == nil || *snapDelta.Run.ActivePath != "agenda/topic-2" {
+		t.Fatalf("expected activePath=agenda/topic-2 with sinceSeq=3, got %v err=%v", snapDelta.Run.ActivePath, err)
+	}
+
+	_, _, err = st.AppendEvents(ctx, owner, runID, []service.EventBatchItem{
+		{ID: "ev4-" + suffix, Path: "agenda/topic-2", EventType: model.EventCompleted, Timestamp: now.Add(2 * time.Minute)},
+	}, now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("complete active item: %v", err)
+	}
+	snapNone, err := st.GetRunSnapshot(ctx, owner, runID, 0)
+	if err != nil || snapNone.Run.ActivePath != nil {
+		t.Fatalf("expected activePath=nil after completing active item, got %v err=%v", snapNone.Run.ActivePath, err)
+	}
+}
+
+func TestPostgresSimultaneousSaveMeetingTypeAndReusedInitialEventID(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := t.Context()
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	suffix := uuid.NewString()[:8]
+	owner := model.Owner{Kind: model.OwnerKindAccount, ID: "https://iss|race-" + suffix}
+	typeID := "concurrent-" + suffix
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			yamlDoc := "title: Same\n"
+			hash := "same-hash"
+			if idx%2 == 1 {
+				yamlDoc = "title: Variant\n"
+				hash = "var-hash"
+			}
+			_, err := st.SaveMeetingType(ctx, owner, model.MeetingType{
+				ID: typeID, Title: "Concurrent", YAMLContent: yamlDoc, ContentHash: hash,
+			}, now)
+			errs <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent SaveMeetingType failed: %v", err)
+		}
+	}
+
+	// Reusing an initial event ID on a different run must return ErrConflict, not a 500 error.
+	initID := "reused-init-" + suffix
+	p := "s/a"
+	_, _, err := st.CreateRun(ctx, owner, service.CreateRunParams{
+		Run: model.MeetingRun{
+			ID: "r-init-1-" + suffix, TemplateID: typeID, TemplateHash: "h1", ResolvedTemplateYAML: "title: T\n",
+			StartedAt: now, DurationMinutes: 15, ActivePath: &p, ChangeSeq: 1, CreatedAt: now, UpdatedAt: now,
+		},
+		InitialEvent: model.TimingEvent{
+			ID: initID, RunID: "r-init-1-" + suffix, Seq: 1, Path: p, EventType: model.EventActivated, Timestamp: now, CreatedAt: now,
+		},
+	})
+	if err != nil {
+		t.Fatalf("create first run: %v", err)
+	}
+	_, _, err = st.CreateRun(ctx, owner, service.CreateRunParams{
+		Run: model.MeetingRun{
+			ID: "r-init-2-" + suffix, TemplateID: typeID, TemplateHash: "h1", ResolvedTemplateYAML: "title: T\n",
+			StartedAt: now, DurationMinutes: 15, ActivePath: &p, ChangeSeq: 1, CreatedAt: now, UpdatedAt: now,
+		},
+		InitialEvent: model.TimingEvent{
+			ID: initID, RunID: "r-init-2-" + suffix, Seq: 1, Path: p, EventType: model.EventActivated, Timestamp: now, CreatedAt: now,
+		},
+	})
+	if !errors.Is(err, model.ErrConflict) {
+		t.Fatalf("expected ErrConflict on reused initial event id, got %v", err)
 	}
 }

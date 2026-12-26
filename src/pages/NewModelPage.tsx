@@ -31,19 +31,30 @@ function ModelForm({ data }: { data: DoneWhenData }) {
     mutationFn: (draft: ModelDraft) => data.createModel(draft),
     onSuccess: (created) => navigate(ownerPath("model", created.ownerToken)),
   });
+
+  function submitDraft(): void {
+    create.mutate({
+      name: name.trim(),
+      description: description.trim(),
+      expiresAfterSeconds: expiry,
+      ...(starter
+        ? {
+            quantities: [
+              { name: "printing", kind: "input", input: { shape: "range", low: printingLow, high: printingHigh, distribution: "uniform" }, unit: "$" },
+              { name: "delivery", kind: "input", input: { shape: "range", low: 50, high: 150, distribution: "uniform" }, unit: "$" },
+              { name: "total", kind: "formula", formula: "printing + delivery", unit: "$" },
+            ],
+          }
+        : {}),
+    });
+  }
+
   return (
     <form
       className="form"
       onSubmit={(event) => {
         event.preventDefault();
-        create.mutate({
-          name: name.trim(), description: description.trim(), expiresAfterSeconds: expiry,
-          ...(starter ? { quantities: [
-            { name: "printing", kind: "input", input: { shape: "range", low: printingLow, high: printingHigh, distribution: "uniform" }, unit: "$" },
-            { name: "delivery", kind: "input", input: { shape: "range", low: 50, high: 150, distribution: "uniform" }, unit: "$" },
-            { name: "total", kind: "formula", formula: "printing + delivery", unit: "$" },
-          ] } : {}),
-        });
+        submitDraft();
       }}
     >
       <Field label="What are you working out?" hint="For example: monthly hosting cost, people needed for launch.">
@@ -78,6 +89,11 @@ function ModelForm({ data }: { data: DoneWhenData }) {
         <button type="submit" className="button button--primary button--big" disabled={create.isPending}>
           {create.isPending ? "Creating…" : "Create model"}
         </button>
+        {create.isError ? (
+          <button type="button" className="button" disabled={create.isPending} onClick={submitDraft}>
+            Retry
+          </button>
+        ) : null}
       </div>
     </form>
   );

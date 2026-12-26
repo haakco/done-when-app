@@ -1,10 +1,11 @@
 package items
 
 import (
-	"crypto/subtle"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,15 +13,20 @@ import (
 
 const maxRequestBodyBytes = 4 << 20
 
-// Handler serves all /api/v1/app/* and /api/v1/internal/expire routes.
+// Handler serves all /api/v1/app/* routes.
 type Handler struct {
-	svc *Service
-	cfg HandlerConfig
+	svc    *Service
+	cfg    HandlerConfig
+	logger *slog.Logger
 }
 
 // NewHandler creates an HTTP handler for Done When own-items routes.
 func NewHandler(svc *Service, cfg HandlerConfig) *Handler {
-	return &Handler{svc: svc, cfg: cfg}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Handler{svc: svc, cfg: cfg, logger: logger}
 }
 
 // Register mounts all item routes onto mux.
@@ -70,8 +76,6 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v1/app/item/alerts/webhooks/{webhookUuid}", h.handleDeleteAlertWebhook)
 	mux.HandleFunc("POST /api/v1/app/item/alerts/subscription", h.handleSubscribeAlertEmail)
 	mux.HandleFunc("DELETE /api/v1/app/item/alerts/subscription", h.handleUnsubscribeAlertEmail)
-
-	mux.HandleFunc("POST /api/v1/internal/expire", h.handleExpireIdle)
 }
 
 // ServeHTTP dispatches item routes directly for standalone testing.
@@ -275,33 +279,27 @@ func (h *Handler) handleDeleteEntry(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h *Handler) handleExpireIdle(w http.ResponseWriter, r *http.Request) {
-	expected := strings.TrimSpace(h.cfg.InternalToken)
-	if expected == "" {
-		h.writeErr(w, r, newProblem(403, "internal_disabled", "Forbidden", "Internal expire endpoint is not configured."))
-		return
-	}
-	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-	scheme, provided, found := strings.Cut(authHeader, " ")
-	if !found || !strings.EqualFold(scheme, "Bearer") || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(provided)), []byte(expected)) != 1 {
-		h.writeErr(w, r, newProblem(403, "forbidden", "Forbidden", "Invalid internal token."))
-		return
-	}
-	now := h.svc.Now()
-	if h.cfg.Now != nil {
-		now = h.cfg.Now().UTC()
-	}
-	deleted, err := h.svc.ExpireIdle(r.Context(), now)
-	if err != nil {
-		h.writeErr(w, r, err)
-		return
-	}
-	writeJSONResponse(w, http.StatusOK, ExpireResponse{Deleted: deleted, AsOf: now.Format("2006-01-02T15:04:05.999999999Z07:00")})
-}
-
 func (h *Handler) writeErr(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, context.Canceled) {
+		writeJSONResponse(w, http.StatusRequestTimeout, ProblemResponse{
+			Status: http.StatusRequestTimeout,
+			Code:   "request_canceled",
+			Title:  "Request canceled",
+			Detail: "The request was canceled before completion.",
+		})
+		return
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = newProblem(http.StatusGatewayTimeout, "request_timeout", "Request timed out", "The operation exceeded its time limit.")
+	}
 	var prob *ProblemError
 	if errors.As(err, &prob) {
+		if prob.RetryAfterSeconds > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(prob.RetryAfterSeconds))
+		}
+		if prob.Status >= http.StatusInternalServerError {
+			h.logAndReport5xx(r, prob.Status, err)
+		}
 		writeJSONResponse(w, prob.Status, ProblemResponse{
 			Status: prob.Status,
 			Code:   prob.Code,
@@ -310,15 +308,30 @@ func (h *Handler) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		})
 		return
 	}
-	if h.cfg.WriteErrorHook != nil {
-		h.cfg.WriteErrorHook(r, err)
-	}
+	h.logAndReport5xx(r, http.StatusInternalServerError, err)
 	writeJSONResponse(w, http.StatusInternalServerError, ProblemResponse{
 		Status: http.StatusInternalServerError,
 		Code:   "internal_error",
 		Title:  "Internal error",
 		Detail: "An unexpected error occurred.",
 	})
+}
+
+func (h *Handler) logAndReport5xx(r *http.Request, status int, err error) {
+	route := r.Pattern
+	if route == "" {
+		route = r.URL.Path
+	}
+	h.logger.Error("items_http_5xx",
+		"request_id", RequestIDFromContext(r.Context()),
+		"method", r.Method,
+		"route", route,
+		"status", status,
+		"err", err,
+	)
+	if h.cfg.WriteErrorHook != nil {
+		h.cfg.WriteErrorHook(r, err)
+	}
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
@@ -362,14 +375,14 @@ func writeConditionalJSON(w http.ResponseWriter, r *http.Request, etag string, b
 	writeJSONResponse(w, http.StatusOK, body)
 }
 
-func parseLimitQuery(r *http.Request) int {
-	raw := r.URL.Query().Get("limit")
+func parseLimitQuery(r *http.Request) (int, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get("limit"))
 	if raw == "" {
-		return DefaultPageLimit
+		return DefaultPageLimit, nil
 	}
 	v, err := strconv.Atoi(raw)
-	if err != nil {
-		return DefaultPageLimit
+	if err != nil || v <= 0 {
+		return 0, newProblem(http.StatusBadRequest, CodeInvalid, "Invalid limit", "limit must be a positive integer.")
 	}
-	return v
+	return v, nil
 }

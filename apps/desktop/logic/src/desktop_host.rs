@@ -1,7 +1,7 @@
 //! Pure host-configuration and filename-sanitization helpers for the desktop shell.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -14,6 +14,8 @@ const MAX_SUMMARY_BASENAME_LEN: usize = 120;
 pub enum DesktopHostError {
     #[error("{0}")]
     InvalidHost(String),
+    #[error("{0}")]
+    InvalidSummaryPath(String),
     #[error("failed to access desktop config file {path}: {source}")]
     Io {
         path: PathBuf,
@@ -30,7 +32,7 @@ pub enum DesktopHostError {
 
 /// Persisted desktop host selection stored under `app_config_dir()/desktop-config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DesktopConfig {
     pub host: String,
 }
@@ -179,6 +181,123 @@ pub fn sanitize_summary_filename(raw: &str) -> String {
     } else {
         format!("{final_stem}.md")
     }
+}
+
+/// Validates a destination path for saving a Markdown summary.
+///
+/// Rejects empty/relative paths, control characters, `..` traversal, non-`.md` files,
+/// symlink targets, and any path that resolves outside `allowed_roots`.
+pub fn validate_summary_save_path(
+    raw_path: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, DesktopHostError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(DesktopHostError::InvalidSummaryPath(
+            "Summary output path must not be empty.".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(DesktopHostError::InvalidSummaryPath(
+            "Summary output path contains control characters.".to_owned(),
+        ));
+    }
+    if allowed_roots.is_empty() {
+        return Err(DesktopHostError::InvalidSummaryPath(
+            "No allowed summary output directory is available.".to_owned(),
+        ));
+    }
+
+    let target = Path::new(trimmed);
+    if !target.is_absolute() {
+        return Err(DesktopHostError::InvalidSummaryPath(
+            "Summary output path must be absolute.".to_owned(),
+        ));
+    }
+    if target
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(DesktopHostError::InvalidSummaryPath(
+            "Summary output path must not contain '..' traversal.".to_owned(),
+        ));
+    }
+
+    validate_markdown_filename(target)?;
+
+    if let Ok(meta) = fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(DesktopHostError::InvalidSummaryPath(
+            "Refusing to overwrite symlink summary target.".to_owned(),
+        ));
+    }
+
+    let resolved_target = resolve_with_canonical_ancestor(target)?;
+    let is_allowed = allowed_roots.iter().any(|root| {
+        resolve_with_canonical_ancestor(root).is_ok_and(|resolved_root| {
+            resolved_target != resolved_root && resolved_target.starts_with(&resolved_root)
+        })
+    });
+    if !is_allowed {
+        return Err(DesktopHostError::InvalidSummaryPath(
+            "Summary output path must be inside Documents, Downloads, or app data.".to_owned(),
+        ));
+    }
+
+    Ok(resolved_target)
+}
+
+fn validate_markdown_filename(target: &Path) -> Result<(), DesktopHostError> {
+    let Some(file_name) = target.file_name().and_then(|name| name.to_str()) else {
+        return Err(DesktopHostError::InvalidSummaryPath(
+            "Summary output path must include a valid file name.".to_owned(),
+        ));
+    };
+    let has_md_ext = target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+    let stem = file_name
+        .get(..file_name.len().saturating_sub(3))
+        .unwrap_or_default()
+        .trim_matches('.');
+    if !has_md_ext || stem.is_empty() {
+        return Err(DesktopHostError::InvalidSummaryPath(
+            "Summary output path must be a non-empty .md file name.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_with_canonical_ancestor(path: &Path) -> Result<PathBuf, DesktopHostError> {
+    let mut missing_segments = Vec::new();
+    let mut cursor = path;
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            return Err(DesktopHostError::InvalidSummaryPath(
+                "Summary output path has no existing root ancestor.".to_owned(),
+            ));
+        };
+        missing_segments.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return Err(DesktopHostError::InvalidSummaryPath(
+                "Summary output path has no existing root ancestor.".to_owned(),
+            ));
+        };
+        cursor = parent;
+    }
+
+    let mut resolved = fs::canonicalize(cursor).map_err(|err| {
+        DesktopHostError::InvalidSummaryPath(format!(
+            "Failed to resolve summary path ancestor {}: {err}",
+            cursor.display()
+        ))
+    })?;
+    for segment in missing_segments.into_iter().rev() {
+        resolved.push(segment);
+    }
+    Ok(resolved)
 }
 
 #[cfg(test)]

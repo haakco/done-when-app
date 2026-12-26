@@ -10,6 +10,7 @@ use done_when_client::dto::{
     CreateRunRequest, FinishSummary, MeetingType, MeetingTypeSummary, RollCallData,
     RunNote as DtoRunNote, RunRating as DtoRunRating, TimingEvent as DtoTimingEvent,
 };
+use done_when_client::import::ImportFailure;
 use done_when_client::{ClientError, LocalRunSnapshot, SyncClient, import_workspace};
 use done_when_core::{
     ExportInput, MeetingRunSummary, MeetingTemplate, NoteKind, RollCall as CoreRollCall,
@@ -166,7 +167,7 @@ impl Report for MeetingSummaryReport {
     }
 }
 
-/// Counts returned after importing a Meeting HUD workspace.
+/// Counts and per-item failures returned after importing a Meeting HUD workspace.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeetingImportReport {
@@ -177,11 +178,15 @@ pub struct MeetingImportReport {
     pub events_imported: usize,
     pub notes_imported: usize,
     pub ratings_imported: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_types: Vec<ImportFailure>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_runs: Vec<ImportFailure>,
 }
 
 impl Report for MeetingImportReport {
     fn text(&self) -> String {
-        format!(
+        let mut lines = vec![format!(
             "Imported {} type(s) ({} skipped), {} run(s) ({} skipped), {} event(s), {} note(s), {} rating(s).",
             self.types_imported,
             self.types_skipped,
@@ -190,7 +195,14 @@ impl Report for MeetingImportReport {
             self.events_imported,
             self.notes_imported,
             self.ratings_imported
-        )
+        )];
+        for failure in &self.failed_types {
+            lines.push(format!("Failed type {}: {}", failure.item, failure.error));
+        }
+        for failure in &self.failed_runs {
+            lines.push(format!("Failed run {}: {}", failure.item, failure.error));
+        }
+        lines.join("\n")
     }
 }
 
@@ -200,6 +212,7 @@ impl Report for MeetingImportReport {
 pub struct MeetingSyncReport {
     pub flushed: usize,
     pub remaining: usize,
+    pub parked: usize,
     pub online: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -215,6 +228,8 @@ impl Report for MeetingSyncReport {
             format!("offline (pending: {})", self.remaining)
         } else if self.remaining > 0 {
             format!("pending: {}", self.remaining)
+        } else if self.parked > 0 {
+            format!("parked: {}", self.parked)
         } else {
             "synced".to_owned()
         };
@@ -222,6 +237,9 @@ impl Report for MeetingSyncReport {
             "Sync {status} · flushed {} · {} type(s) · {} run(s)",
             self.flushed, self.types_count, self.runs_count
         );
+        if self.parked > 0 && (self.remaining > 0 || !self.online) {
+            line.push_str(&format!(" · parked {}", self.parked));
+        }
         if let Some(ref run_id) = self.pulled_run_id {
             line.push_str(&format!(" · pulled {run_id}"));
         }
@@ -229,6 +247,61 @@ impl Report for MeetingSyncReport {
             line.push_str(&format!("\nLast error: {err}"));
         }
         line
+    }
+}
+
+/// One parked outbox operation displayed by `done-when meeting outbox list`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParkedOpSummary {
+    pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub op_kind: String,
+    pub attempts: i64,
+    pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// List of parked outbox operations.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingOutboxListReport {
+    pub parked: Vec<ParkedOpSummary>,
+}
+
+impl Report for MeetingOutboxListReport {
+    fn text(&self) -> String {
+        if self.parked.is_empty() {
+            return "No parked outbox operations.".to_owned();
+        }
+        self.parked
+            .iter()
+            .map(|op| {
+                let run = op.run_id.as_deref().unwrap_or("-");
+                let err = op.last_error.as_deref().unwrap_or("unknown error");
+                format!(
+                    "#{} [{}] run={} ({} attempts): {}",
+                    op.id, op.op_kind, run, op.attempts, err
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Confirmation of discarding a parked outbox operation.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingOutboxDiscardReport {
+    pub id: i64,
+    pub discarded: bool,
+}
+
+impl Report for MeetingOutboxDiscardReport {
+    fn text(&self) -> String {
+        format!("Discarded parked outbox operation #{}", self.id)
     }
 }
 
@@ -381,7 +454,7 @@ pub fn start_run(
 pub fn finish_run(ctx: &Context, run_id: Option<&str>) -> CliResult<MeetingFinishReport> {
     let mut sync = ctx.meeting_sync_client()?;
     let snap = load_run_snapshot(&mut sync, run_id)?;
-    let now = Utc::now();
+    let now = sync.api().server_now();
     let summary = build_finish_summary(&snap, now)?;
     let actual_duration_seconds = summary.actual_duration_seconds;
     let finished = sync.finish_run(&snap.run.id, Some(now), summary)?;
@@ -403,13 +476,12 @@ pub fn summary(
     let tz = parse_tz(tz_raw)?;
     let mut sync = ctx.meeting_sync_client()?;
     let snap = load_run_snapshot(&mut sync, run_id)?;
-    let parsed = parse_meeting_yaml(&snap.run.resolved_template_yaml)
-        .map_err(|e| CliError::Usage(format!("parse run template YAML: {e}")))?;
-    let core_rc = snap
-        .roll_call
-        .as_ref()
-        .map(|rc| to_core_roll_call(&rc.data));
-    let template = applying_roll_call(&parsed, core_rc.as_ref(), &snap.run.id);
+    let template = materialize_for_run(
+        &snap.run.resolved_template_yaml,
+        snap.roll_call.as_ref().map(|rc| &rc.data),
+        &snap.run.id,
+        snap.run.duration_minutes,
+    )?;
     let core_events = to_core_events(&snap.events)?;
     let core_notes = to_core_notes(&snap.notes)?;
     let ratings = to_core_ratings(&snap.ratings);
@@ -446,6 +518,8 @@ pub fn import(ctx: &Context, folder: &Path, tz_raw: &str) -> CliResult<MeetingIm
         events_imported: report.events_imported,
         notes_imported: report.notes_imported,
         ratings_imported: report.ratings_imported,
+        failed_types: report.failed_types,
+        failed_runs: report.failed_runs,
     })
 }
 
@@ -491,11 +565,56 @@ pub fn sync_now(ctx: &Context, run_id: Option<&str>) -> CliResult<MeetingSyncRep
     Ok(MeetingSyncReport {
         flushed: flush.flushed,
         remaining: sync.pending_outbox_count()?,
+        parked: sync.parked_outbox_count()?,
         online,
         last_error,
         types_count,
         runs_count,
         pulled_run_id,
+    })
+}
+
+/// List parked outbox operations purely from the local SQLite store (no network required).
+pub fn list_parked_ops(ctx: &Context) -> CliResult<MeetingOutboxListReport> {
+    let store = ctx.meeting_local_store()?;
+    let parked = store
+        .list_parked_ops()?
+        .into_iter()
+        .map(|op| ParkedOpSummary {
+            id: op.seq,
+            run_id: op.run_id,
+            op_kind: op.op_kind.as_str().to_owned(),
+            attempts: op.attempts,
+            created_at: op.created_at,
+            last_error: op.last_error,
+        })
+        .collect();
+    Ok(MeetingOutboxListReport { parked })
+}
+
+/// Move a parked outbox operation back to pending and flush the outbox.
+pub fn retry_parked_op(ctx: &Context, id: i64) -> CliResult<MeetingSyncReport> {
+    let mut sync = ctx.meeting_sync_client()?;
+    let flush = sync.retry_parked_op(id)?;
+    Ok(MeetingSyncReport {
+        flushed: flush.flushed,
+        remaining: flush.remaining,
+        parked: flush.parked,
+        online: flush.online,
+        last_error: flush.last_error,
+        types_count: sync.list_local_types()?.len(),
+        runs_count: sync.list_local_runs()?.len(),
+        pulled_run_id: None,
+    })
+}
+
+/// Permanently discard a parked outbox operation from the local SQLite store (no network required).
+pub fn discard_parked_op(ctx: &Context, id: i64) -> CliResult<MeetingOutboxDiscardReport> {
+    let store = ctx.meeting_local_store()?;
+    store.discard_parked_op(id)?;
+    Ok(MeetingOutboxDiscardReport {
+        id,
+        discarded: true,
     })
 }
 
@@ -523,13 +642,12 @@ pub(crate) fn build_finish_summary(
     snap: &LocalRunSnapshot,
     now: DateTime<Utc>,
 ) -> CliResult<FinishSummary> {
-    let parsed = parse_meeting_yaml(&snap.run.resolved_template_yaml)
-        .map_err(|e| CliError::Usage(format!("parse run template YAML: {e}")))?;
-    let core_rc = snap
-        .roll_call
-        .as_ref()
-        .map(|rc| to_core_roll_call(&rc.data));
-    let template = applying_roll_call(&parsed, core_rc.as_ref(), &snap.run.id);
+    let template = materialize_for_run(
+        &snap.run.resolved_template_yaml,
+        snap.roll_call.as_ref().map(|rc| &rc.data),
+        &snap.run.id,
+        snap.run.duration_minutes,
+    )?;
     let core_events = to_core_events(&snap.events)?;
     let completed = get_completed_paths(&core_events);
     let pacing = compute_pacing(
@@ -650,11 +768,18 @@ pub(crate) fn materialize_for_run(
     resolved_yaml: &str,
     roll_call: Option<&RollCallData>,
     run_id: &str,
+    run_duration_minutes: i32,
 ) -> CliResult<MeetingTemplate> {
     let parsed = parse_meeting_yaml(resolved_yaml)
         .map_err(|e| CliError::Usage(format!("parse run template YAML: {e}")))?;
     let core_rc = roll_call.map(to_core_roll_call);
-    Ok(applying_roll_call(&parsed, core_rc.as_ref(), run_id))
+    let mut materialized = applying_roll_call(&parsed, core_rc.as_ref(), run_id);
+    if let Ok(duration) = u32::try_from(run_duration_minutes)
+        && duration > 0
+    {
+        materialized.duration_minutes = duration;
+    }
+    Ok(materialized)
 }
 
 fn load_live_local_type(sync: &SyncClient, id: &str) -> CliResult<Option<MeetingType>> {

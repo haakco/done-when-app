@@ -29,6 +29,7 @@ export const OWNER_TOKEN_HEADER = "X-DoneWhen-Owner-Token";
 export const OWNER_TOKEN_STORAGE_KEY = "done-when:owner-token";
 const NOTE_DRAFTS_STORAGE_KEY = "done-when:meeting-note-drafts";
 const PENDING_OPS_STORAGE_KEY = "done-when:meeting-pending-ops";
+const PARKED_OPS_STORAGE_KEY = "done-when:meeting-parked-ops";
 export const DEFAULT_SHARED_POLL_MS = 2000;
 
 // ── Server DTOs (mirroring model.go & dto.go) ────────────────────────────────
@@ -341,6 +342,19 @@ export class MeetingApiError extends Error {
   get isNetwork(): boolean {
     return this.status === 0 && this.code === "network_error";
   }
+
+  get isTransient(): boolean {
+    return this.isNetwork || this.status === 429 || this.status >= 500;
+  }
+
+  get isPermanentRefusal(): boolean {
+    return (
+      this.status >= 400 &&
+      this.status < 500 &&
+      this.status !== 429 &&
+      (!this.isConflict || this.isRunFinished)
+    );
+  }
 }
 
 // ── HTTP Client ──────────────────────────────────────────────────────────────
@@ -348,6 +362,7 @@ export class MeetingApiError extends Error {
 export interface MeetingHudApiClientOptions {
   readonly baseUrl?: string | undefined;
   readonly bearerToken?: string | undefined;
+  readonly bearerTokenProvider?: (() => Promise<string | undefined>) | undefined;
   readonly ownerToken?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
 }
@@ -384,6 +399,7 @@ function isErrorEnvelope(value: unknown): value is ErrorResponseDto {
 export class MeetingHudApiClient {
   private readonly baseUrl: string;
   private readonly bearerToken: string | undefined;
+  private readonly bearerTokenProvider: (() => Promise<string | undefined>) | undefined;
   private ownerToken: string | undefined;
   private readonly fetchImpl: typeof fetch;
   private serverTimeOffsetMs = 0;
@@ -391,8 +407,13 @@ export class MeetingHudApiClient {
   constructor(options: MeetingHudApiClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
     this.bearerToken = options.bearerToken;
+    this.bearerTokenProvider = options.bearerTokenProvider;
     this.ownerToken = options.ownerToken;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
+  hasBearerAuth(): boolean {
+    return Boolean(this.bearerToken || this.bearerTokenProvider);
   }
 
   getServerTimeOffsetMs(): number {
@@ -419,14 +440,23 @@ export class MeetingHudApiClient {
     }
   }
 
-  private buildHeaders(options: RequestOptions): Headers {
+  private async resolveBearerToken(): Promise<string | undefined> {
+    if (this.bearerTokenProvider) {
+      const fresh = await this.bearerTokenProvider();
+      if (fresh && fresh.trim().length > 0) return fresh.trim();
+    }
+    return this.bearerToken;
+  }
+
+  private async buildHeaders(options: RequestOptions): Promise<Headers> {
     const headers = new Headers();
     if (options.body !== undefined) {
       headers.set("Content-Type", "application/json");
     }
     if (!options.omitAuth) {
-      if (this.bearerToken) {
-        headers.set("Authorization", `Bearer ${this.bearerToken}`);
+      const bearer = await this.resolveBearerToken();
+      if (bearer) {
+        headers.set("Authorization", `Bearer ${bearer}`);
       } else if (this.ownerToken) {
         headers.set(OWNER_TOKEN_HEADER, this.ownerToken);
       }
@@ -443,7 +473,7 @@ export class MeetingHudApiClient {
     const url = `${this.baseUrl}${path}`;
     const init: RequestInit = {
       method: options.method ?? "GET",
-      headers: this.buildHeaders(options),
+      headers: await this.buildHeaders(options),
     };
     if (options.body !== undefined) {
       init.body = JSON.stringify(options.body);
@@ -496,8 +526,9 @@ export class MeetingHudApiClient {
     const headers: Record<string, string> = {
       [OWNER_TOKEN_HEADER]: ownerToken,
     };
-    if (this.bearerToken) {
-      headers["Authorization"] = `Bearer ${this.bearerToken}`;
+    const bearer = await this.resolveBearerToken();
+    if (bearer) {
+      headers["Authorization"] = `Bearer ${bearer}`;
     }
     return this.request<ClaimOwnerLinkResponseDto>(
       "/api/v1/owner-links/claim",
@@ -641,6 +672,13 @@ export class MeetingHudApiClient {
     );
   }
 
+  async rotateShareLink(runId: string): Promise<ShareLinkResponseDto> {
+    return this.request<ShareLinkResponseDto>(
+      `/api/v1/meeting-runs/${encodeURIComponent(runId)}/share-link/rotate`,
+      { method: "POST" },
+    );
+  }
+
   async createRunRealtimeGrant(runId: string): Promise<RealtimeGrantResponseDto> {
     return this.request<RealtimeGrantResponseDto>(
       `/api/v1/meeting-runs/${encodeURIComponent(runId)}/realtime-grant`,
@@ -732,9 +770,53 @@ export function saveStoredOwnerToken(token: string): void {
   }
 }
 
+export function clearStoredOwnerToken(): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    storage.removeItem(OWNER_TOKEN_STORAGE_KEY);
+  } catch {
+    // Storage blocked.
+  }
+}
+
+const inFlightOwnerClaims = new Map<string, Promise<ClaimOwnerLinkResponseDto>>();
+
+/**
+ * Claims any anonymous owner token stored in localStorage into the signed-in account.
+ * Clears the local anonymous owner token only after the server confirms the claim.
+ */
+export async function claimStoredOwnerTokenIfSignedIn(
+  client: MeetingHudApiClient,
+): Promise<ClaimOwnerLinkResponseDto | null> {
+  if (!client.hasBearerAuth()) return null;
+  const stored = loadStoredOwnerToken();
+  if (!stored) return null;
+
+  const existing = inFlightOwnerClaims.get(stored);
+  if (existing) return existing;
+
+  const promise = client
+    .claimOwnerLink(stored)
+    .then((response) => {
+      if (loadStoredOwnerToken() === stored) {
+        clearStoredOwnerToken();
+      }
+      client.setOwnerToken(undefined);
+      return response;
+    })
+    .finally(() => {
+      inFlightOwnerClaims.delete(stored);
+    });
+
+  inFlightOwnerClaims.set(stored, promise);
+  return promise;
+}
+
 export async function getOrMintOwnerToken(
   client: MeetingHudApiClient,
 ): Promise<string> {
+  if (client.hasBearerAuth()) return "";
   const existing = loadStoredOwnerToken();
   if (existing) {
     client.setOwnerToken(existing);
@@ -749,14 +831,18 @@ export async function getOrMintOwnerToken(
 export function createBrowserMeetingClient(options?: {
   readonly baseUrl?: string | undefined;
   readonly bearerToken?: string | undefined;
+  readonly bearerTokenProvider?: (() => Promise<string | undefined>) | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
 }): MeetingHudApiClient {
   const bearerToken = options?.bearerToken;
-  const ownerToken = bearerToken ? undefined : (loadStoredOwnerToken() ?? undefined);
+  const bearerTokenProvider = options?.bearerTokenProvider;
+  const ownerToken =
+    bearerToken || bearerTokenProvider ? undefined : (loadStoredOwnerToken() ?? undefined);
   const fetchImpl = options?.fetchImpl ?? (isTauriDesktop() ? createTauriFetch() : undefined);
   return new MeetingHudApiClient({
     baseUrl: options?.baseUrl,
     bearerToken,
+    bearerTokenProvider,
     ownerToken,
     fetchImpl,
   });
@@ -771,6 +857,7 @@ export interface NoteDraft {
   readonly kind: NoteKind;
   readonly body: string;
   readonly revision: number;
+  readonly baseRevision?: number | undefined;
   readonly updatedAt: string;
 }
 
@@ -783,7 +870,9 @@ export type PendingOpPayload =
     }
   | { readonly type: "rollCall"; readonly payload: UpsertRollCallRequestDto }
   | { readonly type: "ratings"; readonly ratings: readonly RatingUpdateDto[] }
-  | { readonly type: "bounds"; readonly payload: UpdateBoundsRequestDto };
+  | { readonly type: "bounds"; readonly payload: UpdateBoundsRequestDto }
+  | { readonly type: "finish"; readonly payload: FinishRunRequestDto }
+  | { readonly type: "cancel" };
 
 export interface PendingOp {
   readonly opId: string;
@@ -792,9 +881,26 @@ export interface PendingOp {
   readonly op: PendingOpPayload;
 }
 
+export interface ParkedOp {
+  readonly op: PendingOp;
+  readonly status: number;
+  readonly code: string;
+  readonly message: string;
+  readonly failedAt: string;
+}
+
 export interface FlushPendingOpsResult {
   readonly flushed: number;
   readonly remaining: number;
+  readonly parked: number;
+}
+
+export interface FlushPendingOpsOptions {
+  readonly onNoteConflict?: (
+    entry: PendingOp,
+    mergedBody: string,
+    latestSnapshot: RunSnapshotDto,
+  ) => void;
 }
 
 function draftKey(runId: string, noteId: string): string {
@@ -843,6 +949,28 @@ export function enqueuePendingOp(op: PendingOp): void {
   writeJson(PENDING_OPS_STORAGE_KEY, queue);
 }
 
+/**
+ * Enqueues a note op, replacing any older queued note op for the same run and noteId
+ * so stale intermediate keystrokes do not overwrite newer edits.
+ */
+export function enqueueOrReplaceNoteOp(op: PendingOp): void {
+  if (op.op.type !== "note") {
+    enqueuePendingOp(op);
+    return;
+  }
+  const targetNoteId = op.op.noteId;
+  const queue = readPendingOpsArray().filter(
+    (entry) =>
+      !(
+        entry.runId === op.runId &&
+        entry.op.type === "note" &&
+        entry.op.noteId === targetNoteId
+      ),
+  );
+  queue.push(op);
+  writeJson(PENDING_OPS_STORAGE_KEY, queue);
+}
+
 export function listPendingOps(runId?: string): PendingOp[] {
   const queue = readPendingOpsArray();
   return runId ? queue.filter((entry) => entry.runId === runId) : queue;
@@ -851,6 +979,74 @@ export function listPendingOps(runId?: string): PendingOp[] {
 export function removePendingOp(opId: string): void {
   const next = readPendingOpsArray().filter((entry) => entry.opId !== opId);
   writeJson(PENDING_OPS_STORAGE_KEY, next);
+}
+
+function readParkedOpsArray(): ParkedOp[] {
+  const storage = getStorage();
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(PARKED_OPS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ParkedOp[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function listParkedOps(runId?: string): ParkedOp[] {
+  const parked = readParkedOpsArray();
+  return runId ? parked.filter((entry) => entry.op.runId === runId) : parked;
+}
+
+export function parkPendingOp(
+  entry: PendingOp,
+  error: MeetingApiError,
+  failedAt = new Date().toISOString(),
+): ParkedOp {
+  const parkedEntry: ParkedOp = {
+    op: entry,
+    status: error.status,
+    code: error.code,
+    message: error.message,
+    failedAt,
+  };
+  const rest = readParkedOpsArray().filter((item) => item.op.opId !== entry.opId);
+  rest.push(parkedEntry);
+  writeJson(PARKED_OPS_STORAGE_KEY, rest);
+  return parkedEntry;
+}
+
+export function dismissParkedOp(opId: string): void {
+  const next = readParkedOpsArray().filter((item) => item.op.opId !== opId);
+  writeJson(PARKED_OPS_STORAGE_KEY, next);
+}
+
+export function retryParkedOp(opId: string): PendingOp | null {
+  const all = readParkedOpsArray();
+  const target = all.find((item) => item.op.opId === opId);
+  if (!target) return null;
+  writeJson(
+    PARKED_OPS_STORAGE_KEY,
+    all.filter((item) => item.op.opId !== opId),
+  );
+  enqueuePendingOp(target.op);
+  return target.op;
+}
+
+/** Preserves both remote and local note bodies when two devices edit the same note concurrently. */
+export function mergeConflictingNoteBodies(
+  remoteBody: string,
+  localBody: string,
+): string {
+  const remoteTrimmed = remoteBody.trim();
+  const localTrimmed = localBody.trim();
+  if (remoteTrimmed === localTrimmed) return remoteBody;
+  if (remoteTrimmed.length === 0) return localBody;
+  if (localTrimmed.length === 0) return remoteBody;
+  if (remoteBody.includes(localTrimmed)) return remoteBody;
+  if (localBody.includes(remoteTrimmed)) return localBody;
+  return `${remoteBody.trimEnd()}\n\n--- Unsynced local edit ---\n${localBody.trimStart()}`;
 }
 
 async function replayPendingOp(
@@ -873,30 +1069,104 @@ async function replayPendingOp(
     case "bounds":
       await client.updateBounds(entry.runId, entry.op.payload);
       return;
+    case "finish":
+      await client.finishRun(entry.runId, entry.op.payload);
+      return;
+    case "cancel":
+      await client.deleteRun(entry.runId);
+      return;
+  }
+}
+
+function clearDraftIfAcknowledged(
+  runId: string,
+  noteId: string,
+  acknowledgedRevision: number,
+): void {
+  const current = loadNoteDrafts(runId).find((draft) => draft.noteId === noteId);
+  if (current && current.revision <= acknowledgedRevision) {
+    clearNoteDraft(runId, noteId);
   }
 }
 
 export async function flushPendingOps(
   client: MeetingHudApiClient,
   runId: string,
+  options?: FlushPendingOpsOptions,
 ): Promise<FlushPendingOpsResult> {
   const pending = listPendingOps(runId);
   let flushed = 0;
+  let parked = 0;
 
   for (const entry of pending) {
     try {
       await replayPendingOp(client, entry);
       removePendingOp(entry.opId);
+      if (entry.op.type === "note") {
+        clearDraftIfAcknowledged(runId, entry.op.noteId, entry.op.payload.revision);
+      }
       flushed += 1;
     } catch (err) {
-      if (err instanceof MeetingApiError && err.isNetwork) {
+      if (err instanceof MeetingApiError && err.isTransient) {
         break;
+      }
+      if (
+        err instanceof MeetingApiError &&
+        err.isConflict &&
+        !err.isRunFinished &&
+        entry.op.type === "note"
+      ) {
+        const noteOp = entry.op;
+        try {
+          const latest = await client.getRun(runId);
+          const serverNote = latest.notes.find(
+            (note) =>
+              note.id === noteOp.noteId ||
+              (noteOp.payload.kind === "item" &&
+                note.kind === "item" &&
+                note.path === noteOp.payload.path),
+          );
+          const mergedBody = mergeConflictingNoteBodies(
+            serverNote?.body ?? "",
+            noteOp.payload.body,
+          );
+          const nextRevision =
+            Math.max(serverNote?.revision ?? 0, noteOp.payload.revision) + 1;
+          const targetNoteId = serverNote?.id ?? noteOp.noteId;
+          await client.upsertNote(runId, targetNoteId, {
+            ...noteOp.payload,
+            body: mergedBody,
+            revision: nextRevision,
+          });
+          removePendingOp(entry.opId);
+          clearDraftIfAcknowledged(runId, noteOp.noteId, noteOp.payload.revision);
+          flushed += 1;
+          options?.onNoteConflict?.(entry, mergedBody, latest);
+          continue;
+        } catch (conflictErr) {
+          if (conflictErr instanceof MeetingApiError && conflictErr.isTransient) {
+            break;
+          }
+          if (conflictErr instanceof MeetingApiError && conflictErr.isPermanentRefusal) {
+            removePendingOp(entry.opId);
+            parkPendingOp(entry, conflictErr, client.serverNow().toISOString());
+            parked += 1;
+            continue;
+          }
+          throw conflictErr;
+        }
+      }
+      if (err instanceof MeetingApiError && err.isPermanentRefusal) {
+        removePendingOp(entry.opId);
+        parkPendingOp(entry, err, client.serverNow().toISOString());
+        parked += 1;
+        continue;
       }
       throw err;
     }
   }
 
-  return { flushed, remaining: listPendingOps(runId).length };
+  return { flushed, remaining: listPendingOps(runId).length, parked };
 }
 
 // ── TanStack Query Keys & Hooks ──────────────────────────────────────────────
@@ -1004,6 +1274,11 @@ export interface MeetingMutations {
     { readonly runId: string; readonly payload: FinishRunRequestDto }
   >;
   readonly createShareLink: UseMutationResult<
+    ShareLinkResponseDto,
+    MeetingApiError,
+    string
+  >;
+  readonly rotateShareLink: UseMutationResult<
     ShareLinkResponseDto,
     MeetingApiError,
     string
@@ -1128,6 +1403,10 @@ export function useMeetingMutations(
     mutationFn: (runId) => client.createShareLink(runId),
   });
 
+  const rotateShareLink = useMutation<ShareLinkResponseDto, MeetingApiError, string>({
+    mutationFn: (runId) => client.rotateShareLink(runId),
+  });
+
   const deleteRun = useMutation<undefined, MeetingApiError, string>({
     mutationFn: async (runId) => {
       await client.deleteRun(runId);
@@ -1150,6 +1429,7 @@ export function useMeetingMutations(
     updateRatings,
     finishRun,
     createShareLink,
+    rotateShareLink,
     deleteRun,
   };
 }

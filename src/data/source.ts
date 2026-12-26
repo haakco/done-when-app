@@ -22,11 +22,11 @@ import {
   type AppModelVersionCreateRequest,
 } from "@haakco/custd-sdk/browser";
 import type { DoneWhenItemsClient } from "./items-client";
-import { rememberShareToken } from "../lib/device";
-import { tokenFromPaste } from "../lib/links";
+import { rememberRecent, rememberShareToken } from "../lib/device";
+import { ownerPath, tokenFromPaste } from "../lib/links";
 import type { DashboardRow } from "../lib/exports";
 import { dashboardRow } from "./dashboard-export";
-import { itemKindOf, counterCreateRequest, modelCreateRequest, projectCreateRequest } from "./mappers";
+import { PLAN_ITEM_KIND, itemKindOf, counterCreateRequest, modelCreateRequest, projectCreateRequest } from "./mappers";
 import type {
   CounterDraft,
   CreatedItem,
@@ -123,8 +123,20 @@ export type DoneWhenData = {
 };
 
 export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (event: ModelEvent) => void): DoneWhenData {
-  const created = (kind: CreatedItem["kind"], result: { item: AppItemRead; ownerToken: string; shareToken: string }): CreatedItem => {
+  const created = (
+    kind: CreatedItem["kind"],
+    result: { item: AppItemRead; ownerToken: string; shareToken: string },
+    name: string,
+  ): CreatedItem => {
     rememberShareToken(result.item.item.itemUuid, result.shareToken);
+    rememberRecent({
+      itemUuid: result.item.item.itemUuid,
+      kind,
+      name,
+      role: "owner",
+      path: ownerPath(kind, result.ownerToken),
+      openedAt: new Date().toISOString(),
+    });
     return { kind, itemUuid: result.item.item.itemUuid, ownerToken: result.ownerToken, shareToken: result.shareToken };
   };
   const runForecast = async (owner: ItemAccess, forecast: ForecastSettings) => {
@@ -151,15 +163,36 @@ export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (eve
   return {
     async createCounter(draft, forecast) {
       const result = await items.createItem(counterCreateRequest(draft));
+      const createdItem = created("counter", result, draft.name);
       const rows = draft.history.length > 0 ? draft.history : [{ measuredAt: draft.startedAt, value: draft.startValue }];
-      const added = await addRows(result.ownerToken, rows);
-      if (added.accepted >= FORECAST_MIN_MEASUREMENTS) await runForecast(result.ownerToken, forecast);
+      let added: MeasurementsAdded;
+      try {
+        added = await addRows(result.ownerToken, rows);
+      } catch (error) {
+        throw new PartialCreateError(createdItem, "measurements", error);
+      }
+      if (added.accepted >= FORECAST_MIN_MEASUREMENTS) {
+        try {
+          await runForecast(result.ownerToken, forecast);
+        } catch (error) {
+          throw new PartialCreateError(createdItem, "forecast", error);
+        }
+      }
       // Rows a stopped batch never sent count as not accepted, so the page says to add them again.
-      return { ...created("counter", result), rejected: rows.length - added.accepted };
+      return { ...createdItem, rejected: rows.length - added.accepted };
     },
     async addMeasurements(owner, rows, forecast, totalAfter) {
       const added = await addRows(owner, rows);
-      if (added.accepted > 0 && totalAfter >= FORECAST_MIN_MEASUREMENTS) await runForecast(owner, forecast);
+      if (added.accepted > 0 && totalAfter >= FORECAST_MIN_MEASUREMENTS) {
+        try {
+          await runForecast(owner, forecast);
+        } catch (error) {
+          if (added.failure !== null) {
+            return added;
+          }
+          throw new ForecastAfterSaveError(added.accepted, error);
+        }
+      }
       return added;
     },
     async setForecast(owner, forecast) {
@@ -184,15 +217,20 @@ export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (eve
 
     async createProject(draft) {
       const result = await items.createItem(projectCreateRequest(draft));
+      const createdItem = created("project", result, draft.name);
       if (draft.definitionOfDone || draft.deliveryTarget) {
-        await items.updateSettings(result.ownerToken, {
-          project: {
-            ...(draft.definitionOfDone ? { definitionOfDone: draft.definitionOfDone } : {}),
-            ...(draft.deliveryTarget ? { deliveryTargetDate: draft.deliveryTarget } : {}),
-          },
-        });
+        try {
+          await items.updateSettings(result.ownerToken, {
+            project: {
+              ...(draft.definitionOfDone ? { definitionOfDone: draft.definitionOfDone } : {}),
+              ...(draft.deliveryTarget ? { deliveryTargetDate: draft.deliveryTarget } : {}),
+            },
+          });
+        } catch (error) {
+          throw new PartialCreateError(createdItem, "settings", error);
+        }
       }
-      return created("project", result);
+      return createdItem;
     },
     async addEstimate(owner, estimate) {
       await items.createEstimate(owner, { lowDate: estimate.low, highDate: estimate.high, ...(estimate.note ? { note: estimate.note } : {}) });
@@ -228,7 +266,7 @@ export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (eve
       trackModel?.(MODEL_EVENTS.shared);
     },
     async createModel(draft) {
-      const result = created("model", await items.createItem(modelCreateRequest(draft)));
+      const result = created("model", await items.createItem(modelCreateRequest(draft)), draft.name);
       trackModel?.(MODEL_EVENTS.created);
       return result;
     },
@@ -241,7 +279,8 @@ export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (eve
       return { projectUuid: read.data.measurementProject.projectUuid, token };
     },
     async copyModel(owner) {
-      const result = created("model", await items.copyModel(owner));
+      const copied = await items.copyModel(owner);
+      const result = created("model", copied, copied.item.uncertaintyModel?.name ?? "Model");
       trackModel?.(MODEL_EVENTS.created);
       return result;
     },
@@ -263,17 +302,23 @@ export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (eve
       return { item: read.data, token };
     },
     async createPlan(name) {
-      return created("plan", await items.createItem({ kind: APP_ITEM_KINDS.plan, name }));
+      const request = { kind: PLAN_ITEM_KIND, name } as unknown as Parameters<typeof items.createItem>[0];
+      return created("plan", await items.createItem(request), name);
     },
     updatePlan: (access, update) => items.updatePlan(access, update),
     planForecast: (access, item) => items.planForecast(access, item ? { item } : {}),
 
     async createDashboard(draft) {
       const result = await items.createItem({ kind: APP_ITEM_KINDS.linkCollection, idleExpirySeconds: draft.expiresAfterSeconds });
+      const createdItem = created("dashboard", result, "Dashboard");
       for (const pasted of draft.entryRefs) {
-        await items.addEntry(result.ownerToken, { token: pastedToken(pasted) });
+        try {
+          await items.addEntry(result.ownerToken, { token: pastedToken(pasted) });
+        } catch (error) {
+          throw new PartialCreateError(createdItem, "entries", error);
+        }
       }
-      return created("dashboard", result);
+      return createdItem;
     },
     async dashboardRows(access, entries) {
       const rows: DashboardRow[] = [];
@@ -324,7 +369,7 @@ export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (eve
 }
 
 function myItemKind(kind: string): MyItem["kind"] {
-  if (kind === APP_ITEM_KINDS.plan) return "plan";
+  if (kind === PLAN_ITEM_KIND) return "plan";
   if (kind === APP_ITEM_KINDS.linkCollection) return "dashboard";
   if (kind === APP_ITEM_KINDS.uncertaintyModel) return "model";
   return "item";
@@ -334,6 +379,34 @@ export class PastedLinkError extends Error {
   constructor(message = "That is not a Done When link. Paste a share link, an owner link or a token.") {
     super(message);
     this.name = "PastedLinkError";
+  }
+}
+
+export type PartialCreateStep = "measurements" | "forecast" | "settings" | "entries";
+
+export class PartialCreateError extends Error {
+  readonly created: CreatedItem;
+  readonly step: PartialCreateStep;
+  override readonly cause: unknown;
+
+  constructor(created: CreatedItem, step: PartialCreateStep, cause: unknown) {
+    super(`Created ${created.kind}, but ${step} failed`);
+    this.name = "PartialCreateError";
+    this.created = created;
+    this.step = step;
+    this.cause = cause;
+  }
+}
+
+export class ForecastAfterSaveError extends Error {
+  readonly savedCount: number;
+  override readonly cause: unknown;
+
+  constructor(savedCount: number, cause: unknown) {
+    super(`Saved ${savedCount === 1 ? "measurement" : `${savedCount} measurements`}, forecast failed`);
+    this.name = "ForecastAfterSaveError";
+    this.savedCount = savedCount;
+    this.cause = cause;
   }
 }
 
@@ -370,6 +443,14 @@ const PLAIN_ERRORS: Record<string, string> = {
 /** Plain words for a failed call, saying what to do next. Never shows a token. */
 export function explainError(error: unknown): string {
   if (error instanceof PastedLinkError) return error.message;
+  if (error instanceof PartialCreateError) {
+    return `Created your ${error.created.kind} (owner link saved), but initial ${error.step} failed: ${explainError(error.cause)}`;
+  }
+  if (error instanceof ForecastAfterSaveError) {
+    const saved =
+      error.savedCount === 1 ? "Saved measurement" : `Saved ${error.savedCount} measurements`;
+    return `${saved}, forecast failed: ${explainError(error.cause)}`;
+  }
   if (error instanceof AppItemError) {
     const known = PLAIN_ERRORS[error.code];
     if (known) return known;

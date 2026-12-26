@@ -10,7 +10,11 @@ import { MeetingSummaryPage } from "../../pages/MeetingSummaryPage";
 import {
   createDesktopBridge,
   createTauriFetch,
+  evaluateActionWithStore,
   isTauriDesktop,
+  parseActionRuleStoreWire,
+  parseActionSpecWire,
+  parseOverlaySettingsWire,
   type ActionRuleStore,
   type ActionsInventory,
   type DesktopApiResponse,
@@ -183,6 +187,154 @@ describe("desktop bridge", () => {
       },
     ]);
   });
+
+  it("passes explicit confirmation flags for runAction and setAllowEverything and wires local SQLite commands", async () => {
+    const calls: { cmd: string; args: Record<string, unknown> | undefined }[] =
+      [];
+    const transport: DesktopTransport = {
+      invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        calls.push({ cmd, args });
+        if (cmd === "desktop_local_library") {
+          return Promise.resolve({
+            types: [],
+            runs: [],
+            latestRunId: null,
+            pendingOutboxCount: 0,
+          }) as Promise<T>;
+        }
+        if (cmd === "desktop_local_run") {
+          return Promise.resolve(null) as Promise<T>;
+        }
+        if (cmd === "desktop_sync_now") {
+          return Promise.resolve({
+            flushed: 1,
+            remaining: 0,
+            online: true,
+            lastError: null,
+            latestRunId: "run-1",
+          }) as Promise<T>;
+        }
+        if (cmd === "set_allow_everything") {
+          return Promise.resolve(SAMPLE_STORE) as Promise<T>;
+        }
+        return Promise.resolve({
+          exitCode: 0,
+          stdout: "",
+          stderr: "",
+          success: true,
+        }) as Promise<T>;
+      },
+    };
+
+    const bridge = createDesktopBridge(transport);
+    await bridge.runAction(
+      { kind: "command", program: "git", args: ["status"] },
+      true,
+    );
+    await bridge.runAction(
+      { kind: "command", program: "git", args: ["status"] },
+      true,
+      false,
+    );
+    await bridge.setAllowEverything(true);
+    await bridge.setAllowEverything(true, false);
+    const localLib = await bridge.getLocalLibrary();
+    const localRun = await bridge.getLocalRun("run-1");
+    const syncReport = await bridge.syncLocalNow("run-1");
+
+    expect(localLib.pendingOutboxCount).toBe(0);
+    expect(localRun).toBeNull();
+    expect(syncReport.flushed).toBe(1);
+    expect(calls).toEqual([
+      {
+        cmd: "run_action",
+        args: {
+          spec: { kind: "command", program: "git", args: ["status"] },
+          allowOnce: true,
+          confirmed: true,
+        },
+      },
+      {
+        cmd: "run_action",
+        args: {
+          spec: { kind: "command", program: "git", args: ["status"] },
+          allowOnce: true,
+          confirmed: false,
+        },
+      },
+      {
+        cmd: "set_allow_everything",
+        args: { enabled: true, confirmed: true },
+      },
+      {
+        cmd: "set_allow_everything",
+        args: { enabled: true, confirmed: false },
+      },
+      {
+        cmd: "desktop_local_library",
+        args: undefined,
+      },
+      {
+        cmd: "desktop_local_run",
+        args: { runId: "run-1" },
+      },
+      {
+        cmd: "desktop_sync_now",
+        args: { runId: "run-1" },
+      },
+    ]);
+  });
+
+  it("matches Rust camelCase wire contract and rejects unknown/snake_case fields fail-closed", () => {
+    const storeWire =
+      '{"allowEverything":false,"rules":[{"id":"rule-allow-git","effect":"allow","pattern":{"kind":"command","program":"git","argPatterns":["*"]}},{"id":"rule-deny-push","effect":"deny","pattern":{"kind":"command","program":"git","argPatterns":["push","*"]}},{"id":"rule-shortcut","effect":"allow","pattern":{"kind":"shortcut","pattern":"Weekly *"}}]}';
+    const parsedStore = parseActionRuleStoreWire(JSON.parse(storeWire));
+    expect(JSON.stringify(parsedStore)).toBe(storeWire);
+
+    const pushSpec = parseActionSpecWire(
+      JSON.parse('{"kind":"command","program":"git","args":["push","--force"]}'),
+    );
+    const statusSpec = parseActionSpecWire(
+      JSON.parse('{"kind":"command","program":"git","args":["status"]}'),
+    );
+    expect(evaluateActionWithStore(pushSpec, parsedStore)).toBe("blocked");
+    expect(evaluateActionWithStore(statusSpec, parsedStore)).toBe(
+      "allowedByRule",
+    );
+
+    const overlayWire =
+      '{"backgroundColor":"#1a2b3c","opacity":70,"alwaysOnTop":true,"clickThrough":false}';
+    const parsedOverlay = parseOverlaySettingsWire(JSON.parse(overlayWire));
+    expect(JSON.stringify(parsedOverlay)).toBe(overlayWire);
+
+    // Reject snake_case & unknown fields fail-closed.
+    expect(() =>
+      parseActionRuleStoreWire(
+        JSON.parse(
+          '{"allowEverything":false,"rules":[{"id":"r1","effect":"deny","pattern":{"kind":"command","program":"git","arg_patterns":["push","*"]}}]}',
+        ),
+      ),
+    ).toThrow(/unknown field/i);
+    expect(() =>
+      parseActionRuleStoreWire(
+        JSON.parse('{"allow_everything":true,"rules":[]}'),
+      ),
+    ).toThrow(/unknown field/i);
+    expect(() =>
+      parseActionSpecWire(
+        JSON.parse(
+          '{"kind":"command","program":"git","args":["status"],"shell":true}',
+        ),
+      ),
+    ).toThrow(/unknown field/i);
+    expect(() =>
+      parseOverlaySettingsWire(
+        JSON.parse(
+          '{"background_color":"#0d1117","opacity":100,"alwaysOnTop":false,"clickThrough":false}',
+        ),
+      ),
+    ).toThrow(/unknown field/i);
+  });
 });
 
 describe("OverlaySettingsPanel", () => {
@@ -228,6 +380,12 @@ describe("OverlaySettingsPanel", () => {
       screen.getByRole("button", { name: "Reset to Meeting HUD" }),
     );
     expect(onReset).toHaveBeenCalledTimes(1);
+
+    expect(
+      screen.getByText(
+        /Press Ctrl\+Shift\+K \/ Cmd\+Shift\+K or use the app menu to exit click-through/i,
+      ),
+    ).toBeTruthy();
   });
 
   it("disables unsupported controls with visible reasons on Wayland", () => {

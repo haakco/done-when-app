@@ -307,5 +307,133 @@ fn workspace_import_preserves_ids_prefers_yaml_and_is_idempotent() {
     assert_eq!(rerun.events_imported, 0);
     assert_eq!(rerun.notes_imported, 0);
     assert_eq!(rerun.ratings_imported, 0);
+    assert!(rerun.failed_types.is_empty());
+    assert!(rerun.failed_runs.is_empty());
+    assert_eq!(server.write_requests(), 0);
+}
+
+#[test]
+fn workspace_import_reports_failures_continues_and_resumes_half_finished_runs() {
+    let dir = TempDir::new("import-resumable");
+    let meetings = dir.path().join("meetings");
+    fs::create_dir_all(&meetings).expect("create meetings dir");
+    fs::write(meetings.join("standup.yaml"), STANDUP_YAML).expect("write valid standup.yaml");
+    fs::write(meetings.join("broken.yaml"), ":::not valid yaml[[[").expect("write broken.yaml");
+
+    let db_path = dir.path().join("meeting-hud.db");
+    let conn = Connection::open(&db_path).expect("create legacy db");
+    conn.execute_batch(LEGACY_SCHEMA_SQL)
+        .expect("apply legacy schema");
+
+    let snap_hash = "snap-hash-resumable";
+    conn.execute(
+        "INSERT INTO template_snapshots (hash, template_id, content) VALUES (?1, ?2, ?3)",
+        params![snap_hash, "standup", STANDUP_YAML],
+    )
+    .expect("insert snapshot");
+
+    // Run 1 will fail midway (on note upsert) -> half-finished on server.
+    // Run 2 is valid and should still import on pass 1!
+    // Run 3 has a missing template snapshot -> reported in failed_runs without blocking Run 2.
+    conn.execute(
+        "INSERT INTO meeting_runs (id, template_id, template_hash, started_at, duration_minutes, active_path, completed_at)
+         VALUES ('run-half', 'standup', ?1, '2026-12-19T14:00:00.000Z', 20, 'updates/section', '2026-12-19T14:15:00.000Z')",
+        params![snap_hash],
+    )
+    .expect("insert run-half");
+    conn.execute(
+        "INSERT INTO timing_events (id, run_id, path, event_type, timestamp)
+         VALUES ('rh-ev-1', 'run-half', 'updates/section', 'activated', '2026-12-19T14:00:00.000Z')",
+        [],
+    )
+    .expect("insert rh-ev-1");
+    conn.execute(
+        "INSERT INTO run_notes (id, run_id, path, kind, body)
+         VALUES ('rh-note-1', 'run-half', 'updates/alex', 'item', 'Must survive resume')",
+        [],
+    )
+    .expect("insert rh-note-1");
+
+    conn.execute(
+        "INSERT INTO meeting_runs (id, template_id, template_hash, started_at, duration_minutes, active_path, completed_at)
+         VALUES ('run-missing-tpl', 'missing', 'no-such-hash', '2026-12-19T15:00:00.000Z', 20, 'updates/section', NULL)",
+        [],
+    )
+    .expect("insert run-missing-tpl");
+
+    conn.execute(
+        "INSERT INTO meeting_runs (id, template_id, template_hash, started_at, duration_minutes, active_path, completed_at)
+         VALUES ('run-good', 'standup', ?1, '2026-12-19T16:00:00.000Z', 20, 'updates/section', '2026-12-19T16:10:00.000Z')",
+        params![snap_hash],
+    )
+    .expect("insert run-good");
+    conn.execute(
+        "INSERT INTO timing_events (id, run_id, path, event_type, timestamp)
+         VALUES ('rg-ev-1', 'run-good', 'updates/section', 'activated', '2026-12-19T16:00:00.000Z')",
+        [],
+    )
+    .expect("insert rg-ev-1");
+    drop(conn);
+
+    let server = MockServer::start();
+    // Simulate failure halfway through `run-half` (after create_run succeeds, note upsert fails).
+    server.fail_route(
+        "PUT",
+        "/api/v1/meeting-runs/run-half/notes/rh-note-1",
+        500,
+        "transient",
+        "boom on note",
+    );
+    let api = MeetingApiClient::new(
+        server.base_url(),
+        None,
+        Some("owner-token-import-123456".into()),
+    );
+
+    let pass1 = import_workspace(dir.path(), &api, UTC).expect("pass 1 completes with report");
+    assert_eq!(pass1.types_imported, 1, "valid standup.yaml must import");
+    assert_eq!(pass1.failed_types.len(), 1);
+    assert_eq!(pass1.failed_types[0].item, "broken.yaml");
+
+    assert_eq!(pass1.failed_runs.len(), 2);
+    let failed_run_ids: Vec<&str> = pass1.failed_runs.iter().map(|f| f.item.as_str()).collect();
+    assert!(failed_run_ids.contains(&"run-half"));
+    assert!(failed_run_ids.contains(&"run-missing-tpl"));
+
+    // Valid run-good was imported despite earlier failures!
+    let good_snap = api.get_run("run-good", None).expect("run-good imported");
+    assert!(good_snap.run.completed_at.is_some());
+
+    // run-half exists on server but is half-finished (missing note + completed_at).
+    let half_before = api.get_run("run-half", None).expect("run-half created");
+    assert!(half_before.notes.is_empty());
+    assert!(half_before.run.completed_at.is_none());
+
+    // Fix broken.yaml, clear transient server failure, and add missing template so re-run completes cleanly!
+    fs::write(meetings.join("broken.yaml"), RETRO_YML).expect("fix broken.yaml");
+    fs::write(meetings.join("missing.yaml"), RETRO_YML).expect("add missing.yaml");
+    server.clear_fail_route("PUT", "/api/v1/meeting-runs/run-half/notes/rh-note-1");
+
+    let pass2 = import_workspace(dir.path(), &api, UTC).expect("pass 2 resumes cleanly");
+    assert!(pass2.failed_types.is_empty(), "{:?}", pass2.failed_types);
+    assert!(pass2.failed_runs.is_empty(), "{:?}", pass2.failed_runs);
+    assert_eq!(pass2.types_imported, 2);
+    assert_eq!(pass2.types_skipped, 1);
+    assert_eq!(pass2.notes_imported, 1);
+
+    let half_after = api.get_run("run-half", None).expect("run-half completed");
+    assert_eq!(half_after.notes.len(), 1);
+    assert_eq!(half_after.notes[0].body, "Must survive resume");
+    assert!(half_after.run.completed_at.is_some());
+    assert!(api.get_run("run-missing-tpl", None).is_ok());
+
+    // Third pass must be a pure idempotent no-op with zero writes.
+    server.reset_write_requests();
+    let pass3 = import_workspace(dir.path(), &api, UTC).expect("pass 3 no-op");
+    assert_eq!(pass3.types_imported, 0);
+    assert_eq!(pass3.runs_imported, 0);
+    assert_eq!(pass3.runs_skipped, 3);
+    assert!(pass3.failed_types.is_empty());
+    assert!(pass3.failed_runs.is_empty());
     assert_eq!(server.write_requests(), 0);
 }

@@ -44,15 +44,18 @@ const (
 
 // Warning codes matching Custd's measurement warning catalogue.
 const (
-	WarningSparseData       = "sparse_data"
-	WarningNoFalseETA       = "no_false_eta"
-	WarningNonPositiveTrend = "non_positive_trend"
+	WarningSparseData            = "sparse_data"
+	WarningNoFalseETA            = "no_false_eta"
+	WarningNonPositiveTrend      = "non_positive_trend"
+	WarningObservationsTruncated = "observations_truncated"
 )
 
 const (
 	// MinObservations is the minimum number of measurements required before
 	// computing a completion interval.
 	MinObservations = 3
+	// MaxObservations caps per-run observation inputs to keep memory and CPU bounded.
+	MaxObservations = 10000
 	// DefaultSimulations is used when Simulations is zero.
 	DefaultSimulations = 2000
 	// MaxSimulations bounds per-run simulation count.
@@ -205,6 +208,7 @@ type normalizedInput struct {
 	forecastFrom   *time.Time
 	deliveryTarget *time.Time
 	observations   []Observation
+	truncated      bool
 	targetValue    float64
 	seed           int64
 	simulations    int
@@ -258,7 +262,7 @@ func normalizeInput(input ProjectInput) (normalizedInput, error) {
 	if isInvalidFloat(input.Target.Value) {
 		return normalizedInput{}, fmt.Errorf("%w: target value", ErrNonFiniteValue)
 	}
-	obs, err := filterAndSortObservations(input.Observations, input.ForecastFrom)
+	obs, truncated, err := filterAndSortObservations(input.Observations, input.ForecastFrom)
 	if err != nil {
 		return normalizedInput{}, err
 	}
@@ -273,6 +277,7 @@ func normalizeInput(input ProjectInput) (normalizedInput, error) {
 		forecastFrom:   input.ForecastFrom,
 		deliveryTarget: input.DeliveryTarget,
 		observations:   obs,
+		truncated:      truncated,
 		targetValue:    input.Target.Value,
 		seed:           input.Seed,
 		simulations:    sims,
@@ -308,11 +313,11 @@ func resolveDirection(dir, kind string, obs []Observation, target float64) (stri
 	return DirectionIncrease, nil
 }
 
-func filterAndSortObservations(raw []Observation, from *time.Time) ([]Observation, error) {
-	obs := make([]Observation, 0, len(raw))
+func filterAndSortObservations(raw []Observation, from *time.Time) ([]Observation, bool, error) {
+	obs := make([]Observation, 0, min(len(raw), MaxObservations))
 	for _, point := range raw {
 		if isInvalidFloat(point.Value) {
-			return nil, fmt.Errorf("%w: observation value", ErrNonFiniteValue)
+			return nil, false, fmt.Errorf("%w: observation value", ErrNonFiniteValue)
 		}
 		if from != nil && point.ObservedAt.Before(*from) {
 			continue
@@ -322,7 +327,12 @@ func filterAndSortObservations(raw []Observation, from *time.Time) ([]Observatio
 	slices.SortStableFunc(obs, func(a, b Observation) int {
 		return a.ObservedAt.Compare(b.ObservedAt)
 	})
-	return obs, nil
+	truncated := false
+	if len(obs) > MaxObservations {
+		obs = obs[len(obs)-MaxObservations:]
+		truncated = true
+	}
+	return obs, truncated, nil
 }
 
 func baseResult(norm normalizedInput) RunResult {
@@ -333,7 +343,7 @@ func baseResult(norm normalizedInput) RunResult {
 		generatedAt = latest.ObservedAt
 		remaining = computeRemainingWork(latest.Value, norm.targetValue, norm.direction)
 	}
-	return RunResult{
+	res := RunResult{
 		Method:        norm.method,
 		Kind:          norm.kind,
 		GeneratedAt:   generatedAt,
@@ -341,6 +351,13 @@ func baseResult(norm normalizedInput) RunResult {
 		InputCount:    len(norm.observations),
 		RemainingWork: remaining,
 	}
+	if norm.truncated {
+		res.Warnings = append(res.Warnings, Warning{
+			Code:    WarningObservationsTruncated,
+			Message: fmt.Sprintf("only the newest %d observations were used", MaxObservations),
+		})
+	}
+	return res
 }
 
 func computeRemainingWork(current, target float64, direction string) float64 {

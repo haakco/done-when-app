@@ -44,7 +44,15 @@ func (s *Store) AppendEvents(ctx context.Context, owner model.Owner, runID strin
 		return nil, 0, err
 	}
 	if wroteAny {
-		changeSeq, err = bumpRunChangeSeq(ctx, tx, owner, runID, now)
+		activePath, hasEvents, err := deriveActivePath(ctx, tx, runID)
+		if err != nil {
+			return nil, 0, err
+		}
+		if hasEvents {
+			changeSeq, err = bumpRunChangeSeqAndActivePath(ctx, tx, owner, runID, activePath, now)
+		} else {
+			changeSeq, err = bumpRunChangeSeq(ctx, tx, owner, runID, now)
+		}
 		if err != nil {
 			return nil, 0, err
 		}
@@ -127,7 +135,7 @@ func insertBatchEvents(
 			Timestamp: item.Timestamp,
 			CreatedAt: now,
 		}
-		_, err := tx.Exec(ctx, `
+		tag, err := tx.Exec(ctx, `
 			INSERT INTO meeting_timing_events (id, run_id, seq, path, event_type, timestamp, created_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)
 			ON CONFLICT (id) DO NOTHING`,
@@ -136,11 +144,38 @@ func insertBatchEvents(
 		if err != nil {
 			return nil, false, fmt.Errorf("store: insert timing event: %w", err)
 		}
+		if tag.RowsAffected() == 0 {
+			nextSeq--
+			prev, err := loadEventByID(ctx, tx, ev.ID)
+			if err != nil {
+				return nil, false, err
+			}
+			if prev.RunID != runID {
+				return nil, false, fmt.Errorf("%w: event id belongs to another run", model.ErrConflict)
+			}
+			existing[prev.ID] = prev
+			out = append(out, prev)
+			continue
+		}
 		existing[ev.ID] = ev
 		out = append(out, ev)
 		wroteAny = true
 	}
 	return out, wroteAny, nil
+}
+
+func loadEventByID(ctx context.Context, tx pgx.Tx, id string) (model.TimingEvent, error) {
+	var ev model.TimingEvent
+	err := tx.QueryRow(ctx, `
+		SELECT id, run_id, seq, path, event_type, timestamp, created_at
+		FROM meeting_timing_events
+		WHERE id = $1`,
+		id,
+	).Scan(&ev.ID, &ev.RunID, &ev.Seq, &ev.Path, &ev.EventType, &ev.Timestamp, &ev.CreatedAt)
+	if err != nil {
+		return model.TimingEvent{}, fmt.Errorf("store: load conflicting event: %w", err)
+	}
+	return ev, nil
 }
 
 // UpsertNote saves a note only when params.Revision strictly exceeds the stored revision.
@@ -176,9 +211,9 @@ func upsertNoteTx(ctx context.Context, tx pgx.Tx, params service.UpsertNoteParam
 	err := tx.QueryRow(ctx, `
 		SELECT id, run_id, path, kind, body, revision, created_at, updated_at
 		FROM meeting_run_notes
-		WHERE id = $1
+		WHERE run_id = $1 AND id = $2
 		FOR UPDATE`,
-		params.ID,
+		params.RunID, params.ID,
 	).Scan(&existing.ID, &existing.RunID, &existing.Path, &existing.Kind, &existing.Body, &existing.Revision, &existing.CreatedAt, &existing.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return insertNoteTx(ctx, tx, params)
@@ -186,19 +221,16 @@ func upsertNoteTx(ctx context.Context, tx pgx.Tx, params service.UpsertNoteParam
 	if err != nil {
 		return model.RunNote{}, false, fmt.Errorf("store: lock note: %w", err)
 	}
-	if existing.RunID != params.RunID {
-		return model.RunNote{}, false, fmt.Errorf("%w: note id belongs to another run", model.ErrConflict)
-	}
 	if params.Revision <= existing.Revision {
 		return existing, false, nil
 	}
 	var updated model.RunNote
 	err = tx.QueryRow(ctx, `
 		UPDATE meeting_run_notes
-		SET path = $2, kind = $3, body = $4, revision = $5, updated_at = $6
-		WHERE id = $1
+		SET path = $3, kind = $4, body = $5, revision = $6, updated_at = $7
+		WHERE run_id = $1 AND id = $2
 		RETURNING id, run_id, path, kind, body, revision, created_at, updated_at`,
-		params.ID, params.Path, params.Kind, params.Body, params.Revision, params.Now,
+		params.RunID, params.ID, params.Path, params.Kind, params.Body, params.Revision, params.Now,
 	).Scan(&updated.ID, &updated.RunID, &updated.Path, &updated.Kind, &updated.Body, &updated.Revision, &updated.CreatedAt, &updated.UpdatedAt)
 	if err != nil {
 		return model.RunNote{}, false, fmt.Errorf("store: update note: %w", err)
@@ -211,6 +243,14 @@ func insertNoteTx(ctx context.Context, tx pgx.Tx, params service.UpsertNoteParam
 	err := tx.QueryRow(ctx, `
 		INSERT INTO meeting_run_notes (id, run_id, path, kind, body, revision, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (run_id, id)
+		DO UPDATE SET
+			path = EXCLUDED.path,
+			kind = EXCLUDED.kind,
+			body = EXCLUDED.body,
+			revision = EXCLUDED.revision,
+			updated_at = EXCLUDED.updated_at
+		WHERE EXCLUDED.revision > meeting_run_notes.revision
 		RETURNING id, run_id, path, kind, body, revision, created_at, updated_at`,
 		params.ID, params.RunID, params.Path, params.Kind, params.Body, params.Revision, params.Now, params.Now,
 	).Scan(&note.ID, &note.RunID, &note.Path, &note.Kind, &note.Body, &note.Revision, &note.CreatedAt, &note.UpdatedAt)
@@ -366,6 +406,48 @@ func bumpRunChangeSeq(ctx context.Context, tx pgx.Tx, owner model.Owner, runID s
 		return 0, fmt.Errorf("store: bump change_seq: %w", err)
 	}
 	return changeSeq, nil
+}
+
+func bumpRunChangeSeqAndActivePath(ctx context.Context, tx pgx.Tx, owner model.Owner, runID string, activePath *string, now time.Time) (int64, error) {
+	var changeSeq int64
+	err := tx.QueryRow(ctx, `
+		UPDATE meeting_runs
+		SET active_path = $4, change_seq = change_seq + 1, updated_at = $5
+		WHERE id = $1 AND owner_kind = $2 AND owner_id = $3
+		RETURNING change_seq`,
+		runID, owner.Kind, owner.ID, activePath, now,
+	).Scan(&changeSeq)
+	if err != nil {
+		return 0, fmt.Errorf("store: bump change_seq and active_path: %w", err)
+	}
+	return changeSeq, nil
+}
+
+func deriveActivePath(ctx context.Context, q querier, runID string) (*string, bool, error) {
+	rows, err := q.Query(ctx, `
+		SELECT path, event_type
+		FROM meeting_timing_events
+		WHERE run_id = $1
+		ORDER BY seq ASC`,
+		runID,
+	)
+	if err != nil {
+		return nil, false, fmt.Errorf("store: load events for active path: %w", err)
+	}
+	defer rows.Close()
+
+	var events []model.TimingEvent
+	for rows.Next() {
+		var ev model.TimingEvent
+		if err := rows.Scan(&ev.Path, &ev.EventType); err != nil {
+			return nil, false, fmt.Errorf("store: scan event for active path: %w", err)
+		}
+		events = append(events, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("store: iterate events for active path: %w", err)
+	}
+	return model.DeriveActivePath(events), len(events) > 0, nil
 }
 
 func loadEvents(ctx context.Context, q querier, runID string, sinceSeq int64) ([]model.TimingEvent, error) {

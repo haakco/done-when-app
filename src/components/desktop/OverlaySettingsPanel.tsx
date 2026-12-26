@@ -170,6 +170,10 @@ export function OverlaySettingsPanel({
           />
           <span>Click-through empty area</span>
         </label>
+        <p className="desktop-muted" data-testid="click-through-escape-hint">
+          Press Ctrl+Shift+K / Cmd+Shift+K or use the app menu to exit
+          click-through.
+        </p>
         {!capabilities.clickThroughSupported &&
         capabilities.clickThroughReason ? (
           <p className="desktop-reason">{capabilities.clickThroughReason}</p>

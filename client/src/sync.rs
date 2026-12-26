@@ -1,5 +1,7 @@
 //! Local-first sync engine combining `LocalStore` and `MeetingApiClient` with a FIFO outbox.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,8 +17,8 @@ use crate::error::{ClientError, ClientResult};
 use crate::local_store::{
     LocalRunSnapshot, LocalStore, OutboxOp, OutboxOpKind, delete_rating_conn, delete_run_conn,
     enqueue_op_conn, get_note_revision_conn, get_roll_call_conn, get_run_conn,
-    mark_meeting_type_deleted_conn, set_latest_run_id_conn, upsert_event_conn,
-    upsert_meeting_type_conn, upsert_note_if_newer_conn, upsert_rating_conn,
+    mark_meeting_type_deleted_conn, set_last_pulled_seq_conn, set_latest_run_id_conn,
+    upsert_event_conn, upsert_meeting_type_conn, upsert_note_if_newer_conn, upsert_rating_conn,
     upsert_roll_call_if_newer_conn, upsert_run_conn,
 };
 
@@ -25,6 +27,7 @@ use crate::local_store::{
 pub struct FlushReport {
     pub flushed: usize,
     pub remaining: usize,
+    pub parked: usize,
     pub online: bool,
     pub last_error: Option<String>,
 }
@@ -433,24 +436,41 @@ impl SyncClient {
         Ok(())
     }
 
-    /// Replay queued operations in strict FIFO `seq ASC` order.
-    /// Stops immediately on network failure so dependent operations never overtake each other.
+    /// Replay queued operations in FIFO `seq ASC` order.
+    /// Permanent 4xx refusals park the failing operation (blocking later ops for the same run)
+    /// while continuing to flush other runs. Transient/network/auth errors stop immediately.
     pub fn flush_outbox(&mut self) -> ClientResult<FlushReport> {
         let ops = self.store.list_outbox_ops()?;
+        let mut blocked_runs: HashSet<String> = self.store.parked_run_ids()?.into_iter().collect();
         let mut flushed = 0usize;
+        let mut last_error: Option<String> = None;
+
         for op in ops {
+            if let Some(run_id) = op.run_id.as_deref()
+                && blocked_runs.contains(run_id)
+            {
+                continue;
+            }
             match self.replay_op(&op) {
                 Ok(()) => {
                     self.store.remove_outbox_op(op.seq)?;
                     flushed += 1;
                 }
+                Err(err) if is_permanent_refusal(&err) => {
+                    let msg = err.to_string();
+                    self.store.park_outbox_op(op.seq, &msg)?;
+                    if let Some(run_id) = op.run_id {
+                        blocked_runs.insert(run_id);
+                    }
+                    last_error = Some(msg);
+                }
                 Err(err) => {
                     let msg = err.to_string();
                     self.store.record_outbox_failure(op.seq, &msg)?;
-                    let remaining = self.store.pending_outbox_count()?;
                     return Ok(FlushReport {
                         flushed,
-                        remaining,
+                        remaining: self.store.pending_outbox_count()?,
+                        parked: self.store.parked_outbox_count()?,
                         online: !err.is_network(),
                         last_error: Some(msg),
                     });
@@ -460,9 +480,27 @@ impl SyncClient {
         Ok(FlushReport {
             flushed,
             remaining: self.store.pending_outbox_count()?,
+            parked: self.store.parked_outbox_count()?,
             online: true,
-            last_error: None,
+            last_error,
         })
+    }
+
+    pub fn list_parked_ops(&self) -> ClientResult<Vec<OutboxOp>> {
+        self.store.list_parked_ops()
+    }
+
+    pub fn parked_outbox_count(&self) -> ClientResult<usize> {
+        self.store.parked_outbox_count()
+    }
+
+    pub fn retry_parked_op(&mut self, id: i64) -> ClientResult<FlushReport> {
+        self.store.retry_parked_op(id)?;
+        self.flush_outbox()
+    }
+
+    pub fn discard_parked_op(&mut self, id: i64) -> ClientResult<()> {
+        self.store.discard_parked_op(id)
     }
 
     fn replay_op(&mut self, op: &OutboxOp) -> ClientResult<()> {
@@ -492,7 +530,7 @@ impl SyncClient {
                     }
                     Err(ClientError::Conflict(_)) => {
                         let snap = self.api.get_run(&req.id, Some(0))?;
-                        self.apply_snapshot(&snap)?;
+                        self.apply_snapshot(&snap, None)?;
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -588,18 +626,25 @@ impl SyncClient {
         Ok(view)
     }
 
-    /// Fetch a run snapshot incrementally using `sinceSeq` when synced events exist locally.
+    /// Fetch a run snapshot incrementally using the server-confirmed `last_pulled_seq`.
     pub fn pull_run(&mut self, run_id: &str) -> ClientResult<LocalRunSnapshot> {
-        let max_seq = self.store.max_event_seq(run_id)?;
-        let since_seq = (max_seq > 0).then_some(max_seq);
+        let last_pulled = self.store.last_pulled_seq(run_id)?;
+        let since_seq = (last_pulled > 0).then_some(last_pulled);
         let snap = self.api.get_run(run_id, since_seq)?;
-        self.apply_snapshot(&snap)?;
+        let pulled_max = snap
+            .events
+            .iter()
+            .map(|e| e.seq)
+            .max()
+            .unwrap_or(last_pulled)
+            .max(last_pulled);
+        self.apply_snapshot(&snap, Some(pulled_max))?;
         self.store
             .load_run(run_id)?
             .ok_or_else(|| ClientError::NotFound(format!("run {run_id} missing after pull")))
     }
 
-    fn apply_snapshot(&mut self, snap: &RunSnapshot) -> ClientResult<()> {
+    fn apply_snapshot(&mut self, snap: &RunSnapshot, pulled_seq: Option<i64>) -> ClientResult<()> {
         let run_id = &snap.run.id;
         let has_pending_ratings = self
             .store
@@ -620,6 +665,11 @@ impl SyncClient {
             }
             if let Some(rc) = &snap.roll_call {
                 upsert_roll_call_if_newer_conn(tx, rc)?;
+            }
+            if let Some(seq) = pulled_seq
+                && seq > 0
+            {
+                set_last_pulled_seq_conn(tx, run_id, seq)?;
             }
             Ok(())
         })?;
@@ -647,6 +697,13 @@ impl SyncClient {
 
     pub fn list_local_runs(&self) -> ClientResult<Vec<MeetingRun>> {
         self.store.list_runs()
+    }
+}
+
+fn is_permanent_refusal(err: &ClientError) -> bool {
+    match err.http_status() {
+        Some(status @ 400..=499) => !matches!(status, 401 | 408 | 429),
+        _ => false,
     }
 }
 

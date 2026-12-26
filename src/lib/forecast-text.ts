@@ -72,7 +72,7 @@ function unitText(unit: string): string {
 
 /** A model's first output as one line, e.g. "total: about 22.5 (90%: 15 – 30)". */
 export function modelHeadline(output: string | undefined, run: AppModelRun | null): string {
-  const summary = output ? run?.quantities?.find((result) => result.name === output)?.summary : undefined;
+  const summary = output ? run?.quantities.find((result) => result.name === output)?.summary : undefined;
   if (!summary || !output) return "No results yet";
   const number = (value: number) => value.toLocaleString("en", { maximumSignificantDigits: 3 });
   return `${output}: about ${number(summary.percentiles.p50)} (90%: ${number(summary.percentiles.p5)} – ${number(summary.percentiles.p95)})`;

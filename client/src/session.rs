@@ -1,8 +1,7 @@
 //! Host discovery, native sign-in session, and share-card fetching via `custd-sdk`.
 
-use std::cell::OnceCell;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use custd_sdk::{
@@ -25,7 +24,7 @@ pub struct ClientSession {
     token_store: Arc<dyn TokenStore>,
     api_base_url: Option<String>,
     owner_token: Option<String>,
-    discovery: OnceCell<HostedAppDiscovery>,
+    discovery: OnceLock<HostedAppDiscovery>,
 }
 
 impl fmt::Debug for ClientSession {
@@ -50,7 +49,7 @@ impl ClientSession {
             token_store,
             api_base_url: None,
             owner_token: None,
-            discovery: OnceCell::new(),
+            discovery: OnceLock::new(),
         }
     }
 
@@ -112,6 +111,18 @@ impl ClientSession {
         };
         let session = NativeSignIn::from_native(native, Arc::clone(&self.token_store));
         Ok(session.access_token().ok())
+    }
+
+    /// Current access token for sync operations, classifying transport-level discovery failures
+    /// as `ClientError::Network` so offline-first callers can fall back to local cache.
+    pub fn access_token_for_sync(&self) -> ClientResult<Option<String>> {
+        match self.access_token() {
+            Ok(token) => Ok(token),
+            Err(ClientError::Sdk(custd_sdk::Error::Transport(msg))) => {
+                Err(ClientError::Network(msg))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Whether a live signed-in session is available for this host.

@@ -59,13 +59,26 @@ type FinishRunParams struct {
 // LibraryData holds raw owner-scoped records used to assemble LibraryView.
 type LibraryData struct {
 	LatestRunID *string
+	CurrentRun  *model.MeetingRun
 	Types       []model.MeetingType
 	Runs        []model.MeetingRun
 }
 
+// ClaimedRunChange identifies an active run moved during owner-link claim for realtime broadcast.
+type ClaimedRunChange struct {
+	RunID     string
+	ChangeSeq int64
+}
+
+// ClaimOutcome pairs the public ClaimResult with claimed active runs needing realtime updates.
+type ClaimOutcome struct {
+	Result     model.ClaimResult
+	ActiveRuns []ClaimedRunChange
+}
+
 // Repository defines the persistence boundary implemented by PostgreSQL store and unit-test fakes.
 type Repository interface {
-	ListMeetingTypes(ctx context.Context, owner model.Owner) ([]model.MeetingTypeSummary, error)
+	ListMeetingTypes(ctx context.Context, owner model.Owner, page model.PageParams) ([]model.MeetingTypeSummary, error)
 	GetMeetingType(ctx context.Context, owner model.Owner, id string) (model.MeetingType, error)
 	SaveMeetingType(ctx context.Context, owner model.Owner, mt model.MeetingType, now time.Time) (model.MeetingType, error)
 	DeleteMeetingType(ctx context.Context, owner model.Owner, id string, now time.Time) error
@@ -79,9 +92,9 @@ type Repository interface {
 	UpsertRollCall(ctx context.Context, owner model.Owner, params UpsertRollCallParams) (model.RunRollCall, int64, error)
 	UpdateRatings(ctx context.Context, owner model.Owner, runID string, updates []model.RatingUpdate, now time.Time) ([]model.RunRating, int64, error)
 	FinishRun(ctx context.Context, owner model.Owner, params FinishRunParams) (model.MeetingRun, bool, error)
-	SetShareTokenHash(ctx context.Context, owner model.Owner, runID string, tokenHash string, now time.Time) error
-	DeleteRun(ctx context.Context, owner model.Owner, runID string, now time.Time) error
+	EnsureShareToken(ctx context.Context, owner model.Owner, runID, token, tokenHash string, rotate bool, now time.Time) (string, error)
+	DeleteRun(ctx context.Context, owner model.Owner, runID string, now time.Time) (int64, error)
 
-	LoadLibraryData(ctx context.Context, owner model.Owner) (LibraryData, error)
-	ClaimOwnerLink(ctx context.Context, linkOwner, accountOwner model.Owner, now time.Time) (model.ClaimResult, error)
+	LoadLibraryData(ctx context.Context, owner model.Owner, page model.PageParams) (LibraryData, error)
+	ClaimOwnerLink(ctx context.Context, linkOwner, accountOwner model.Owner, now time.Time) (ClaimOutcome, error)
 }

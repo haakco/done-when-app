@@ -467,3 +467,46 @@ fn api_url_routes_items_to_own_server_without_discovery_or_site_key() {
             .any(|r| r.method == "POST" && r.target == "/api/v1/app/items")
     );
 }
+
+#[test]
+fn help_hides_owner_token_env_value() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_done-when"))
+        .arg("--help")
+        .env("DONE_WHEN_OWNER_TOKEN", "super-secret-xyz")
+        .output()
+        .expect("run done-when --help");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains("super-secret-xyz"),
+        "help stdout leaked DONE_WHEN_OWNER_TOKEN:\n{stdout}"
+    );
+    assert!(
+        !stderr.contains("super-secret-xyz"),
+        "help stderr leaked DONE_WHEN_OWNER_TOKEN:\n{stderr}"
+    );
+}
+
+#[test]
+fn cli_malformed_date_returns_error_without_panicking() {
+    let api = FakeApi::start();
+    let dir = temp_config_dir();
+    let (code, _, err) = run(
+        &api.base_url,
+        &dir,
+        &[
+            "new",
+            "counter",
+            "--name",
+            "BadDate",
+            "--target",
+            "10",
+            "--deadline",
+            "2026-01-0é",
+        ],
+        "",
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("not a date"), "{err}");
+}

@@ -37,6 +37,29 @@ const DYNAMIC_PREFIXES = [
 
 const DYNAMIC_EXACT = new Set(["/mine", "/meet", "/api", "/auth/callback"]);
 
+const NOINDEX_EXACT = new Set(["/mine", "/meet", "/api", "/auth/callback"]);
+const NOINDEX_PREFIXES = [
+  "/mine/",
+  "/meet/",
+  "/edit/",
+  "/new/",
+  "/api/",
+  "/embed/model/",
+];
+
+const NO_REFERRER_PREFIXES = [
+  "/c/",
+  "/p/",
+  "/m/",
+  "/d/",
+  "/plan/",
+  "/meet/share/",
+  "/edit/",
+  "/embed/model/",
+];
+
+const EMBED_PREFIX = "/embed/model/";
+
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
   "keep-alive",
@@ -108,6 +131,31 @@ function isDynamicAppRoute(pathname) {
   return DYNAMIC_PREFIXES.some((prefix) => pathname.startsWith(prefix));
 }
 
+function isNoIndexRoute(pathname) {
+  if (NOINDEX_EXACT.has(pathname)) return true;
+  return NOINDEX_PREFIXES.some((prefix) => pathname.startsWith(prefix));
+}
+
+function isNoReferrerRoute(pathname) {
+  return NO_REFERRER_PREFIXES.some((prefix) => pathname.startsWith(prefix));
+}
+
+function securityHeadersFor(pathname) {
+  const headers = {
+    "X-Content-Type-Options": "nosniff",
+  };
+  if (!pathname.startsWith(EMBED_PREFIX)) {
+    headers["X-Frame-Options"] = "DENY";
+  }
+  if (isNoIndexRoute(pathname)) {
+    headers["X-Robots-Tag"] = "noindex";
+  }
+  if (isNoReferrerRoute(pathname)) {
+    headers["Referrer-Policy"] = "no-referrer";
+  }
+  return headers;
+}
+
 function safeResolveUnder(rootDir, relativePath) {
   const cleaned = relativePath.replace(/^\/+/, "");
   const resolvedRoot = resolve(rootDir);
@@ -118,24 +166,41 @@ function safeResolveUnder(rootDir, relativePath) {
   return candidate;
 }
 
-function serveFile(res, filePath, statusCode = 200, cacheControl = "public, max-age=60") {
+function serveFile(
+  res,
+  filePath,
+  statusCode = 200,
+  cacheControl = "public, max-age=60",
+  extraHeaders = {},
+  isHead = false,
+) {
   const ext = extname(filePath).toLowerCase();
   const contentType = CONTENT_TYPES.get(ext) ?? "application/octet-stream";
   res.writeHead(statusCode, {
     "Content-Type": contentType,
     "Cache-Control": cacheControl,
+    ...extraHeaders,
   });
+  if (isHead) {
+    res.end();
+    return;
+  }
   createReadStream(filePath).pipe(res);
 }
 
-function sendNotFound(res, distDir) {
+function sendNotFound(res, distDir, normalizedPath = "/404", isHead = false) {
+  const headers = securityHeadersFor(normalizedPath);
   const notFoundFile = safeResolveUnder(distDir, "404.html");
   if (notFoundFile && existsSync(notFoundFile) && statSync(notFoundFile).isFile()) {
-    serveFile(res, notFoundFile, 404, "no-store");
+    serveFile(res, notFoundFile, 404, "no-store", headers, isHead);
     return;
   }
-  res.writeHead(404, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-  res.end("<!doctype html><html><body><h1>Not found</h1></body></html>");
+  res.writeHead(404, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...headers,
+  });
+  res.end(isHead ? undefined : "<!doctype html><html><body><h1>Not found</h1></body></html>");
 }
 
 function filterRequestHeaders(headers, targetHost) {
@@ -183,7 +248,10 @@ function proxyApiRequest(req, res, apiOriginUrl) {
       res.destroy(err);
       return;
     }
-    res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
+    res.writeHead(502, {
+      "Content-Type": "application/json; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+    });
     res.end(
       JSON.stringify({
         error: "upstream_unavailable",
@@ -253,11 +321,12 @@ export function createSsrServer({
   return http.createServer((req, res) => {
     void (async () => {
       const rawUrl = req.url ?? "/";
+      const isHead = req.method === "HEAD";
       let parsedUrl;
       try {
         parsedUrl = new URL(rawUrl, "http://localhost");
       } catch {
-        sendNotFound(res, resolvedDistDir);
+        sendNotFound(res, resolvedDistDir, "/404", isHead);
         return;
       }
 
@@ -268,12 +337,24 @@ export function createSsrServer({
 
       const normalized = normalizePath(parsedUrl.pathname);
 
-      if (req.method === "GET" || req.method === "HEAD") {
+      if (normalized === "/healthz" && (req.method === "GET" || isHead)) {
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          ...securityHeadersFor(normalized),
+        });
+        res.end(isHead ? undefined : JSON.stringify({ status: "ok" }));
+        return;
+      }
+
+      const secHeaders = securityHeadersFor(normalized);
+
+      if (req.method === "GET" || isHead) {
         const prerenderedFile = PRERENDERED_PUBLIC_FILES.get(normalized);
         if (prerenderedFile) {
           const target = safeResolveUnder(resolvedDistDir, prerenderedFile);
           if (target && existsSync(target) && statSync(target).isFile()) {
-            serveFile(res, target, 200, "public, max-age=60");
+            serveFile(res, target, 200, "public, max-age=60", secHeaders, isHead);
             return;
           }
         }
@@ -283,11 +364,11 @@ export function createSsrServer({
           try {
             decodedPath = decodeURIComponent(parsedUrl.pathname);
           } catch {
-            sendNotFound(res, resolvedDistDir);
+            sendNotFound(res, resolvedDistDir, normalized, isHead);
             return;
           }
           if (decodedPath.includes("..") || decodedPath.includes("\0")) {
-            sendNotFound(res, resolvedDistDir);
+            sendNotFound(res, resolvedDistDir, normalized, isHead);
             return;
           }
           const assetFile = safeResolveUnder(resolvedDistDir, decodedPath);
@@ -295,7 +376,7 @@ export function createSsrServer({
             const cacheHeader = decodedPath.startsWith("/assets/")
               ? "public, max-age=31536000, immutable"
               : "public, max-age=60";
-            serveFile(res, assetFile, 200, cacheHeader);
+            serveFile(res, assetFile, 200, cacheHeader, secHeaders, isHead);
             return;
           }
         }
@@ -324,20 +405,22 @@ export function createSsrServer({
           res.writeHead(result.status ?? 200, {
             "Content-Type": "text/html; charset=utf-8",
             "Cache-Control": "no-store",
+            ...secHeaders,
           });
-          res.end(html);
+          res.end(isHead ? undefined : html);
         } catch (err) {
           console.error("SSR render failed:", err);
           res.writeHead(500, {
             "Content-Type": "text/html; charset=utf-8",
             "Cache-Control": "no-store",
+            ...secHeaders,
           });
-          res.end("<!doctype html><html><body><h1>Server error</h1></body></html>");
+          res.end(isHead ? undefined : "<!doctype html><html><body><h1>Server error</h1></body></html>");
         }
         return;
       }
 
-      sendNotFound(res, resolvedDistDir);
+      sendNotFound(res, resolvedDistDir, normalized, isHead);
     })();
   });
 }

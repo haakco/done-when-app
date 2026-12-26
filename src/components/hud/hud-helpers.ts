@@ -24,7 +24,8 @@ export type SyncStatusKind =
   | "pending"
   | "offline"
   | "polling"
-  | "stale";
+  | "stale"
+  | "not-saved";
 
 export interface SyncStatusState {
   readonly kind: SyncStatusKind;
@@ -74,6 +75,21 @@ export function getNavigablePaths(
     paths.push(DONE_ROW_PATH);
   }
   return paths;
+}
+
+export function getFirstCheckablePath(
+  template: MeetingTemplate,
+): string | null {
+  for (const section of template.sections) {
+    const checkable = checkableItems(section);
+    const first = checkable[0];
+    if (first) return first.path;
+  }
+  for (const section of template.sections) {
+    const first = section.items[0];
+    if (first) return first.path;
+  }
+  return null;
 }
 
 export function findSectionAndItem(
@@ -196,6 +212,8 @@ export function computeSyncStatus(options: {
   readonly isStale?: boolean;
   readonly isSaving?: boolean;
   readonly pendingCount: number;
+  readonly parkedCount?: number;
+  readonly saveError?: string | null;
   readonly channelStatus?: CustdChannelStatus;
 }): SyncStatusState {
   if (options.isShareView) {
@@ -206,6 +224,13 @@ export function computeSyncStatus(options: {
       return { kind: "live", label: "Live" };
     }
     return { kind: "polling", label: "Checking every few seconds" };
+  }
+  const parked = options.parkedCount ?? 0;
+  if (parked > 0 || options.saveError) {
+    return {
+      kind: "not-saved",
+      label: parked > 1 ? `Not saved (${parked})` : "Not saved",
+    };
   }
   if (options.isOffline) {
     return { kind: "offline", label: "Offline — saved locally" };

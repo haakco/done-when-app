@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,8 +15,12 @@ import (
 	"github.com/haakco/done-when-app/server/internal/service"
 )
 
-// LoadLibraryData fetches latest_run_id, meeting types, and runs scoped strictly to owner.
-func (s *Store) LoadLibraryData(ctx context.Context, owner model.Owner) (service.LibraryData, error) {
+// LoadLibraryData fetches latest_run_id, current run, and bounded pages of meeting types and runs scoped strictly to owner.
+func (s *Store) LoadLibraryData(ctx context.Context, owner model.Owner, page model.PageParams) (service.LibraryData, error) {
+	limit := page.Limit
+	if limit <= 0 {
+		limit = model.DefaultPageLimit
+	}
 	var data service.LibraryData
 	var latestRunID *string
 	err := s.pool.QueryRow(ctx, `
@@ -28,27 +34,65 @@ func (s *Store) LoadLibraryData(ctx context.Context, owner model.Owner) (service
 	}
 	data.LatestRunID = latestRunID
 
-	types, err := s.loadAllOwnerTypes(ctx, owner)
+	if latestRunID != nil {
+		cur, err := s.loadOwnerRunByID(ctx, owner, *latestRunID)
+		if err != nil {
+			return service.LibraryData{}, err
+		}
+		data.CurrentRun = cur
+	}
+
+	types, err := s.loadPagedOwnerTypes(ctx, owner, limit, page.Offset)
 	if err != nil {
 		return service.LibraryData{}, err
 	}
 	data.Types = types
 
-	runs, err := s.loadAllOwnerRuns(ctx, owner)
+	unfinished, err := s.loadPagedOwnerRuns(ctx, owner, false, limit, page.Offset)
 	if err != nil {
 		return service.LibraryData{}, err
 	}
-	data.Runs = runs
+	completed, err := s.loadPagedOwnerRuns(ctx, owner, true, limit, page.Offset)
+	if err != nil {
+		return service.LibraryData{}, err
+	}
+	data.Runs = append(unfinished, completed...)
 	return data, nil
 }
 
-func (s *Store) loadAllOwnerTypes(ctx context.Context, owner model.Owner) ([]model.MeetingType, error) {
+func (s *Store) loadOwnerRunByID(ctx context.Context, owner model.Owner, runID string) (*model.MeetingRun, error) {
+	run, err := scanRun(s.pool.QueryRow(ctx, `
+		SELECT `+runColumns+`
+		FROM meeting_runs
+		WHERE id = $1 AND owner_kind = $2 AND owner_id = $3`,
+		runID, owner.Kind, owner.ID,
+	))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: load current run: %w", err)
+	}
+	return &run, nil
+}
+
+func (s *Store) loadPagedOwnerTypes(ctx context.Context, owner model.Owner, limit, offset int) ([]model.MeetingType, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, title, yaml_content, content_hash, version, created_at, updated_at, deleted_at
-		FROM meeting_types
-		WHERE owner_kind = $1 AND owner_id = $2
-		ORDER BY id ASC`,
-		owner.Kind, owner.ID,
+		FROM meeting_types mt
+		WHERE mt.owner_kind = $1 AND mt.owner_id = $2
+		  AND (
+		      mt.deleted_at IS NULL
+		      OR EXISTS (
+		          SELECT 1 FROM meeting_runs r
+		          WHERE r.owner_kind = mt.owner_kind
+		            AND r.owner_id = mt.owner_id
+		            AND r.template_id = mt.id
+		      )
+		  )
+		ORDER BY mt.id ASC
+		LIMIT $3 OFFSET $4`,
+		owner.Kind, owner.ID, limit, offset,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("store: load library meeting types: %w", err)
@@ -66,14 +110,22 @@ func (s *Store) loadAllOwnerTypes(ctx context.Context, owner model.Owner) ([]mod
 	return out, rows.Err()
 }
 
-func (s *Store) loadAllOwnerRuns(ctx context.Context, owner model.Owner) ([]model.MeetingRun, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT `+runColumns+`
+func (s *Store) loadPagedOwnerRuns(ctx context.Context, owner model.Owner, completed bool, limit, offset int) ([]model.MeetingRun, error) {
+	query := `
+		SELECT ` + runColumns + `
 		FROM meeting_runs
-		WHERE owner_kind = $1 AND owner_id = $2
-		ORDER BY started_at DESC`,
-		owner.Kind, owner.ID,
-	)
+		WHERE owner_kind = $1 AND owner_id = $2 AND completed_at IS NULL
+		ORDER BY started_at DESC, id ASC
+		LIMIT $3 OFFSET $4`
+	if completed {
+		query = `
+			SELECT ` + runColumns + `
+			FROM meeting_runs
+			WHERE owner_kind = $1 AND owner_id = $2 AND completed_at IS NOT NULL
+			ORDER BY completed_at DESC, started_at DESC, id ASC
+			LIMIT $3 OFFSET $4`
+	}
+	rows, err := s.pool.Query(ctx, query, owner.Kind, owner.ID, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("store: load library runs: %w", err)
 	}
@@ -102,117 +154,231 @@ func (s *Store) loadAllOwnerRuns(ctx context.Context, owner model.Owner) ([]mode
 	return out, rows.Err()
 }
 
+type claimedTypeMapping struct {
+	oldID   string
+	newID   string
+	renamed bool
+}
+
 // ClaimOwnerLink atomically moves all link-owned meeting data to accountOwner.
-func (s *Store) ClaimOwnerLink(ctx context.Context, linkOwner, accountOwner model.Owner, now time.Time) (model.ClaimResult, error) {
+// Clashing meeting type IDs are preserved under unique renamed IDs and claimed runs are repointed.
+func (s *Store) ClaimOwnerLink(ctx context.Context, linkOwner, accountOwner model.Owner, now time.Time) (service.ClaimOutcome, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return model.ClaimResult{}, fmt.Errorf("store: begin claim owner link: %w", err)
+		return service.ClaimOutcome{}, fmt.Errorf("store: begin claim owner link: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var result model.ClaimResult
-	movedTypes, skippedTypes, err := claimMeetingTypesTx(ctx, tx, linkOwner, accountOwner, now)
+	movedTypes, renamedTypes, renames, err := claimMeetingTypesTx(ctx, tx, linkOwner, accountOwner, now)
 	if err != nil {
-		return model.ClaimResult{}, err
+		return service.ClaimOutcome{}, err
 	}
-	result.MovedTypes = movedTypes
-	result.SkippedConflictTypes = skippedTypes
-
-	runTag, err := tx.Exec(ctx, `
-		UPDATE meeting_runs
-		SET owner_kind = $3, owner_id = $4, updated_at = $5
-		WHERE owner_kind = $1 AND owner_id = $2`,
-		linkOwner.Kind, linkOwner.ID, accountOwner.Kind, accountOwner.ID, now,
-	)
+	if err := repointRenamedLinkRunsTx(ctx, tx, linkOwner, renames, now); err != nil {
+		return service.ClaimOutcome{}, err
+	}
+	movedRuns, activeRuns, err := claimRunsTx(ctx, tx, linkOwner, accountOwner, now)
 	if err != nil {
-		return model.ClaimResult{}, fmt.Errorf("store: claim runs: %w", err)
+		return service.ClaimOutcome{}, err
 	}
-	result.MovedRuns = int(runTag.RowsAffected())
-
 	updatedSession, err := claimSessionStateTx(ctx, tx, linkOwner, accountOwner, now)
 	if err != nil {
-		return model.ClaimResult{}, err
+		return service.ClaimOutcome{}, err
 	}
-	result.UpdatedSessionState = updatedSession
-
 	if err := tx.Commit(ctx); err != nil {
-		return model.ClaimResult{}, fmt.Errorf("store: commit claim owner link: %w", err)
+		return service.ClaimOutcome{}, fmt.Errorf("store: commit claim owner link: %w", err)
 	}
-	return result, nil
+	return service.ClaimOutcome{
+		Result: model.ClaimResult{
+			MovedTypes:           movedTypes,
+			RenamedConflictTypes: renamedTypes,
+			SkippedConflictTypes: 0,
+			MovedRuns:            movedRuns,
+			UpdatedSessionState:  updatedSession,
+		},
+		ActiveRuns: activeRuns,
+	}, nil
 }
 
-func claimMeetingTypesTx(ctx context.Context, tx pgx.Tx, linkOwner, accountOwner model.Owner, now time.Time) (int, int, error) {
-	var total int
-	if err := tx.QueryRow(ctx, `
-		SELECT COUNT(*) FROM meeting_types WHERE owner_kind = $1 AND owner_id = $2`,
-		linkOwner.Kind, linkOwner.ID,
-	).Scan(&total); err != nil {
-		return 0, 0, fmt.Errorf("store: count link types: %w", err)
-	}
-	moveIDs, err := findClaimableTypeIDs(ctx, tx, linkOwner, accountOwner)
+func claimMeetingTypesTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	linkOwner, accountOwner model.Owner,
+	now time.Time,
+) (int, int, map[string]string, error) {
+	accountIDs, err := loadOwnerTypeIDSetTx(ctx, tx, accountOwner)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
-	if len(moveIDs) > 0 {
-		if err := copyClaimedTypesAndVersions(ctx, tx, linkOwner, accountOwner, moveIDs, now); err != nil {
-			return 0, 0, err
+	linkIDs, err := loadOwnerTypeIDsTx(ctx, tx, linkOwner)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	mappings, renamedCount, renames, err := planTypeClaimMappings(linkIDs, accountIDs)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	for _, m := range mappings {
+		if err := copyClaimedTypeAndVersionsTx(ctx, tx, linkOwner, accountOwner, m.oldID, m.newID, now); err != nil {
+			return 0, 0, nil, err
 		}
 	}
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM meeting_types WHERE owner_kind = $1 AND owner_id = $2`,
-		linkOwner.Kind, linkOwner.ID,
-	); err != nil {
-		return 0, 0, fmt.Errorf("store: delete claimed link types: %w", err)
+	if len(linkIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM meeting_types WHERE owner_kind = $1 AND owner_id = $2`,
+			linkOwner.Kind, linkOwner.ID,
+		); err != nil {
+			return 0, 0, nil, fmt.Errorf("store: delete claimed link types: %w", err)
+		}
 	}
-	return len(moveIDs), total - len(moveIDs), nil
+	return len(mappings), renamedCount, renames, nil
 }
 
-func findClaimableTypeIDs(ctx context.Context, tx pgx.Tx, linkOwner, accountOwner model.Owner) ([]string, error) {
+func loadOwnerTypeIDSetTx(ctx context.Context, tx pgx.Tx, owner model.Owner) (map[string]struct{}, error) {
+	ids, err := loadOwnerTypeIDsTx(ctx, tx, owner)
+	if err != nil {
+		return nil, err
+	}
+	set := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		set[id] = struct{}{}
+	}
+	return set, nil
+}
+
+func loadOwnerTypeIDsTx(ctx context.Context, tx pgx.Tx, owner model.Owner) ([]string, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT l.id
-		FROM meeting_types l
-		WHERE l.owner_kind = $1 AND l.owner_id = $2
-		  AND NOT EXISTS (
-		      SELECT 1 FROM meeting_types a
-		      WHERE a.owner_kind = $3 AND a.owner_id = $4 AND a.id = l.id
-		  )`,
-		linkOwner.Kind, linkOwner.ID, accountOwner.Kind, accountOwner.ID,
+		SELECT id
+		FROM meeting_types
+		WHERE owner_kind = $1 AND owner_id = $2
+		ORDER BY id ASC
+		FOR UPDATE`,
+		owner.Kind, owner.ID,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("store: query claimable type ids: %w", err)
+		return nil, fmt.Errorf("store: query owner type ids: %w", err)
 	}
 	defer rows.Close()
+
 	ids := []string{}
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("store: scan claimable type id: %w", err)
+			return nil, fmt.Errorf("store: scan owner type id: %w", err)
 		}
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
 }
 
-func copyClaimedTypesAndVersions(ctx context.Context, tx pgx.Tx, linkOwner, accountOwner model.Owner, ids []string, now time.Time) error {
+func planTypeClaimMappings(linkIDs []string, accountIDs map[string]struct{}) ([]claimedTypeMapping, int, map[string]string, error) {
+	mappings := make([]claimedTypeMapping, 0, len(linkIDs))
+	renames := map[string]string{}
+	renamedCount := 0
+	for _, oldID := range linkIDs {
+		if _, exists := accountIDs[oldID]; !exists {
+			accountIDs[oldID] = struct{}{}
+			mappings = append(mappings, claimedTypeMapping{oldID: oldID, newID: oldID})
+			continue
+		}
+		newID, err := uniqueImportedTypeID(oldID, accountIDs)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		accountIDs[newID] = struct{}{}
+		renames[oldID] = newID
+		renamedCount++
+		mappings = append(mappings, claimedTypeMapping{oldID: oldID, newID: newID, renamed: true})
+	}
+	return mappings, renamedCount, renames, nil
+}
+
+func uniqueImportedTypeID(baseID string, existing map[string]struct{}) (string, error) {
+	for range 16 {
+		var buf [4]byte
+		if _, err := rand.Read(buf[:]); err != nil {
+			return "", fmt.Errorf("store: generate imported type suffix: %w", err)
+		}
+		candidate := baseID + "-imported-" + hex.EncodeToString(buf[:])
+		if _, taken := existing[candidate]; !taken {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("store: unable to allocate unique imported type id for %q", baseID)
+}
+
+func copyClaimedTypeAndVersionsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	linkOwner, accountOwner model.Owner,
+	oldID, newID string,
+	now time.Time,
+) error {
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO meeting_types (owner_kind, owner_id, id, title, yaml_content, content_hash, version, created_at, updated_at, deleted_at)
-		SELECT $3, $4, id, title, yaml_content, content_hash, version, created_at, $5, deleted_at
+		SELECT $3, $4, $7, title, yaml_content, content_hash, version, created_at, $5, deleted_at
 		FROM meeting_types
-		WHERE owner_kind = $1 AND owner_id = $2 AND id = ANY($6)`,
-		linkOwner.Kind, linkOwner.ID, accountOwner.Kind, accountOwner.ID, now, ids,
+		WHERE owner_kind = $1 AND owner_id = $2 AND id = $6`,
+		linkOwner.Kind, linkOwner.ID, accountOwner.Kind, accountOwner.ID, now, oldID, newID,
 	); err != nil {
-		return fmt.Errorf("store: copy claimed types: %w", err)
+		return fmt.Errorf("store: copy claimed type %q -> %q: %w", oldID, newID, err)
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO meeting_type_versions (owner_kind, owner_id, type_id, version, yaml_content, content_hash, created_at)
-		SELECT $3, $4, type_id, version, yaml_content, content_hash, created_at
+		SELECT $3, $4, $6, version, yaml_content, content_hash, created_at
 		FROM meeting_type_versions
-		WHERE owner_kind = $1 AND owner_id = $2 AND type_id = ANY($5)`,
-		linkOwner.Kind, linkOwner.ID, accountOwner.Kind, accountOwner.ID, ids,
+		WHERE owner_kind = $1 AND owner_id = $2 AND type_id = $5`,
+		linkOwner.Kind, linkOwner.ID, accountOwner.Kind, accountOwner.ID, oldID, newID,
 	); err != nil {
-		return fmt.Errorf("store: copy claimed type versions: %w", err)
+		return fmt.Errorf("store: copy claimed type versions %q -> %q: %w", oldID, newID, err)
 	}
 	return nil
+}
+
+func repointRenamedLinkRunsTx(ctx context.Context, tx pgx.Tx, linkOwner model.Owner, renames map[string]string, now time.Time) error {
+	for oldID, newID := range renames {
+		if _, err := tx.Exec(ctx, `
+			UPDATE meeting_runs
+			SET template_id = $4, updated_at = $5
+			WHERE owner_kind = $1 AND owner_id = $2 AND template_id = $3`,
+			linkOwner.Kind, linkOwner.ID, oldID, newID, now,
+		); err != nil {
+			return fmt.Errorf("store: repoint claimed runs from %q to %q: %w", oldID, newID, err)
+		}
+	}
+	return nil
+}
+
+func claimRunsTx(ctx context.Context, tx pgx.Tx, linkOwner, accountOwner model.Owner, now time.Time) (int, []service.ClaimedRunChange, error) {
+	rows, err := tx.Query(ctx, `
+		UPDATE meeting_runs
+		SET owner_kind = $3, owner_id = $4, change_seq = change_seq + 1, updated_at = $5
+		WHERE owner_kind = $1 AND owner_id = $2
+		RETURNING id, change_seq, completed_at`,
+		linkOwner.Kind, linkOwner.ID, accountOwner.Kind, accountOwner.ID, now,
+	)
+	if err != nil {
+		return 0, nil, fmt.Errorf("store: claim runs: %w", err)
+	}
+	defer rows.Close()
+
+	movedRuns := 0
+	var activeRuns []service.ClaimedRunChange
+	for rows.Next() {
+		var id string
+		var changeSeq int64
+		var completedAt *time.Time
+		if err := rows.Scan(&id, &changeSeq, &completedAt); err != nil {
+			return 0, nil, fmt.Errorf("store: scan claimed run: %w", err)
+		}
+		movedRuns++
+		if completedAt == nil {
+			activeRuns = append(activeRuns, service.ClaimedRunChange{RunID: id, ChangeSeq: changeSeq})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, nil, fmt.Errorf("store: iterate claimed runs: %w", err)
+	}
+	return movedRuns, activeRuns, nil
 }
 
 func claimSessionStateTx(ctx context.Context, tx pgx.Tx, linkOwner, accountOwner model.Owner, now time.Time) (bool, error) {

@@ -22,7 +22,8 @@ pub struct Context {
     pub config_dir: PathBuf,
     api_url: Option<String>,
     owner_token: Option<String>,
-    session: ClientSession,
+    token_store: Arc<dyn TokenStore>,
+    session: Arc<ClientSession>,
 }
 
 impl Context {
@@ -36,14 +37,30 @@ impl Context {
         token_store: Arc<dyn TokenStore>,
     ) -> Self {
         let host = host.into().trim_end_matches('/').to_owned();
-        let session = ClientSession::with_token_store(&host, token_store);
+        let session = Arc::new(ClientSession::with_token_store(
+            &host,
+            Arc::clone(&token_store),
+        ));
         Self {
             host,
             config_dir,
             api_url: None,
             owner_token: None,
+            token_store,
             session,
         }
+    }
+
+    fn rebuild_session(&mut self) {
+        let mut session =
+            ClientSession::with_token_store(&self.host, Arc::clone(&self.token_store));
+        if let Some(ref url) = self.api_url {
+            session = session.with_api_base_url(url.clone());
+        }
+        if let Some(ref tok) = self.owner_token {
+            session = session.with_owner_token(tok.clone());
+        }
+        self.session = Arc::new(session);
     }
 
     /// Override the Meeting HUD `/api/v1/*` base URL (independent of Custd discovery host).
@@ -51,10 +68,8 @@ impl Context {
         let cleaned = api_url
             .map(|u| u.trim().trim_end_matches('/').to_owned())
             .filter(|u| !u.is_empty());
-        if let Some(ref url) = cleaned {
-            self.session = self.session.with_api_base_url(url.clone());
-        }
         self.api_url = cleaned;
+        self.rebuild_session();
         self
     }
 
@@ -63,10 +78,8 @@ impl Context {
         let cleaned = owner_token
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty());
-        if let Some(ref tok) = cleaned {
-            self.session = self.session.with_owner_token(tok.clone());
-        }
         self.owner_token = cleaned;
+        self.rebuild_session();
         self
     }
 
@@ -117,37 +130,41 @@ impl Context {
         self.session.items_client().map_err(Into::into)
     }
 
+    /// Isolated local SQLite database path scoped by `(api_base_url, owner_key)`.
+    /// Computed strictly locally without making any network or discovery calls.
+    pub fn meeting_db_path(&self) -> PathBuf {
+        let owner_key = match &self.owner_token {
+            Some(tok) => format!("owner:{tok}"),
+            None => "account".to_owned(),
+        };
+        LocalStore::scoped_db_path(&self.config_dir, self.session.api_base_url(), &owner_key)
+    }
+
+    /// Open the scoped local SQLite store immediately without any network or discovery call.
+    pub fn meeting_local_store(&self) -> CliResult<LocalStore> {
+        Ok(LocalStore::open(self.meeting_db_path())?)
+    }
+
     /// HTTP client for the Meeting HUD `/api/v1/*` API.
-    /// Does not fail when Custd discovery is unreachable if an explicit `api_url` or
-    /// `owner_token` was supplied.
+    /// Does not perform discovery or token refresh until a network call is actually made,
+    /// and refreshes bearer tokens automatically on each request during long meetings.
     pub fn meeting_api_client(&self) -> CliResult<MeetingApiClient> {
-        if let Some(api_url) = &self.api_url {
-            let bearer = if self.owner_token.is_some() {
-                None
-            } else {
-                self.session.access_token().ok().flatten()
-            };
+        if self.api_url.is_some() && self.owner_token.is_some() {
             return Ok(MeetingApiClient::new(
-                api_url.clone(),
-                bearer,
+                self.session.api_base_url(),
+                None,
                 self.owner_token.clone(),
             ));
         }
-        let bearer = match self.session.access_token() {
-            Ok(token) => token,
-            Err(_) if self.owner_token.is_some() => None,
-            Err(err) => return Err(err.into()),
-        };
-        Ok(MeetingApiClient::new(
-            self.session.api_base_url(),
-            bearer,
-            self.owner_token.clone(),
-        ))
+        Ok(MeetingApiClient::from_session_lazy(Arc::clone(
+            &self.session,
+        )))
     }
 
-    /// Offline-first sync client backed by `<config_dir>/meetings.db`.
+    /// Offline-first sync client opening the scoped local SQLite store first with zero
+    /// network or discovery calls.
     pub fn meeting_sync_client(&self) -> CliResult<SyncClient> {
-        let store = LocalStore::open(self.config_dir.join("meetings.db"))?;
+        let store = self.meeting_local_store()?;
         let api = self.meeting_api_client()?;
         Ok(SyncClient::new(store, api))
     }

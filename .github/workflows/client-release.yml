@@ -41,7 +41,7 @@ jobs:
       has_apple_signing: ${{ steps.secrets_check.outputs.has_apple_signing }}
       has_windows_signing: ${{ steps.secrets_check.outputs.has_windows_signing }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           sparse-checkout: apps/macos
       - name: Compute release metadata
@@ -172,7 +172,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
       - run: cargo test --locked -p done-when
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -291,7 +291,7 @@ jobs:
           Get-ChildItem -Path 'Cert:\CurrentUser\My' |
             Where-Object { $_.Thumbprint -eq $env:CLI_WINDOWS_CERT_THUMBPRINT } |
             Remove-Item -Force -ErrorAction SilentlyContinue
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-${{ matrix.target }}
           path: ${{ env.ARCHIVE }}
@@ -309,7 +309,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Linux bundling dependencies
         if: matrix.os == 'ubuntu-latest'
@@ -325,8 +325,8 @@ jobs:
             patchelf \
             "$fuse_pkg"
 
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 26
           cache: pnpm
@@ -469,7 +469,7 @@ jobs:
           fi
           rm -f "${MACOS_TEMP_CERT:-}" "${APPLE_API_KEY_PATH:-}" "${WINDOWS_TEMP_PFX:-}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-${{ matrix.os }}
           path: bundle-out/*
@@ -480,7 +480,7 @@ jobs:
     if: needs.prepare.outputs.build_macos_swift == 'true'
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Select Xcode 16+ / Swift 6 toolchain
         run: |
           best_dir=""
@@ -578,7 +578,7 @@ jobs:
           fi
           rm -f "${SWIFT_TEMP_CERT:-}" "${APPLE_API_KEY_PATH:-}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-swift
           path: ${{ env.SWIFT_ZIP }}
@@ -594,7 +594,7 @@ jobs:
       (needs.macos-swift.result == 'success' || needs.macos-swift.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
 
@@ -635,8 +635,13 @@ jobs:
           test "$total_bytes" -le $((512 * 1024 * 1024))
 
       - name: Install custdctl
+        env:
+          CUSTDCTL_VERSION: v1.7.486
+          CUSTDCTL_SHA256: 0113adacd9294fefafe6150abce95ffa4ab546dd8cf8a151ff6c48117a975073
         run: |
-          curl -fsSL -o custdctl https://github.com/haakco/custd-downloads/releases/latest/download/custdctl-linux-amd64
+          set -euo pipefail
+          curl -fsSL -o custdctl "https://github.com/haakco/custd-downloads/releases/download/${CUSTDCTL_VERSION}/custdctl-linux-amd64"
+          echo "${CUSTDCTL_SHA256}  custdctl" | sha256sum -c -
           chmod +x custdctl
 
       - name: Publish the client release to Custd

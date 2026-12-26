@@ -43,11 +43,13 @@ import {
   createClientId,
   equalizeSectionWeights,
   findSectionAndItem,
+  getFirstCheckablePath,
   getNavigablePaths,
   isItemCheckable,
   isTextEntryTarget,
   type SyncStatusState,
 } from "./hud-helpers";
+import type { ParkedOp } from "../../data/meeting-hud-api";
 
 const LOW_OPACITY_THRESHOLD = 75;
 const TRANSPARENT_HTML_CLASS = "desktop-hud-transparent";
@@ -88,6 +90,14 @@ export interface HudViewProps {
     | undefined;
   readonly onFinish?: (() => void) | undefined;
   readonly onConfirmCancel?: (() => void) | undefined;
+  readonly parkedOps?: readonly ParkedOp[] | undefined;
+  readonly onRetryParked?: ((opId: string) => void) | undefined;
+  readonly onDismissParked?: ((opId: string) => void) | undefined;
+  readonly shareUrl?: string | null | undefined;
+  readonly shareBusy?: boolean | undefined;
+  readonly shareError?: string | null | undefined;
+  readonly onShare?: (() => void) | undefined;
+  readonly onRotateShareLink?: (() => void) | undefined;
   readonly desktopBridge?: DesktopBridge | null | undefined;
 }
 
@@ -117,6 +127,14 @@ export function HudView({
   onRatingChange,
   onFinish,
   onConfirmCancel,
+  parkedOps,
+  onRetryParked,
+  onDismissParked,
+  shareUrl,
+  shareBusy,
+  shareError,
+  onShare,
+  onRotateShareLink,
   desktopBridge: providedDesktopBridge,
 }: HudViewProps) {
   const isCompleted = Boolean(completedAt);
@@ -130,6 +148,7 @@ export function HudView({
   const [weightsEqualized, setWeightsEqualized] = useState(false);
   const [rollCallOpen, setRollCallOpen] = useState(false);
   const [overlayOpen, setOverlayOpen] = useState(false);
+  const [confirmingFinish, setConfirmingFinish] = useState(false);
   const [overlaySettings, setOverlaySettings] =
     useState<OverlaySettings | null>(null);
   const [platformCaps, setPlatformCaps] =
@@ -190,8 +209,8 @@ export function HudView({
   const initialPath = useMemo(() => {
     const fromEvents = getLastActivated(events);
     if (fromEvents) return fromEvents;
-    return navigablePaths[0] ?? null;
-  }, [events, navigablePaths]);
+    return getFirstCheckablePath(effectiveBaseTemplate) ?? navigablePaths[0] ?? null;
+  }, [events, effectiveBaseTemplate, navigablePaths]);
 
   const [internalActivePath, setInternalActivePath] = useState<string | null>(
     initialPath,
@@ -204,8 +223,11 @@ export function HudView({
   const resolvedActivePath = useMemo(() => {
     if (activePath && navigablePaths.includes(activePath)) return activePath;
     if (activePath === DONE_ROW_PATH && !isShareView) return DONE_ROW_PATH;
-    return navigablePaths[0] ?? activePath;
-  }, [activePath, navigablePaths, isShareView]);
+    return getFirstCheckablePath(effectiveBaseTemplate) ?? navigablePaths[0] ?? activePath;
+  }, [activePath, effectiveBaseTemplate, navigablePaths, isShareView]);
+
+  const effectiveConfirmingFinish =
+    confirmingFinish && resolvedActivePath === DONE_ROW_PATH && !isCompleted;
 
   const startedAtMs = Date.parse(startedAt);
   const effectiveNowMs = completedAt ? Date.parse(completedAt) : nowMs;
@@ -266,6 +288,9 @@ export function HudView({
   const selectPath = useMemo(() => {
     return (nextPath: string): void => {
       if (nextPath === resolvedActivePath) return;
+      if (nextPath !== DONE_ROW_PATH) {
+        setConfirmingFinish(false);
+      }
       if (controlledActivePath === undefined) {
         setInternalActivePath(nextPath);
       }
@@ -293,6 +318,7 @@ export function HudView({
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent): void {
       if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.repeat) return;
 
       const target = event.target;
       if (event.key === "Escape") {
@@ -305,6 +331,9 @@ export function HudView({
         ) {
           event.preventDefault();
           (target as HTMLElement).blur();
+        } else if (effectiveConfirmingFinish) {
+          event.preventDefault();
+          setConfirmingFinish(false);
         } else if (rollCallOpen) {
           event.preventDefault();
           setRollCallOpen(false);
@@ -371,6 +400,15 @@ export function HudView({
           return;
         }
         event.preventDefault();
+        if (resolvedActivePath === DONE_ROW_PATH) {
+          if (effectiveConfirmingFinish) {
+            setConfirmingFinish(false);
+            onFinish?.();
+          } else {
+            setConfirmingFinish(true);
+          }
+          return;
+        }
         notesRef.current?.focus();
         return;
       }
@@ -398,7 +436,12 @@ export function HudView({
         }
         event.preventDefault();
         if (resolvedActivePath === DONE_ROW_PATH) {
-          onFinish?.();
+          if (effectiveConfirmingFinish) {
+            setConfirmingFinish(false);
+            onFinish?.();
+          } else {
+            setConfirmingFinish(true);
+          }
           return;
         }
         if (activeInfo && isItemCheckable(activeInfo.section, activeInfo.item)) {
@@ -422,6 +465,7 @@ export function HudView({
     completedPaths,
     controlsReadOnly,
     desktopBridge,
+    effectiveConfirmingFinish,
     navigablePaths,
     onFinish,
     onToggleComplete,
@@ -647,6 +691,11 @@ export function HudView({
                 }
               : undefined
           }
+          shareUrl={shareUrl}
+          shareBusy={shareBusy}
+          shareError={shareError}
+          onShare={onShare}
+          onRotateShareLink={onRotateShareLink}
         />
 
         {desktopBridge && overlayOpen ? (
@@ -713,6 +762,7 @@ export function HudView({
               readOnly={isShareView}
               isCompleted={isCompleted}
               isFinishing={isFinishing}
+              confirmingFinish={effectiveConfirmingFinish}
               onSelectPath={selectPath}
               onToggleComplete={(path, nextCompleted) => {
                 onToggleComplete?.(path, nextCompleted);
@@ -724,6 +774,13 @@ export function HudView({
                 onRatingChange?.(path, participant, score);
               }}
               onFinish={onFinish}
+              onConfirmFinish={() => {
+                setConfirmingFinish(false);
+                onFinish?.();
+              }}
+              onCancelConfirmFinish={() => {
+                setConfirmingFinish(false);
+              }}
             />
 
             <HudPanels
@@ -758,6 +815,9 @@ export function HudView({
           isCompleted={isCompleted}
           syncStatus={syncStatus}
           isDeleting={isDeleting}
+          parkedOps={parkedOps}
+          onRetryParked={onRetryParked}
+          onDismissParked={onDismissParked}
           onConfirmCancel={onConfirmCancel}
         />
       </div>

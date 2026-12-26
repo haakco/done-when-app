@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { ParkedOp } from "../../data/meeting-hud-api";
 import type { SyncStatusState } from "./hud-helpers";
 
 export interface HudFooterProps {
@@ -6,6 +7,9 @@ export interface HudFooterProps {
   readonly isCompleted: boolean;
   readonly syncStatus: SyncStatusState;
   readonly isDeleting?: boolean;
+  readonly parkedOps?: readonly ParkedOp[] | undefined;
+  readonly onRetryParked?: ((opId: string) => void) | undefined;
+  readonly onDismissParked?: ((opId: string) => void) | undefined;
   readonly onConfirmCancel?: (() => void) | undefined;
 }
 
@@ -22,12 +26,49 @@ export function HudFooter({
   isCompleted,
   syncStatus,
   isDeleting = false,
+  parkedOps = [],
+  onRetryParked,
+  onDismissParked,
   onConfirmCancel,
 }: HudFooterProps) {
   const [confirmingCancel, setConfirmingCancel] = useState(false);
+  const firstParked = parkedOps[0];
 
   return (
-    <footer className="hud-footer">
+    <div className="hud-footer-wrap">
+      {!readOnly && firstParked ? (
+        <div className="hud-save-error-bar" role="alert">
+          <span className="hud-save-error-text">
+            Not saved: {firstParked.message}
+            {parkedOps.length > 1 ? ` (+${parkedOps.length - 1} more)` : ""}
+          </span>
+          <span className="hud-save-error-actions">
+            {onRetryParked ? (
+              <button
+                type="button"
+                className="hud-chip hud-chip--select"
+                onClick={() => {
+                  onRetryParked(firstParked.op.opId);
+                }}
+              >
+                Retry
+              </button>
+            ) : null}
+            {onDismissParked ? (
+              <button
+                type="button"
+                className="hud-chip hud-chip--quiet"
+                onClick={() => {
+                  onDismissParked(firstParked.op.opId);
+                }}
+              >
+                Dismiss
+              </button>
+            ) : null}
+          </span>
+        </div>
+      ) : null}
+      <footer className="hud-footer">
       {!readOnly ? (
         <ul className="hud-hints" aria-label="Keyboard shortcuts">
           {KEY_HINTS.map((hint) => (
@@ -88,5 +129,6 @@ export function HudFooter({
         ) : null}
       </div>
     </footer>
+    </div>
   );
 }

@@ -28,13 +28,14 @@ const (
 // CustdPublisherConfig configures a CustdPublisher using either an OAuth2 client credential
 // (preferred for Custd Hosting) or a static bearer token (local dev/tests).
 type CustdPublisherConfig struct {
-	BaseURL      string
-	AppSlug      string
-	Token        string
-	TokenURL     string
-	Audience     string
-	ClientID     string
-	ClientSecret string
+	BaseURL       string
+	EnvironmentID string
+	AppSlug       string
+	Token         string
+	TokenURL      string
+	Audience      string
+	ClientID      string
+	ClientSecret  string
 }
 
 // Publisher announces run revision changes and mints listen-only channel grants.
@@ -63,16 +64,16 @@ func (NoopPublisher) CreateRunGrant(context.Context, string) (model.RealtimeGran
 
 // CustdPublisher publishes run revision updates and mints grants via the Custd Go SDK.
 type CustdPublisher struct {
-	client  *custd.CustdClient
-	appSlug string
+	client        *custd.CustdClient
+	environmentID string
 }
 
-// NewCustdPublisher constructs a CustdPublisher targeting baseURL and appSlug with a static token.
-func NewCustdPublisher(baseURL, appSlug, token string) (*CustdPublisher, error) {
+// NewCustdPublisher constructs a CustdPublisher targeting baseURL and environmentID with a static token.
+func NewCustdPublisher(baseURL, environmentID, token string) (*CustdPublisher, error) {
 	return NewCustdPublisherFromConfig(CustdPublisherConfig{
-		BaseURL: baseURL,
-		AppSlug: appSlug,
-		Token:   token,
+		BaseURL:       baseURL,
+		EnvironmentID: environmentID,
+		Token:         token,
 	})
 }
 
@@ -80,14 +81,17 @@ func NewCustdPublisher(baseURL, appSlug, token string) (*CustdPublisher, error) 
 // present or a static bearer token otherwise.
 func NewCustdPublisherFromConfig(cfg CustdPublisherConfig) (*CustdPublisher, error) {
 	cleanURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
-	cleanSlug := strings.TrimSpace(cfg.AppSlug)
+	cleanTarget := strings.TrimSpace(cfg.EnvironmentID)
+	if cleanTarget == "" {
+		cleanTarget = strings.TrimSpace(cfg.AppSlug)
+	}
 	cleanToken := strings.TrimSpace(cfg.Token)
 	cleanClientID := strings.TrimSpace(cfg.ClientID)
 	cleanClientSecret := strings.TrimSpace(cfg.ClientSecret)
 	cleanTokenURL := strings.TrimSpace(cfg.TokenURL)
 	cleanAudience := strings.TrimSpace(cfg.Audience)
-	if cleanURL == "" || cleanSlug == "" {
-		return nil, errors.New("realtime: base URL and app slug are required")
+	if cleanURL == "" || cleanTarget == "" {
+		return nil, errors.New("realtime: base URL and environment ID are required")
 	}
 	if cleanClientID != "" || cleanClientSecret != "" || cleanTokenURL != "" {
 		if cleanClientID == "" || cleanClientSecret == "" || cleanTokenURL == "" {
@@ -106,12 +110,12 @@ func NewCustdPublisherFromConfig(cfg CustdPublisherConfig) (*CustdPublisher, err
 			FlushInterval: time.Hour,
 		})
 		return &CustdPublisher{
-			client:  client,
-			appSlug: cleanSlug,
+			client:        client,
+			environmentID: cleanTarget,
 		}, nil
 	}
 	if cleanToken == "" {
-		return nil, errors.New("realtime: base URL, app slug, and credentials are required")
+		return nil, errors.New("realtime: base URL, environment ID, and credentials are required")
 	}
 	client := custd.NewClient(&custd.ClientConfig{
 		BaseURL:       cleanURL,
@@ -119,8 +123,8 @@ func NewCustdPublisherFromConfig(cfg CustdPublisherConfig) (*CustdPublisher, err
 		FlushInterval: time.Hour,
 	})
 	return &CustdPublisher{
-		client:  client,
-		appSlug: cleanSlug,
+		client:        client,
+		environmentID: cleanTarget,
 	}, nil
 }
 
@@ -134,7 +138,7 @@ func (p *CustdPublisher) PublishRunChange(ctx context.Context, runID string, rev
 	defer cancel()
 	_, err := p.client.Admin.AuthProjects.PublishAppRealtimeChanges(
 		pubCtx,
-		p.appSlug,
+		p.environmentID,
 		custd.AppRealtimePublishBatch{
 			Changes: []custd.AppRealtimeChange{{Channel: channel, Revision: revision}},
 		},
@@ -153,7 +157,7 @@ func (p *CustdPublisher) CreateRunGrant(ctx context.Context, runID string) (mode
 	}
 	grant, err := p.client.Admin.AuthProjects.CreateAppRealtimeGrant(
 		ctx,
-		p.appSlug,
+		p.environmentID,
 		custd.AppRealtimeGrantRequest{
 			Channels:   []string{channel},
 			TTLSeconds: DefaultGrantTTLSeconds,

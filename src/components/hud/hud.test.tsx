@@ -152,22 +152,40 @@ describe("HudView keyboard navigation and shortcuts", () => {
     expect(leafBtn("wrap/section").getAttribute("aria-current")).toBe("true");
   });
 
-  it("completes active checkable item on Space and advances, and finishes on Done row", () => {
+  it("completes active checkable item on Space and advances, ignores held repeat, and requires confirmation on Done row", () => {
     const onToggleComplete = vi.fn();
     const onFinish = vi.fn();
     const { leafBtn } = renderHud({ onToggleComplete, onFinish });
+
+    // Held/repeated Space must never advance or complete items
+    fireEvent.keyDown(window, { key: " ", repeat: true });
+    expect(onToggleComplete).not.toHaveBeenCalled();
+    expect(leafBtn("check-in/alice").getAttribute("aria-current")).toBe("true");
 
     fireEvent.keyDown(window, { key: " " });
     expect(onToggleComplete).toHaveBeenCalledWith("check-in/alice", true);
     expect(leafBtn("check-in/bob").getAttribute("aria-current")).toBe("true");
 
-    // Navigate to Done row and press Space
+    // Navigate to Done row: held Space or first Space must NOT immediately finish
     cleanup();
     renderHud({
       onToggleComplete,
       onFinish,
       activePath: DONE_ROW_PATH,
     });
+    fireEvent.keyDown(window, { key: " ", repeat: true });
+    expect(onFinish).not.toHaveBeenCalled();
+
+    // First non-repeat Space asks for confirmation instead of finishing immediately
+    fireEvent.keyDown(window, { key: " " });
+    expect(onFinish).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /Confirm finish/i })).toBeTruthy();
+
+    // Repeated Space during confirmation is also ignored
+    fireEvent.keyDown(window, { key: " ", repeat: true });
+    expect(onFinish).not.toHaveBeenCalled();
+
+    // Explicit second non-repeat Space confirms finish
     fireEvent.keyDown(window, { key: " " });
     expect(onFinish).toHaveBeenCalledTimes(1);
   });
@@ -263,7 +281,9 @@ describe("Roll call popover and fallback transition", () => {
     renderHud({ onRollCallChange });
 
     fireEvent.click(screen.getByRole("button", { name: "Roll call" }));
-    expect(screen.getByRole("dialog", { name: "Roll call" })).toBeTruthy();
+    const dialog = screen.getByRole("dialog", { name: "Roll call" });
+    expect(dialog).toBeTruthy();
+    expect(dialog.contains(document.activeElement) || document.activeElement === dialog).toBe(true);
 
     // Unchecking Alice (the active leaf) falls back to check-in/section
     fireEvent.click(screen.getByRole("checkbox", { name: "Alice" }));
@@ -848,5 +868,600 @@ describe("MeetingHudPage desktop overlay integration", () => {
     expect(screen.getByText("Wayland restricts always-on-top.")).toBeTruthy();
     expect(screen.getByText("Wayland controls window placement.")).toBeTruthy();
     expect(screen.getByText("Wayland click-through unavailable.")).toBeTruthy();
+  });
+});
+
+describe("HUD F3, F4/F5, F6, F8, and F12 fixes", () => {
+  it("starts on the first real checkable item when earlier sections or items are uncheckable (F6)", () => {
+    const yaml = `
+title: Uncheckable Lead
+durationMinutes: 20
+sections:
+  - slug: action-first
+    title: Prep
+    weight: 0
+    kind: machineAction
+    shortcut: Open Doc
+  - slug: agenda
+    title: Agenda
+    weight: 1
+    items:
+      - slug: intro-header
+        title: Context header
+    todos:
+      - slug: real-todo
+        title: First real task
+`;
+    const parsed = parseMeetingYaml(yaml);
+    if (!parsed.ok) throw new Error("parse failed");
+
+    const { leafBtn } = renderHud({ template: parsed.template, events: [] });
+    expect(leafBtn("agenda/real-todo").getAttribute("aria-current")).toBe("true");
+  });
+
+  it("flushes debounced notes before finishing a meeting and re-sends persisted drafts on remount (F3)", async () => {
+    const callOrder: string[] = [];
+    const savedNotes = new Map<string, { id: string; path: string; body: string; revision: number }>();
+
+    const makeMockFetch = () =>
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const method = init?.method ?? "GET";
+        if (url.endsWith("/realtime-grant")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                channel: "run.run-rt-1",
+                token: "grant-1",
+                expiresAt: "2026-12-21T12:00:00.000Z",
+                serverTime: STARTED_AT,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (method === "PUT" && url.includes("/notes/")) {
+          const parsed = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+            path: string;
+            kind: "item";
+            body: string;
+            revision: number;
+          };
+          const noteId = url.split("/notes/")[1] ?? "note-1";
+          callOrder.push(`note:${parsed.body}`);
+          savedNotes.set(noteId, {
+            id: noteId,
+            path: parsed.path,
+            body: parsed.body,
+            revision: parsed.revision,
+          });
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                note: {
+                  id: noteId,
+                  runId: "run-rt-1",
+                  path: parsed.path,
+                  kind: parsed.kind,
+                  body: parsed.body,
+                  revision: parsed.revision,
+                  createdAt: STARTED_AT,
+                  updatedAt: STARTED_AT,
+                },
+                changeSeq: 2,
+                serverTime: STARTED_AT,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (method === "POST" && url.endsWith("/finish")) {
+          callOrder.push("finish");
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                run: { ...makeRunSnapshot(true).run, completedAt: STARTED_AT },
+                didComplete: true,
+                serverTime: STARTED_AT,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        const snap = makeRunSnapshot(false);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ...snap,
+              notes: Array.from(savedNotes.values()).map((n) => ({
+                id: n.id,
+                runId: "run-rt-1",
+                path: n.path,
+                kind: "item",
+                body: n.body,
+                revision: n.revision,
+                createdAt: STARTED_AT,
+                updatedAt: STARTED_AT,
+              })),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      });
+
+    // (a) Type note then click Done immediately -> note must be saved BEFORE finish
+    const fakeChannel = createFakeRealtimeChannel({ initialMode: "live" });
+    const client = new MeetingHudApiClient({ fetchImpl: makeMockFetch() });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const firstRender = render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/meet/run/run-rt-1"]}>
+          <Routes>
+            <Route
+              path="/meet/run/:runId"
+              element={
+                <MeetingHudPage
+                  client={client}
+                  watchChannel={fakeChannel.watchChannel}
+                />
+              }
+            />
+            <Route path="/meet/summary/:runId" element={<div>Summary Route</div>} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("textbox", { name: /Notes/i })).toBeTruthy();
+    });
+
+    fireEvent.change(screen.getByRole("textbox", { name: /Notes/i }), {
+      target: { value: "Last second decision" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Done — export meeting summary/i }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Summary Route")).toBeTruthy();
+    });
+    expect(callOrder).toEqual(["note:Last second decision", "finish"]);
+
+    firstRender.unmount();
+    window.localStorage.clear();
+    savedNotes.clear();
+    callOrder.length = 0;
+
+    // (b) Type note then unmount/remount before debounce -> draft is re-sent on mount
+    const clientB = new MeetingHudApiClient({ fetchImpl: makeMockFetch() });
+    const queryClientB1 = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const fakeChannelB = createFakeRealtimeChannel({ initialMode: "live" });
+
+    const mount1 = render(
+      <QueryClientProvider client={queryClientB1}>
+        <MemoryRouter initialEntries={["/meet/run/run-rt-1"]}>
+          <Routes>
+            <Route
+              path="/meet/run/:runId"
+              element={
+                <MeetingHudPage
+                  client={clientB}
+                  watchChannel={fakeChannelB.watchChannel}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("textbox", { name: /Notes/i })).toBeTruthy();
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: /Notes/i }), {
+      target: { value: "Survives reload" },
+    });
+    mount1.unmount();
+
+    // Remount fresh instance
+    const queryClientB2 = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClientB2}>
+        <MemoryRouter initialEntries={["/meet/run/run-rt-1"]}>
+          <Routes>
+            <Route
+              path="/meet/run/:runId"
+              element={
+                <MeetingHudPage
+                  client={clientB}
+                  watchChannel={fakeChannelB.watchChannel}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(callOrder).toContain("note:Survives reload");
+    });
+    expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: /Notes/i }).value).toBe(
+      "Survives reload",
+    );
+  });
+
+  it("shows visible Not saved status on permanent 403 refusal without blocking later ops (F4/F5)", async () => {
+    const fakeChannel = createFakeRealtimeChannel({ initialMode: "live" });
+    let spinOffSaved = false;
+    const mockFetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/realtime-grant")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              channel: "run.run-rt-1",
+              token: "grant-1",
+              expiresAt: "2026-12-21T12:00:00.000Z",
+              serverTime: STARTED_AT,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (method === "POST" && url.endsWith("/events")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ error: "forbidden", message: "Event rejected by server" }),
+            { status: 403, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (method === "PUT" && url.includes("/notes/")) {
+        spinOffSaved = true;
+        const parsed = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { body: string };
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              note: {
+                id: "sp-1",
+                runId: "run-rt-1",
+                path: "check-in/alice",
+                kind: "spin-off",
+                body: parsed.body,
+                revision: 1,
+                createdAt: STARTED_AT,
+                updatedAt: STARTED_AT,
+              },
+              changeSeq: 3,
+              serverTime: STARTED_AT,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(makeRunSnapshot(false)), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+
+    const client = new MeetingHudApiClient({ fetchImpl: mockFetch });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/meet/run/run-rt-1"]}>
+          <Routes>
+            <Route
+              path="/meet/run/:runId"
+              element={
+                <MeetingHudPage
+                  client={client}
+                  watchChannel={fakeChannel.watchChannel}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Mark Alice complete" })).toBeTruthy();
+    });
+
+    // Trigger 403 event refusal
+    fireEvent.click(screen.getByRole("button", { name: "Mark Alice complete" }));
+
+    await waitFor(() => {
+      const status = document.querySelector(".hud-sync-status");
+      expect(status?.getAttribute("data-sync-status")).toBe("not-saved");
+      expect(status?.textContent).toMatch(/Not saved/i);
+    });
+    expect(screen.getByText(/Event rejected by server/i)).toBeTruthy();
+
+    // Subsequent spin-off still saves cleanly without being blocked
+    fireEvent.change(screen.getByLabelText(/Capture spin-off/i), {
+      target: { value: "Follow up later" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add spin-off" }));
+
+    await waitFor(() => {
+      expect(spinOffSaved).toBe(true);
+    });
+
+    // Dismissing the parked error clears Not saved
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => {
+      const status = document.querySelector(".hud-sync-status");
+      expect(status?.getAttribute("data-sync-status")).toBe("live");
+    });
+  });
+
+  it("drops acknowledged local note draft so remote edits from device 2 appear, and honors remote activePath (F6/F8)", async () => {
+    const fakeChannel = createFakeRealtimeChannel({ initialMode: "live" });
+    let serverSnapshot: RunSnapshotDto = makeRunSnapshot(false);
+
+    const mockFetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/realtime-grant")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              channel: "run.run-rt-1",
+              token: "grant-1",
+              expiresAt: "2026-12-21T12:00:00.000Z",
+              serverTime: STARTED_AT,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (method === "PUT" && url.includes("/notes/")) {
+        const parsed = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+          path: string;
+          kind: "item";
+          body: string;
+          revision: number;
+        };
+        const noteId = url.split("/notes/")[1] ?? "note-check-in-alice";
+        serverSnapshot = {
+          ...serverSnapshot,
+          run: { ...serverSnapshot.run, changeSeq: serverSnapshot.run.changeSeq + 1 },
+          notes: [
+            {
+              id: noteId,
+              runId: "run-rt-1",
+              path: parsed.path,
+              kind: parsed.kind,
+              body: parsed.body,
+              revision: parsed.revision,
+              createdAt: STARTED_AT,
+              updatedAt: STARTED_AT,
+            },
+          ],
+        };
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              note: serverSnapshot.notes[0],
+              changeSeq: serverSnapshot.run.changeSeq,
+              serverTime: STARTED_AT,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(serverSnapshot), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+
+    const client = new MeetingHudApiClient({ fetchImpl: mockFetch });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { container } = render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/meet/run/run-rt-1"]}>
+          <Routes>
+            <Route
+              path="/meet/run/:runId"
+              element={
+                <MeetingHudPage
+                  client={client}
+                  watchChannel={fakeChannel.watchChannel}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("textbox", { name: /Notes/i })).toBeTruthy();
+    });
+
+    // Device 1 types and lets debounce flush
+    fireEvent.change(screen.getByRole("textbox", { name: /Notes/i }), {
+      target: { value: "From device 1" },
+    });
+    await waitFor(() => {
+      expect(serverSnapshot.notes[0]?.body).toBe("From device 1");
+    });
+
+    // Device 2 updates the same note AND changes activePath to check-in/bob
+    serverSnapshot = {
+      ...serverSnapshot,
+      run: {
+        ...serverSnapshot.run,
+        activePath: "check-in/bob",
+        changeSeq: serverSnapshot.run.changeSeq + 1,
+      },
+      notes: [
+        {
+          id: serverSnapshot.notes[0]?.id ?? "note-check-in-alice",
+          runId: "run-rt-1",
+          path: "check-in/alice",
+          kind: "item",
+          body: "Updated by device 2",
+          revision: (serverSnapshot.notes[0]?.revision ?? 1) + 1,
+          createdAt: STARTED_AT,
+          updatedAt: STARTED_AT,
+        },
+      ],
+    };
+
+    await act(async () => {
+      await fakeChannel.emitChange("run.run-rt-1", serverSnapshot.run.changeSeq);
+    });
+
+    // Remote activePath is honored
+    await waitFor(() => {
+      expect(
+        container
+          .querySelector('[data-leaf-path="check-in/bob"]')
+          ?.getAttribute("aria-current"),
+      ).toBe("true");
+    });
+
+    // Switch back to Alice to verify device 2's note wasn't shadowed by stale local state
+    fireEvent.click(container.querySelector('[data-leaf-path="check-in/alice"]') as Element);
+    await waitFor(() => {
+      expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: /Notes/i }).value).toBe(
+        "Updated by device 2",
+      );
+    });
+  });
+
+  it("provides Share and Replace link actions in HudHeader wired to createShareLink and rotateShareLink (F12)", async () => {
+    const fakeChannel = createFakeRealtimeChannel({ initialMode: "live" });
+    const calledEndpoints: string[] = [];
+    const mockFetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (url.endsWith("/realtime-grant")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              channel: "run.run-rt-1",
+              token: "grant-1",
+              expiresAt: "2026-12-21T12:00:00.000Z",
+              serverTime: STARTED_AT,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (init?.method === "POST" && url.endsWith("/share-link")) {
+        calledEndpoints.push("create");
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              runId: "run-rt-1",
+              shareToken: "share-tok-v1",
+              serverTime: STARTED_AT,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (init?.method === "POST" && url.endsWith("/share-link/rotate")) {
+        calledEndpoints.push("rotate");
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              runId: "run-rt-1",
+              shareToken: "share-tok-v2",
+              serverTime: STARTED_AT,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(makeRunSnapshot(false)), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+
+    const client = new MeetingHudApiClient({ fetchImpl: mockFetch });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/meet/run/run-rt-1"]}>
+          <Routes>
+            <Route
+              path="/meet/run/:runId"
+              element={
+                <MeetingHudPage
+                  client={client}
+                  watchChannel={fakeChannel.watchChannel}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Share" })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Share" }));
+    await waitFor(() => {
+      expect(screen.getByText(/\/meet\/share\/share-tok-v1/)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Replace link/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/\/meet\/share\/share-tok-v2/)).toBeTruthy();
+    });
+    expect(calledEndpoints).toEqual(["create", "rotate"]);
   });
 });

@@ -4,11 +4,6 @@
   "description": "Default window capabilities for the Done When desktop HUD window.",
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "core:window:allow-set-always-on-top",
-    "core:window:allow-set-ignore-cursor-events",
-    "core:window:allow-set-size",
-    "core:window:allow-set-position",
-    "core:window:allow-current-monitor"
+    "core:default"
   ]
 }

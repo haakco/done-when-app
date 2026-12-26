@@ -71,7 +71,7 @@ type testEnv struct {
 	nowNano atomic.Int64
 }
 
-func setupTestEnv(t *testing.T, internalToken string) *testEnv {
+func setupTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
@@ -94,7 +94,6 @@ func setupTestEnv(t *testing.T, internalToken string) *testEnv {
 	env.store = items.NewStore(pool)
 	env.svc = items.NewService(env.store, fakeForecaster{}, fakeModelCalc{}, nowFn)
 	env.handler = items.NewHandler(env.svc, items.HandlerConfig{
-		InternalToken:  internalToken,
 		Now:            nowFn,
 		WriteErrorHook: func(_ *http.Request, err error) { t.Logf("internal error: %v", err) },
 		VerifyAccount: func(_ context.Context, tok string) (items.AccountIdentity, error) {
@@ -162,7 +161,7 @@ func createCounter(t *testing.T, h http.Handler, name string, targetVal float64,
 }
 
 func TestOwnerShareAndCrossItemIsolation(t *testing.T) {
-	env := setupTestEnv(t, "secret-expire")
+	env := setupTestEnv(t)
 	a := createCounter(t, env.handler, "Counter A", 10, 3600, "")
 	b := createCounter(t, env.handler, "Counter B", 20, 3600, "")
 
@@ -272,7 +271,7 @@ func TestOwnerShareAndCrossItemIsolation(t *testing.T) {
 }
 
 func TestMeasurementsForecastAlertsAndExpiry(t *testing.T) {
-	env := setupTestEnv(t, "internal-tok-123")
+	env := setupTestEnv(t)
 	c := createCounter(t, env.handler, "Expiring Counter", 10, 120, "")
 	keep := createCounter(t, env.handler, "Live Counter", 100, 86400, "")
 	authOwner := map[string]string{"Authorization": "Bearer " + c.OwnerToken}
@@ -325,16 +324,6 @@ func TestMeasurementsForecastAlertsAndExpiry(t *testing.T) {
 		t.Fatalf("expected 2 alert deliveries, got %d: %+v", len(delivs.Deliveries), delivs.Deliveries)
 	}
 
-	// Internal expire fails closed without valid token.
-	noTok := doReq(t, env.handler, http.MethodPost, "/api/v1/internal/expire", nil, nil)
-	if noTok.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 without internal token, got %d", noTok.Code)
-	}
-	disabledEnv := setupTestEnv(t, "")
-	if dis := doReq(t, disabledEnv.handler, http.MethodPost, "/api/v1/internal/expire", nil, map[string]string{"Authorization": "Bearer anything"}); dis.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 when internal token unset, got %d", dis.Code)
-	}
-
 	// Capture internal item ID before expiring so we can assert every child table cascaded to zero.
 	var expiredItemID int64
 	if err := env.pool.QueryRow(t.Context(), `SELECT id FROM dw_items WHERE uuid = $1::uuid`, c.Item.Item.ItemUUID).Scan(&expiredItemID); err != nil {
@@ -355,16 +344,12 @@ func TestMeasurementsForecastAlertsAndExpiry(t *testing.T) {
 
 	// Advance clock past c's 120s idle expiry; keep stays alive.
 	env.nowNano.Store(env.svc.Now().Add(5 * time.Minute).UnixNano())
-	expRec := doReq(t, env.handler, http.MethodPost, "/api/v1/internal/expire", nil, map[string]string{
-		"Authorization": "Bearer internal-tok-123",
-	})
-	if expRec.Code != http.StatusOK {
-		t.Fatalf("expire: %d %s", expRec.Code, expRec.Body.String())
+	deleted, err := env.svc.ExpireIdle(t.Context(), env.svc.Now())
+	if err != nil {
+		t.Fatalf("expire: %v", err)
 	}
-	var expResp items.ExpireResponse
-	_ = json.Unmarshal(expRec.Body.Bytes(), &expResp)
-	if expResp.Deleted < 1 {
-		t.Fatalf("expected at least 1 expired item deleted, got %d", expResp.Deleted)
+	if deleted < 1 {
+		t.Fatalf("expected at least 1 expired item deleted, got %d", deleted)
 	}
 
 	// Expired item and all children are gone; live item remains accessible.
@@ -390,7 +375,7 @@ func TestMeasurementsForecastAlertsAndExpiry(t *testing.T) {
 }
 
 func TestCollectionPlanAndModelFlows(t *testing.T) {
-	env := setupTestEnv(t, "tok")
+	env := setupTestEnv(t)
 	part := createCounter(t, env.handler, "Plan Part", 5, 3600, "acct-a")
 
 	// Dashboard (link_collection) add entry and read child via collection share token.
@@ -430,7 +415,7 @@ func TestCollectionPlanAndModelFlows(t *testing.T) {
 	planAuth := map[string]string{"Authorization": "Bearer " + plan.OwnerToken}
 	if r := doReq(t, env.handler, http.MethodPatch, "/api/v1/app/item/plan", items.PlanUpdateRequest{
 		ExpectedRevision: 1,
-		Parts:            []items.PlanUpdatePartRequest{{ItemUUID: part.Item.Item.ItemUUID, Required: true, Prerequisites: []string{}}},
+		Parts:            []items.PlanUpdatePartRequest{{ItemUUID: part.Item.Item.ItemUUID, Required: true, Prerequisites: []string{}, LinkToken: part.ShareToken}},
 	}, planAuth); r.Code != http.StatusOK {
 		t.Fatalf("update plan: %d %s", r.Code, r.Body.String())
 	}

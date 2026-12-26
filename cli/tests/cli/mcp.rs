@@ -97,3 +97,25 @@ fn version_fallback_and_protocol_errors() {
     assert_eq!(replies[1]["error"]["code"], -32601);
     assert_eq!(replies[2]["error"]["code"], -32700);
 }
+
+#[test]
+fn malformed_date_returns_clean_error_without_panicking() {
+    let api = FakeApi::start();
+    let dir = temp_config_dir();
+    let lines = vec![
+        call(
+            1,
+            "add_measurement",
+            json!({ "item": "item-0", "value": 10, "at": "2026-01-0é" }),
+        ),
+        call(
+            2,
+            "create_counter",
+            json!({ "name": "BadDate", "target": 10, "deadline": "2026-01-0é" }),
+        ),
+    ];
+    let replies = serve(&api, &dir, &lines);
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["error"]["code"], -32602);
+    assert_eq!(replies[1]["result"]["isError"], true);
+}

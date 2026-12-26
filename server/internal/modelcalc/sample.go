@@ -128,17 +128,24 @@ func validateSource(source *InputSource) error {
 	if source == nil {
 		return errors.New("bound input needs a source")
 	}
-	if source.Kind != SourceCounterForecast {
-		return fmt.Errorf("source kind must be %q", SourceCounterForecast)
-	}
 	if !uuidPattern.MatchString(source.ProjectUUID) {
 		return errors.New("source projectUuid must be a lowercase UUID")
 	}
-	switch source.Field {
-	case FieldCompletionDays, FieldDeadlineProbability, FieldRatePerDay:
+	switch source.Kind {
+	case SourceCounterForecast:
+		switch source.Field {
+		case FieldCompletionDays, FieldDeadlineProbability, FieldRatePerDay:
+			return nil
+		default:
+			return fmt.Errorf("unsupported source field %q", source.Field)
+		}
+	case SourceModelOutput:
+		if !quantityNamePattern.MatchString(string(source.Field)) {
+			return fmt.Errorf("unsupported model output field %q", source.Field)
+		}
 		return nil
 	default:
-		return fmt.Errorf("unsupported source field %q", source.Field)
+		return fmt.Errorf("source kind must be %q or %q", SourceCounterForecast, SourceModelOutput)
 	}
 }
 
@@ -151,7 +158,6 @@ func requireFinitePtr(label string, v *float64) error {
 
 type preparedInput struct {
 	draw  func(rng *rand.Rand) float64
-	point float64
 	scale float64
 	bound bool
 }
@@ -164,7 +170,7 @@ func prepareInput(input *QuantityInput) preparedInput {
 	switch input.Shape {
 	case ShapeFixed, ShapePoint:
 		v := *input.Value
-		return preparedInput{draw: func(*rand.Rand) float64 { return v }, point: v, scale: scale}
+		return preparedInput{draw: func(*rand.Rand) float64 { return v }, scale: scale}
 	case ShapeRange:
 		return prepareRangeInput(input, scale)
 	case ShapeProportion:
@@ -172,14 +178,12 @@ func prepareInput(input *QuantityInput) preparedInput {
 		beta := float64(*input.Trials-*input.Successes) + 1
 		return preparedInput{
 			draw:  func(rng *rand.Rand) float64 { return sampleBeta(rng, alpha, beta) },
-			point: alpha / (alpha + beta),
 			scale: scale,
 		}
 	case ShapeSamples:
 		samples := append([]float64(nil), input.Samples...)
 		return preparedInput{
 			draw:  func(rng *rand.Rand) float64 { return samples[rng.IntN(len(samples))] },
-			point: meanOf(samples),
 			scale: scale,
 		}
 	case ShapeBound:
@@ -200,7 +204,6 @@ func prepareRangeInput(input *QuantityInput, scale float64) preparedInput {
 		mean, sd := (lo+hi)/2, (hi-lo)/(2*rangeZ)
 		return preparedInput{
 			draw:  func(rng *rand.Rand) float64 { return mean + rng.NormFloat64()*sd },
-			point: mean,
 			scale: scale,
 		}
 	case DistLogNormal:
@@ -208,7 +211,6 @@ func prepareRangeInput(input *QuantityInput, scale float64) preparedInput {
 		mu, sigma := (logLo+logHi)/2, (logHi-logLo)/(2*rangeZ)
 		return preparedInput{
 			draw:  func(rng *rand.Rand) float64 { return math.Exp(mu + rng.NormFloat64()*sigma) },
-			point: math.Exp(mu),
 			scale: scale,
 		}
 	case DistUniform:
@@ -216,14 +218,12 @@ func prepareRangeInput(input *QuantityInput, scale float64) preparedInput {
 		minV, maxV := lo-0.05*width, hi+0.05*width
 		return preparedInput{
 			draw:  func(rng *rand.Rand) float64 { return minV + rng.Float64()*(maxV-minV) },
-			point: (lo + hi) / 2,
 			scale: scale,
 		}
 	case DistTriangular:
 		mode := resolveMode(input.Mode, lo, hi)
 		return preparedInput{
 			draw:  func(rng *rand.Rand) float64 { return sampleTriangular(rng, lo, mode, hi) },
-			point: mode,
 			scale: scale,
 		}
 	case DistPERT:
@@ -232,7 +232,6 @@ func prepareRangeInput(input *QuantityInput, scale float64) preparedInput {
 		beta := 1 + 4*(hi-mode)/(hi-lo)
 		return preparedInput{
 			draw:  func(rng *rand.Rand) float64 { return lo + sampleBeta(rng, alpha, beta)*(hi-lo) },
-			point: (lo + 4*mode + hi) / 6,
 			scale: scale,
 		}
 	default:

@@ -1,7 +1,7 @@
 //! Local SQLite cache and durable FIFO outbox for offline-first Done When clients.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS local_meeting_runs (
     active_path TEXT,
     completed_at TEXT,
     change_seq INTEGER NOT NULL,
+    last_pulled_seq INTEGER NOT NULL DEFAULT 0,
     finish_summary_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -93,7 +94,8 @@ CREATE TABLE IF NOT EXISTS outbox_ops (
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT
+    last_error TEXT,
+    status TEXT NOT NULL DEFAULT 'pending'
 );
 "#;
 
@@ -158,6 +160,33 @@ impl OutboxOpKind {
     }
 }
 
+/// Queue status for an operation in `outbox_ops`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutboxOpStatus {
+    Pending,
+    Parked,
+}
+
+impl OutboxOpStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Parked => "parked",
+        }
+    }
+
+    pub fn parse(raw: &str) -> ClientResult<Self> {
+        match raw {
+            "pending" => Ok(Self::Pending),
+            "parked" => Ok(Self::Parked),
+            other => Err(ClientError::InvalidInput(format!(
+                "unknown outbox status: {other}"
+            ))),
+        }
+    }
+}
+
 /// One queued mutation stored in `outbox_ops`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxOp {
@@ -168,6 +197,7 @@ pub struct OutboxOp {
     pub created_at: DateTime<Utc>,
     pub attempts: i64,
     pub last_error: Option<String>,
+    pub status: OutboxOpStatus,
 }
 
 /// SQLite-backed local cache and durable outbox queue.
@@ -176,16 +206,50 @@ pub struct LocalStore {
 }
 
 impl LocalStore {
+    /// Compute the isolated SQLite database path for a `(host, owner_key)` pair:
+    /// `<data_dir>/profiles/<sha256(host|owner)>/meetings.db`.
+    pub fn scoped_db_path(data_dir: impl AsRef<Path>, host: &str, owner_key: &str) -> PathBuf {
+        let norm_host = host.trim().trim_end_matches('/').to_ascii_lowercase();
+        let norm_owner = owner_key.trim();
+        let material = format!(
+            "{}:{}\0{}:{}",
+            norm_host.len(),
+            norm_host,
+            norm_owner.len(),
+            norm_owner
+        );
+        let profile = crate::sync::sha256_hex(&material);
+        data_dir
+            .as_ref()
+            .join("profiles")
+            .join(profile)
+            .join("meetings.db")
+    }
+
+    /// Open (or create) the isolated local SQLite database for `(host, owner_key)`.
+    pub fn open_scoped(
+        data_dir: impl AsRef<Path>,
+        host: &str,
+        owner_key: &str,
+    ) -> ClientResult<Self> {
+        Self::open(Self::scoped_db_path(data_dir, host, owner_key))
+    }
+
     /// Open (or create) the local SQLite database at `path` with WAL mode enabled.
+    /// On Unix, restricts parent directory permissions to `0700` and database file
+    /// permissions to `0600`.
     pub fn open(path: impl AsRef<Path>) -> ClientResult<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)?;
+            create_private_dir(parent)?;
         }
+        ensure_private_file(path)?;
         let conn = Connection::open(path)?;
-        Self::init(conn)
+        let store = Self::init(conn)?;
+        tighten_db_permissions(path)?;
+        Ok(store)
     }
 
     /// Open an isolated in-memory SQLite database for tests.
@@ -198,6 +262,18 @@ impl LocalStore {
         conn.busy_timeout(Duration::from_millis(3000))?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA_SQL)?;
+        ensure_column(
+            &conn,
+            "outbox_ops",
+            "status",
+            "ALTER TABLE outbox_ops ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'",
+        )?;
+        ensure_column(
+            &conn,
+            "local_meeting_runs",
+            "last_pulled_seq",
+            "ALTER TABLE local_meeting_runs ADD COLUMN last_pulled_seq INTEGER NOT NULL DEFAULT 0",
+        )?;
         Ok(Self { conn })
     }
 
@@ -390,6 +466,25 @@ impl LocalStore {
         Ok(max_seq)
     }
 
+    /// Highest server-confirmed event sequence pulled by `pull_run` for `run_id`.
+    pub fn last_pulled_seq(&self, run_id: &str) -> ClientResult<i64> {
+        let seq = self
+            .conn
+            .query_row(
+                "SELECT last_pulled_seq FROM local_meeting_runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        Ok(seq)
+    }
+
+    /// Advance `last_pulled_seq` for `run_id` monotonically from server-confirmed pull responses.
+    pub fn set_last_pulled_seq(&self, run_id: &str, seq: i64) -> ClientResult<()> {
+        set_last_pulled_seq_conn(&self.conn, run_id, seq)
+    }
+
     pub fn list_notes(&self, run_id: &str) -> ClientResult<Vec<RunNote>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, run_id, path, kind, body, revision, created_at, updated_at
@@ -497,9 +592,20 @@ impl LocalStore {
     }
 
     pub fn pending_outbox_count(&self) -> ClientResult<usize> {
-        let count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM outbox_ops", [], |r| r.get(0))?;
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM outbox_ops WHERE status = 'pending'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count.max(0)).unwrap_or(0))
+    }
+
+    pub fn parked_outbox_count(&self) -> ClientResult<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM outbox_ops WHERE status = 'parked'",
+            [],
+            |r| r.get(0),
+        )?;
         Ok(usize::try_from(count.max(0)).unwrap_or(0))
     }
 
@@ -507,7 +613,7 @@ impl LocalStore {
         let exists: Option<i64> = self
             .conn
             .query_row(
-                "SELECT 1 FROM outbox_ops WHERE run_id = ?1 AND op_kind = ?2 LIMIT 1",
+                "SELECT 1 FROM outbox_ops WHERE run_id = ?1 AND op_kind = ?2 AND status = 'pending' LIMIT 1",
                 params![run_id, kind.as_str()],
                 |r| r.get(0),
             )
@@ -516,12 +622,21 @@ impl LocalStore {
     }
 
     pub fn list_outbox_ops(&self) -> ClientResult<Vec<OutboxOp>> {
+        self.list_outbox_ops_by_status(OutboxOpStatus::Pending)
+    }
+
+    pub fn list_parked_ops(&self) -> ClientResult<Vec<OutboxOp>> {
+        self.list_outbox_ops_by_status(OutboxOpStatus::Parked)
+    }
+
+    fn list_outbox_ops_by_status(&self, status: OutboxOpStatus) -> ClientResult<Vec<OutboxOp>> {
         let mut stmt = self.conn.prepare(
-            "SELECT seq, run_id, op_kind, payload_json, created_at, attempts, last_error
+            "SELECT seq, run_id, op_kind, payload_json, created_at, attempts, last_error, status
              FROM outbox_ops
+             WHERE status = ?1
              ORDER BY seq ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map(params![status.as_str()], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, Option<String>>(1)?,
@@ -530,11 +645,13 @@ impl LocalStore {
                 r.get::<_, String>(4)?,
                 r.get::<_, i64>(5)?,
                 r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (seq, run_id, op_kind, payload_json, created_at, attempts, last_error) = row?;
+            let (seq, run_id, op_kind, payload_json, created_at, attempts, last_error, status_raw) =
+                row?;
             out.push(OutboxOp {
                 seq,
                 run_id,
@@ -543,7 +660,22 @@ impl LocalStore {
                 created_at: parse_ts(&created_at)?,
                 attempts,
                 last_error,
+                status: OutboxOpStatus::parse(&status_raw)?,
             });
+        }
+        Ok(out)
+    }
+
+    pub fn parked_run_ids(&self) -> ClientResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT run_id
+             FROM outbox_ops
+             WHERE status = 'parked' AND run_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -559,6 +691,44 @@ impl LocalStore {
             "UPDATE outbox_ops SET attempts = attempts + 1, last_error = ?2 WHERE seq = ?1",
             params![seq, error],
         )?;
+        Ok(())
+    }
+
+    pub fn park_outbox_op(&self, seq: i64, error: &str) -> ClientResult<()> {
+        self.conn.execute(
+            "UPDATE outbox_ops
+             SET status = 'parked', attempts = attempts + 1, last_error = ?2
+             WHERE seq = ?1",
+            params![seq, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn retry_parked_op(&self, seq: i64) -> ClientResult<()> {
+        let updated = self.conn.execute(
+            "UPDATE outbox_ops
+             SET status = 'pending', last_error = NULL
+             WHERE seq = ?1 AND status = 'parked'",
+            params![seq],
+        )?;
+        if updated == 0 {
+            return Err(ClientError::NotFound(format!(
+                "parked outbox op {seq} not found"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn discard_parked_op(&self, seq: i64) -> ClientResult<()> {
+        let deleted = self.conn.execute(
+            "DELETE FROM outbox_ops WHERE seq = ?1 AND status = 'parked'",
+            params![seq],
+        )?;
+        if deleted == 0 {
+            return Err(ClientError::NotFound(format!(
+                "parked outbox op {seq} not found"
+            )));
+        }
         Ok(())
     }
 
@@ -850,6 +1020,96 @@ pub(crate) fn set_latest_run_id_conn(conn: &Connection, run_id: Option<&str>) ->
         "UPDATE local_session_state SET latest_run_id = ?1 WHERE singleton = 1",
         params![run_id],
     )?;
+    Ok(())
+}
+
+pub(crate) fn set_last_pulled_seq_conn(
+    conn: &Connection,
+    run_id: &str,
+    seq: i64,
+) -> ClientResult<()> {
+    conn.execute(
+        "UPDATE local_meeting_runs
+         SET last_pulled_seq = MAX(last_pulled_seq, ?2)
+         WHERE id = ?1",
+        params![run_id, seq],
+    )?;
+    Ok(())
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    alter_sql: &str,
+) -> ClientResult<()> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for row in rows {
+        if row? == column {
+            return Ok(());
+        }
+    }
+    conn.execute(alter_sql, [])?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> ClientResult<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> ClientResult<()> {
+    fs::create_dir_all(dir)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_private_file(path: &Path) -> ClientResult<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private_file(_path: &Path) -> ClientResult<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn tighten_db_permissions(path: &Path) -> ClientResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    let base = path.as_os_str();
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = base.to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar);
+        if let Err(err) = fs::set_permissions(&sidecar_path, fs::Permissions::from_mode(0o600))
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn tighten_db_permissions(_path: &Path) -> ClientResult<()> {
     Ok(())
 }
 

@@ -11,14 +11,19 @@ import (
 	"github.com/haakco/done-when-app/server/internal/model"
 )
 
-// ListMeetingTypes returns all active (non-deleted) meeting types for owner.
-func (s *Store) ListMeetingTypes(ctx context.Context, owner model.Owner) ([]model.MeetingTypeSummary, error) {
+// ListMeetingTypes returns a bounded page of active (non-deleted) meeting types for owner.
+func (s *Store) ListMeetingTypes(ctx context.Context, owner model.Owner, page model.PageParams) ([]model.MeetingTypeSummary, error) {
+	limit := page.Limit
+	if limit <= 0 {
+		limit = model.DefaultPageLimit
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, title, content_hash, version, created_at, updated_at
 		FROM meeting_types
 		WHERE owner_kind = $1 AND owner_id = $2 AND deleted_at IS NULL
-		ORDER BY id ASC`,
-		owner.Kind, owner.ID,
+		ORDER BY id ASC
+		LIMIT $3 OFFSET $4`,
+		owner.Kind, owner.ID, limit, page.Offset,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("store: list meeting types: %w", err)
@@ -57,7 +62,8 @@ func (s *Store) GetMeetingType(ctx context.Context, owner model.Owner, id string
 	return mt, nil
 }
 
-// SaveMeetingType inserts or updates a meeting type and records a version row atomically.
+// SaveMeetingType atomically inserts or updates a meeting type and records a version row.
+// Concurrent saves for the same (owner, id) serialize on the primary key without duplicate-key errors.
 func (s *Store) SaveMeetingType(ctx context.Context, owner model.Owner, mt model.MeetingType, now time.Time) (model.MeetingType, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -65,84 +71,50 @@ func (s *Store) SaveMeetingType(ctx context.Context, owner model.Owner, mt model
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	existing, found, err := loadMeetingTypeForUpdate(ctx, tx, owner, mt.ID)
+	var saved model.MeetingType
+	err = tx.QueryRow(ctx, `
+		INSERT INTO meeting_types (
+			owner_kind, owner_id, id, title, yaml_content, content_hash, version, created_at, updated_at, deleted_at
+		) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $7, NULL)
+		ON CONFLICT (owner_kind, owner_id, id) DO UPDATE
+		SET title        = EXCLUDED.title,
+		    yaml_content = EXCLUDED.yaml_content,
+		    content_hash = EXCLUDED.content_hash,
+		    version      = CASE
+		                       WHEN meeting_types.deleted_at IS NULL
+		                        AND meeting_types.content_hash = EXCLUDED.content_hash
+		                        AND meeting_types.title = EXCLUDED.title
+		                       THEN meeting_types.version
+		                       ELSE meeting_types.version + 1
+		                   END,
+		    updated_at   = CASE
+		                       WHEN meeting_types.deleted_at IS NULL
+		                        AND meeting_types.content_hash = EXCLUDED.content_hash
+		                        AND meeting_types.title = EXCLUDED.title
+		                       THEN meeting_types.updated_at
+		                       ELSE EXCLUDED.updated_at
+		                   END,
+		    deleted_at   = NULL
+		RETURNING id, title, yaml_content, content_hash, version, created_at, updated_at, deleted_at`,
+		owner.Kind, owner.ID, mt.ID, mt.Title, mt.YAMLContent, mt.ContentHash, now,
+	).Scan(
+		&saved.ID, &saved.Title, &saved.YAMLContent, &saved.ContentHash,
+		&saved.Version, &saved.CreatedAt, &saved.UpdatedAt, &saved.DeletedAt,
+	)
 	if err != nil {
-		return model.MeetingType{}, err
+		return model.MeetingType{}, fmt.Errorf("store: upsert meeting type: %w", err)
 	}
-	if found && existing.DeletedAt == nil && existing.ContentHash == mt.ContentHash && existing.Title == mt.Title {
-		return existing, nil
-	}
-	saved, err := upsertMeetingTypeTx(ctx, tx, owner, mt, existing, found, now)
-	if err != nil {
-		return model.MeetingType{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return model.MeetingType{}, fmt.Errorf("store: commit save meeting type: %w", err)
-	}
-	return saved, nil
-}
-
-func loadMeetingTypeForUpdate(ctx context.Context, tx pgx.Tx, owner model.Owner, id string) (model.MeetingType, bool, error) {
-	var existing model.MeetingType
-	err := tx.QueryRow(ctx, `
-		SELECT id, title, yaml_content, content_hash, version, created_at, updated_at, deleted_at
-		FROM meeting_types
-		WHERE owner_kind = $1 AND owner_id = $2 AND id = $3
-		FOR UPDATE`,
-		owner.Kind, owner.ID, id,
-	).Scan(&existing.ID, &existing.Title, &existing.YAMLContent, &existing.ContentHash, &existing.Version, &existing.CreatedAt, &existing.UpdatedAt, &existing.DeletedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return model.MeetingType{}, false, nil
-	}
-	if err != nil {
-		return model.MeetingType{}, false, fmt.Errorf("store: lock meeting type: %w", err)
-	}
-	return existing, true, nil
-}
-
-func upsertMeetingTypeTx(
-	ctx context.Context,
-	tx pgx.Tx,
-	owner model.Owner,
-	mt model.MeetingType,
-	existing model.MeetingType,
-	found bool,
-	now time.Time,
-) (model.MeetingType, error) {
-	saved := mt
-	saved.UpdatedAt = now
-	saved.DeletedAt = nil
-	if !found {
-		saved.Version = 1
-		saved.CreatedAt = now
-		_, err := tx.Exec(ctx, `
-			INSERT INTO meeting_types (owner_kind, owner_id, id, title, yaml_content, content_hash, version, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-			owner.Kind, owner.ID, saved.ID, saved.Title, saved.YAMLContent, saved.ContentHash, saved.Version, saved.CreatedAt, saved.UpdatedAt,
-		)
-		if err != nil {
-			return model.MeetingType{}, fmt.Errorf("store: insert meeting type: %w", err)
-		}
-	} else {
-		saved.Version = existing.Version + 1
-		saved.CreatedAt = existing.CreatedAt
-		_, err := tx.Exec(ctx, `
-			UPDATE meeting_types
-			SET title = $4, yaml_content = $5, content_hash = $6, version = $7, updated_at = $8, deleted_at = NULL
-			WHERE owner_kind = $1 AND owner_id = $2 AND id = $3`,
-			owner.Kind, owner.ID, saved.ID, saved.Title, saved.YAMLContent, saved.ContentHash, saved.Version, saved.UpdatedAt,
-		)
-		if err != nil {
-			return model.MeetingType{}, fmt.Errorf("store: update meeting type: %w", err)
-		}
-	}
-	_, err := tx.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		INSERT INTO meeting_type_versions (owner_kind, owner_id, type_id, version, yaml_content, content_hash, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (owner_kind, owner_id, type_id, version) DO NOTHING`,
 		owner.Kind, owner.ID, saved.ID, saved.Version, saved.YAMLContent, saved.ContentHash, now,
 	)
 	if err != nil {
 		return model.MeetingType{}, fmt.Errorf("store: insert meeting type version: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return model.MeetingType{}, fmt.Errorf("store: commit save meeting type: %w", err)
 	}
 	return saved, nil
 }
