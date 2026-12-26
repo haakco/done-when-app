@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use custd_sdk::{HostedAppDiscovery, KeyringTokenStore, NativeSignIn, TokenStore};
 use done_when_client::{
-    ClientSession, DoneWhenItemsClient, LocalStore, MeetingApiClient, SyncClient,
+    ANONYMOUS_OWNER_KEY, ClientResult, ClientSession, DoneWhenItemsClient, LocalStore,
+    MeetingApiClient, SyncClient,
 };
 use serde::{Deserialize, Serialize};
 
@@ -50,10 +51,10 @@ impl Context {
         token_store: Arc<dyn TokenStore>,
     ) -> Self {
         let host = host.into().trim_end_matches('/').to_owned();
-        let session = Arc::new(ClientSession::with_token_store(
-            &host,
-            Arc::clone(&token_store),
-        ));
+        let session = Arc::new(
+            ClientSession::with_token_store(&host, Arc::clone(&token_store))
+                .with_known_client_id(load_cached_client_id(&config_dir, &host)),
+        );
         Self {
             host,
             config_dir,
@@ -67,7 +68,8 @@ impl Context {
 
     fn rebuild_session(&mut self) {
         let mut session =
-            ClientSession::with_token_store(&self.host, Arc::clone(&self.token_store));
+            ClientSession::with_token_store(&self.host, Arc::clone(&self.token_store))
+                .with_known_client_id(load_cached_client_id(&self.config_dir, &self.host));
         if let Some(ref url) = self.api_url {
             session = session.with_api_base_url(url.clone());
         }
@@ -152,19 +154,15 @@ impl Context {
         self.session.native_sign_in().map_err(Into::into)
     }
 
-    /// The current access token for this host, refreshed automatically when expiring, or `None`
-    /// when nobody is signed in (or the host has no native sign-in / no keyring is present).
-    pub fn access_token(&self) -> CliResult<Option<String>> {
-        self.session.access_token().map_err(Into::into)
-    }
-
-    /// Whether a live signed-in session is available for this host.
-    /// Does not fail when Custd discovery is unreachable if an explicit `api_url` was supplied.
+    /// Whether a live signed-in session is available for this host. With an explicit `api_url`
+    /// an unreachable discovery host does not fail a machine that never signed in.
     pub fn signed_in(&self) -> CliResult<bool> {
-        if self.api_url.is_some() {
-            return Ok(self.session.access_token().ok().flatten().is_some());
+        match self.session.signed_in() {
+            Err(error) if self.api_url.is_some() && self.session.never_signed_in(&error) => {
+                Ok(false)
+            }
+            result => result.map_err(Into::into),
         }
-        self.session.signed_in().map_err(Into::into)
     }
 
     /// HTTP client for Done When's own `/api/v1/app/*` API, with the signed-in user's token
@@ -174,52 +172,58 @@ impl Context {
         self.session.items_client().map_err(Into::into)
     }
 
-    /// Stable local DB owner identity key for this context (`owner:<hash>`, `account:sub:<sub>`,
-    /// `account:tok:<hash>`, or `anonymous`). Uses cached non-secret `client_id` metadata so
-    /// offline commands still open the right signed-in account's database.
-    pub fn meeting_owner_key(&self) -> String {
-        let cached_cid = load_cached_client_id(&self.config_dir, &self.host);
-        let (owner_key, discovered_cid) = self
-            .session
-            .owner_identity_with_client_id(cached_cid.as_deref());
-        if let Some(cid) = discovered_cid
-            && cached_cid.as_deref() != Some(cid.as_str())
+    /// Local database owner key for this context: the owner token's, else the account's.
+    pub fn meeting_owner_key(&self) -> CliResult<String> {
+        self.known_identity(self.session.owner_identity())
+    }
+
+    /// `login` records the client id, so a host that cannot be reached and has none recorded
+    /// was never signed in to here: that is anonymous, not an error.
+    fn known_identity(&self, identity: ClientResult<String>) -> CliResult<String> {
+        let owner_key = match identity {
+            Err(error) if self.session.never_signed_in(&error) => {
+                return Ok(ANONYMOUS_OWNER_KEY.to_owned());
+            }
+            result => result?,
+        };
+        if let Ok(Some(client_id)) = self.session.client_id()
+            && load_cached_client_id(&self.config_dir, &self.host).as_deref()
+                != Some(client_id.as_str())
         {
-            save_cached_client_id(&self.config_dir, &self.host, &cid);
+            save_cached_client_id(&self.config_dir, &self.host, &client_id);
         }
-        owner_key
+        Ok(owner_key)
     }
 
-    /// Record the discovered native `client_id` for `self.host` so offline commands and
-    /// sign-out can inspect/clear the credential store without network access.
+    /// Record the native `client_id` just signed in with, so offline commands and sign-out can
+    /// read or clear the credential store without the network.
     pub fn record_session_client_id(&self, client_id: &str) {
-        if !client_id.trim().is_empty() {
-            save_cached_client_id(&self.config_dir, &self.host, client_id);
-        }
+        save_cached_client_id(&self.config_dir, &self.host, client_id);
     }
 
-    /// Cached native `client_id` for `self.host`, if previously discovered.
-    pub fn cached_client_id(&self) -> Option<String> {
-        load_cached_client_id(&self.config_dir, &self.host)
-    }
-
-    /// Clear the stored sign-in credential for `self.host` (works online or offline).
+    /// Clear the stored sign-in credential for `self.host`.
     pub fn clear_sign_in_credentials(&self) -> CliResult<()> {
-        let cached_cid = self.cached_client_id();
-        self.session
-            .sign_out_with_client_id(cached_cid.as_deref())?;
-        Ok(())
+        self.session.sign_out().map_err(Into::into)
+    }
+
+    /// Local database of the signed-in account, whatever owner token is set.
+    pub fn account_db_path(&self) -> CliResult<PathBuf> {
+        let owner_key = self.known_identity(self.session.account_identity())?;
+        Ok(self.scoped_db_path(&owner_key))
+    }
+
+    fn scoped_db_path(&self, owner_key: &str) -> PathBuf {
+        LocalStore::scoped_db_path(&self.config_dir, self.session.api_base_url(), owner_key)
     }
 
     /// Isolated local SQLite database path scoped by `(api_base_url, owner_identity)`.
-    pub fn meeting_db_path(&self) -> PathBuf {
-        let owner_key = self.meeting_owner_key();
-        LocalStore::scoped_db_path(&self.config_dir, self.session.api_base_url(), &owner_key)
+    pub fn meeting_db_path(&self) -> CliResult<PathBuf> {
+        Ok(self.scoped_db_path(&self.meeting_owner_key()?))
     }
 
     /// Open the scoped local SQLite store, migrating a legacy `meetings.db` on first open.
     pub fn meeting_local_store(&self) -> CliResult<LocalStore> {
-        let owner_key = self.meeting_owner_key();
+        let owner_key = self.meeting_owner_key()?;
         Ok(LocalStore::open_scoped(
             &self.config_dir,
             self.session.api_base_url(),

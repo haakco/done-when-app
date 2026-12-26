@@ -5,7 +5,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use custd_sdk::{
-    HostedAppDiscovery, KeyringTokenStore, NativeSignIn, TokenStore, read_hosted_app_discovery,
+    HostedAppDiscovery, HostedNativeSignIn, KeyringTokenStore, NativeSignIn, StoredTokens,
+    TokenStore, read_hosted_app_discovery,
 };
 
 use crate::error::{ClientError, ClientResult};
@@ -19,6 +20,8 @@ pub const REALTIME_BASE_URL_ENV: &str = "DONE_WHEN_REALTIME_BASE_URL";
 pub const CUSTD_API_URL_ENV: &str = "CUSTD_API_URL";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CARD_BYTES: u64 = 4 << 20;
+/// Local database owner key used while nobody is signed in and no owner token is set.
+pub const ANONYMOUS_OWNER_KEY: &str = "anonymous";
 
 /// Client session holding the app host, optional API base override, owner token,
 /// credential store, and lazily cached discovery document.
@@ -29,6 +32,7 @@ pub struct ClientSession {
     api_base_url: Option<String>,
     realtime_base_url: Option<String>,
     owner_token: Option<String>,
+    known_client_id: Option<String>,
     discovery: OnceLock<HostedAppDiscovery>,
 }
 
@@ -56,6 +60,7 @@ impl ClientSession {
             api_base_url: None,
             realtime_base_url: None,
             owner_token: None,
+            known_client_id: None,
             discovery: OnceLock::new(),
         }
     }
@@ -87,6 +92,15 @@ impl ClientSession {
         } else {
             Some(trimmed)
         };
+        self
+    }
+
+    /// Native sign-in client id seen earlier for this host. It lets the credential store be
+    /// read without the network, so an offline session still knows whose data it is.
+    pub fn with_known_client_id(mut self, client_id: Option<String>) -> Self {
+        self.known_client_id = client_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
         self
     }
 
@@ -157,92 +171,78 @@ impl ClientSession {
         ))
     }
 
-    /// Current access token for this host, refreshed automatically when expiring, or `None`
-    /// when nobody is signed in (or the host has no native sign-in / no keyring is present).
-    pub fn access_token(&self) -> ClientResult<Option<String>> {
-        let Some(native) = self.discovery()?.native_sign_in.clone() else {
+    /// The host's published native registration; a host without a discovery document offers none.
+    fn native_registration(&self) -> ClientResult<Option<&HostedNativeSignIn>> {
+        match self.discovery() {
+            Ok(discovery) => Ok(discovery.native_sign_in.as_ref()),
+            Err(ClientError::Sdk(custd_sdk::Error::Api(error))) if error.status == 404 => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Native client id for this host: already discovered, remembered from earlier, or read now.
+    pub fn client_id(&self) -> ClientResult<Option<String>> {
+        if self.discovery.get().is_none() && self.known_client_id.is_some() {
+            return Ok(self.known_client_id.clone());
+        }
+        Ok(self.native_registration()?.map(|n| n.client_id.clone()))
+    }
+
+    /// The credential stored for this host. `None` means nobody is signed in; a credential
+    /// store that cannot be read is an error, never "signed out".
+    fn stored_credential(&self) -> ClientResult<Option<StoredTokens>> {
+        let Some(client_id) = self.client_id()? else {
             return Ok(None);
         };
-        let session = NativeSignIn::from_native(native, Arc::clone(&self.token_store));
-        Ok(session.access_token().ok())
+        self.token_store
+            .load(&client_id)
+            .map_err(|error| ClientError::SignIn(error.to_string()))
     }
 
-    /// Stable local DB owner identity key for this session.
-    ///
-    /// - Explicit `--owner-token` -> `owner:<sha256(token)>` (never touches signed-in credentials)
-    /// - Signed-in account (resolved via cached `client_id` or discovery) -> `account:sub:<sub>`
-    ///   for JWT access tokens or `account:tok:<sha256(token)>` for opaque tokens
-    /// - Unauthenticated / offline without cached credentials -> `anonymous`
-    ///
-    /// Returns `(owner_identity, discovered_client_id)`.
-    pub fn owner_identity_with_client_id(
-        &self,
-        cached_client_id: Option<&str>,
-    ) -> (String, Option<String>) {
-        if let Some(tok) = &self.owner_token {
-            return (format!("owner:{}", crate::sync::sha256_hex(tok)), None);
+    /// Current access token for this host, refreshed automatically when expiring, or `None`
+    /// when no credential is stored. Every other failure is returned.
+    pub fn access_token(&self) -> ClientResult<Option<String>> {
+        if self.stored_credential()?.is_none() {
+            return Ok(None);
         }
-        let known_client_id = self
-            .discovery
-            .get()
-            .and_then(|d| d.native_sign_in.as_ref())
-            .map(|n| n.client_id.clone())
-            .or_else(|| {
-                cached_client_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-            });
-
-        let client_id = match known_client_id {
-            Some(cid) => Some(cid),
-            None => self
-                .discovery()
-                .ok()
-                .and_then(|d| d.native_sign_in.as_ref())
-                .map(|n| n.client_id.clone()),
-        };
-
-        let Some(cid) = client_id else {
-            return ("anonymous".to_owned(), None);
-        };
-        match self.token_store.load(&cid) {
-            Ok(Some(stored)) if !stored.access_token.trim().is_empty() => {
-                (account_identity_from_token(&stored.access_token), Some(cid))
-            }
-            _ => ("anonymous".to_owned(), Some(cid)),
+        match self.native_sign_in()?.access_token() {
+            Ok(token) => Ok(Some(token)),
+            Err(custd_sdk::Error::Transport(message)) => Err(ClientError::Network(message)),
+            Err(error) => Err(ClientError::SignIn(error.to_string())),
         }
     }
 
-    /// Stable local DB owner identity key for this session.
-    pub fn owner_identity(&self) -> String {
-        self.owner_identity_with_client_id(None).0
+    /// Local database owner key for this session: `owner:<sha256(token)>` for an explicit
+    /// owner token, otherwise [`Self::account_identity`].
+    pub fn owner_identity(&self) -> ClientResult<String> {
+        match &self.owner_token {
+            Some(token) => Ok(format!("owner:{}", crate::sync::sha256_hex(token))),
+            None => self.account_identity(),
+        }
     }
 
-    /// Clears the stored sign-in credential for this host, falling back to `cached_client_id`
-    /// when offline so sign-out works without requiring network discovery.
-    pub fn sign_out_with_client_id(&self, cached_client_id: Option<&str>) -> ClientResult<()> {
-        if let Ok(native) = self.native_sign_in() {
-            native.sign_out()?;
-            return Ok(());
+    /// Owner key of the signed-in account, ignoring any owner token: `account:sub:<sub>` for
+    /// JWT access tokens, `account:tok:<sha256(token)>` for opaque ones, or
+    /// [`ANONYMOUS_OWNER_KEY`] when no credential is stored.
+    pub fn account_identity(&self) -> ClientResult<String> {
+        match self.stored_credential()? {
+            None => Ok(ANONYMOUS_OWNER_KEY.to_owned()),
+            Some(stored) if stored.access_token.trim().is_empty() => Err(ClientError::SignIn(
+                "the stored credential has no access token".to_owned(),
+            )),
+            Some(stored) => Ok(account_identity_from_token(&stored.access_token)),
         }
-        if let Some(cid) = cached_client_id.map(str::trim).filter(|s| !s.is_empty()) {
-            self.token_store.clear(cid)?;
-            return Ok(());
+    }
+
+    /// Clears the stored sign-in credential for this host, without the network when the client
+    /// id is already known.
+    pub fn sign_out(&self) -> ClientResult<()> {
+        if let Some(client_id) = self.client_id()? {
+            self.token_store
+                .clear(&client_id)
+                .map_err(|error| ClientError::SignIn(error.to_string()))?;
         }
         Ok(())
-    }
-
-    /// Current access token for sync operations, classifying transport-level discovery failures
-    /// as `ClientError::Network` so offline-first callers can fall back to local cache.
-    pub fn access_token_for_sync(&self) -> ClientResult<Option<String>> {
-        match self.access_token() {
-            Ok(token) => Ok(token),
-            Err(ClientError::Sdk(custd_sdk::Error::Transport(msg))) => {
-                Err(ClientError::Network(msg))
-            }
-            Err(err) => Err(err),
-        }
     }
 
     /// Whether a live signed-in session is available for this host.
@@ -250,15 +250,20 @@ impl ClientSession {
         Ok(self.access_token()?.is_some())
     }
 
+    /// Whether this session can only be anonymous: the host cannot say which client it signs in
+    /// with, and no sign-in was ever recorded here.
+    pub fn never_signed_in(&self, error: &ClientError) -> bool {
+        self.known_client_id.is_none() && self.discovery.get().is_none() && error.is_network()
+    }
+
     /// Client for Done When's own `/api/v1/app/*` routes (`api_base_url()`), attaching the
-    /// signed-in user's access token when available. When an explicit `api_base_url` is set,
-    /// an unreachable Custd discovery endpoint does not block link-token or anonymous requests.
+    /// signed-in user's access token when available. With an explicit `api_base_url`, a host
+    /// whose discovery is unreachable does not block a machine that never signed in.
     pub fn items_client(&self) -> ClientResult<DoneWhenItemsClient> {
         let client = DoneWhenItemsClient::new(self.api_base_url());
-        let user_token = if self.api_base_url.is_some() {
-            self.access_token().ok().flatten()
-        } else {
-            self.access_token()?
+        let user_token = match self.access_token() {
+            Err(error) if self.api_base_url.is_some() && self.never_signed_in(&error) => None,
+            result => result?,
         };
         Ok(match user_token {
             Some(token) => client.with_user_token(token),
@@ -461,5 +466,41 @@ mod tests {
             Some("https://custd-api.test".into())
         );
         assert_eq!(resolve_realtime_env_override(None, |_| None), None);
+    }
+
+    struct LockedStore;
+
+    impl TokenStore for LockedStore {
+        fn load(&self, _account: &str) -> custd_sdk::Result<Option<StoredTokens>> {
+            Err(custd_sdk::Error::Transport("keychain is locked".into()))
+        }
+        fn save(&self, _account: &str, _tokens: &StoredTokens) -> custd_sdk::Result<()> {
+            Err(custd_sdk::Error::Transport("keychain is locked".into()))
+        }
+        fn clear(&self, _account: &str) -> custd_sdk::Result<()> {
+            Err(custd_sdk::Error::Transport("keychain is locked".into()))
+        }
+    }
+
+    #[test]
+    fn only_a_missing_credential_counts_as_signed_out() {
+        let session = |store: Arc<dyn TokenStore>| {
+            ClientSession::with_token_store("http://127.0.0.1:1", store)
+                .with_known_client_id(Some("done-when-native".into()))
+        };
+        let signed_out = session(Arc::new(custd_sdk::MemoryTokenStore::default()));
+        assert_eq!(signed_out.access_token().unwrap(), None);
+        assert_eq!(signed_out.owner_identity().unwrap(), ANONYMOUS_OWNER_KEY);
+
+        let locked = session(Arc::new(LockedStore));
+        for error in [
+            locked.access_token().unwrap_err(),
+            locked.owner_identity().unwrap_err(),
+            locked.items_client().unwrap_err(),
+            locked.sign_out().unwrap_err(),
+        ] {
+            assert!(matches!(error, ClientError::SignIn(_)), "{error}");
+            assert!(!error.is_network());
+        }
     }
 }

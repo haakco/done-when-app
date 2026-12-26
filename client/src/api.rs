@@ -127,8 +127,7 @@ impl MeetingApiClient {
             return Self::new(base_url, None, Some(owner.to_owned()));
         }
         let provider_session = Arc::clone(&session);
-        Self::new(base_url, None, None)
-            .with_token_provider(move || provider_session.access_token_for_sync())
+        Self::new(base_url, None, None).with_token_provider(move || provider_session.access_token())
     }
 
     pub fn base_url(&self) -> &str {
@@ -361,13 +360,10 @@ impl MeetingApiClient {
     }
 
     fn resolve_bearer(&self) -> ClientResult<Option<String>> {
-        if let Some(provider) = &self.token_provider {
-            match provider() {
-                Ok(Some(token)) => return Ok(normalize_token(Some(token))),
-                Ok(None) => return Ok(self.bearer_token.clone()),
-                Err(_) if self.owner_token.is_some() => return Ok(None),
-                Err(err) => return Err(err),
-            }
+        if let Some(provider) = &self.token_provider
+            && let Some(token) = provider()?
+        {
+            return Ok(normalize_token(Some(token)));
         }
         Ok(self.bearer_token.clone())
     }

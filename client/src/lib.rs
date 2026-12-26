@@ -35,7 +35,7 @@ pub use items_api::{
 };
 pub use local_store::{LocalRunSnapshot, LocalStore, OutboxOp, OutboxOpKind};
 pub use session::{
-    CUSTD_API_URL_ENV, ClientSession, DEFAULT_HOST, REALTIME_BASE_URL_ENV,
+    ANONYMOUS_OWNER_KEY, CUSTD_API_URL_ENV, ClientSession, DEFAULT_HOST, REALTIME_BASE_URL_ENV,
     account_identity_from_token, derive_realtime_ws_url, fetch_card,
 };
 pub use sync::{FlushReport, SyncClient};

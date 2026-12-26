@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ClientError, ClientResult};
+use crate::items_api::USER_TOKEN_HEADER;
 use crate::session::ClientSession;
 
 const PROXY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -42,7 +43,9 @@ impl ClientSession {
     /// Executes an allowlisted relative HTTP request against `self.api_base_url()`.
     ///
     /// Preserves 4xx/5xx status codes and bodies so callers can interpret server JSON error
-    /// envelopes directly. Skips discovery/token lookup for `/.well-known/custd.json` to avoid
+    /// envelopes directly. The signed-in account travels as the bearer token, or in
+    /// `USER_TOKEN_HEADER` when the caller already sent an `Authorization` header (an item link
+    /// token); a caller can never set that header itself. Skips discovery/token lookup for `/.well-known/custd.json` to avoid
     /// recursive discovery requests.
     pub fn raw_request(
         &self,
@@ -58,11 +61,14 @@ impl ClientSession {
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
 
-        if !has_auth_header
-            && !is_discovery_path(validated_path)
-            && let Ok(Some(token)) = self.access_token()
+        if !is_discovery_path(validated_path)
+            && let Some(token) = self.access_token()?
         {
-            headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+            headers.push(if has_auth_header {
+                (USER_TOKEN_HEADER.to_owned(), token)
+            } else {
+                ("Authorization".to_owned(), format!("Bearer {token}"))
+            });
         }
 
         let url = format!("{}{}", self.api_base_url(), validated_path);
@@ -238,7 +244,7 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    use custd_sdk::MemoryTokenStore;
+    use custd_sdk::{MemoryTokenStore, StoredTokens, TokenStore};
 
     use super::*;
 
@@ -326,6 +332,18 @@ mod tests {
         }
     }
 
+    const NATIVE_DISCOVERY: &str = r#"{
+        "apiBaseUrl": "http://127.0.0.1:9", "host": "http://127.0.0.1:9", "siteUuid": "s-1",
+        "browserKey": "site_pk_test", "environment": "prod", "identityMode": "cookieless",
+        "capabilities": ["app_data", "sign_in"],
+        "nativeSignIn": {
+            "issuer": "http://127.0.0.1:9", "authorizationEndpoint": "http://127.0.0.1:9/auth",
+            "tokenEndpoint": "http://127.0.0.1:9/token", "deviceEndpoint": "http://127.0.0.1:9/device",
+            "endSessionEndpoint": "http://127.0.0.1:9/end", "clientId": "done-when-native",
+            "audience": "app-native", "redirectUris": ["http://localhost/callback"]
+        }
+    }"#;
+
     fn session_for(base_url: &str) -> ClientSession {
         ClientSession::with_token_store(base_url, Arc::new(MemoryTokenStore::default()))
     }
@@ -369,6 +387,7 @@ mod tests {
     #[test]
     fn forwards_allowed_methods_and_drops_disallowed_headers() {
         let (base_url, handle) = spawn_test_server(vec![
+            (200, "OK", "application/json", NATIVE_DISCOVERY),
             (200, "OK", "application/json", r#"{"ok":true}"#),
             (201, "Created", "application/json", r#"{"id":"run-1"}"#),
             (200, "OK", "application/json", r#"{"updated":true}"#),
@@ -411,7 +430,9 @@ mod tests {
         assert_eq!(r_del.status, 204);
         assert_eq!(r_del.body, "");
 
-        let captured = handle.join().expect("server join");
+        let mut captured = handle.join().expect("server join");
+        let discovery = captured.remove(0);
+        assert_eq!(discovery.target, DISCOVERY_PATH);
         assert_eq!(captured.len(), 4);
         assert_eq!(captured[0].method, "GET");
         assert_eq!(captured[1].method, "POST");
@@ -448,6 +469,7 @@ mod tests {
     #[test]
     fn preserves_4xx_error_envelopes_without_transport_error() {
         let (base_url, handle) = spawn_test_server(vec![
+            (200, "OK", "application/json", NATIVE_DISCOVERY),
             (
                 404,
                 "Not Found",
@@ -489,6 +511,69 @@ mod tests {
         );
 
         let _ = handle.join().expect("server join");
+    }
+
+    fn signed_in_session(base_url: &str, expires_at_unix: u64) -> ClientSession {
+        let store = MemoryTokenStore::default();
+        let tokens = StoredTokens {
+            access_token: "account-token".to_owned(),
+            refresh_token: None,
+            expires_at_unix,
+        };
+        store
+            .save("done-when-native", &tokens)
+            .expect("store credential");
+        ClientSession::with_token_store(base_url, Arc::new(store))
+    }
+
+    fn header<'a>(request: &'a CapturedRequest, name: &str) -> Vec<&'a str> {
+        request
+            .headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn the_account_travels_beside_an_item_link_token() {
+        let (base_url, handle) = spawn_test_server(vec![
+            (200, "OK", "application/json", NATIVE_DISCOVERY),
+            (200, "OK", "application/json", "{}"),
+            (200, "OK", "application/json", "{}"),
+        ]);
+        let session = signed_in_session(&base_url, 4_102_444_800);
+        let page_headers = vec![
+            ("Authorization".to_owned(), "Bearer own_link".to_owned()),
+            (USER_TOKEN_HEADER.to_owned(), "forged-by-page".to_owned()),
+        ];
+        session
+            .raw_request("POST", "/api/v1/app/item/claim", None, &page_headers)
+            .expect("link request");
+        session
+            .raw_request("GET", "/api/v1/library", None, &[])
+            .expect("account request");
+
+        let captured = handle.join().expect("server join");
+        assert_eq!(header(&captured[1], "authorization"), ["Bearer own_link"]);
+        assert_eq!(header(&captured[1], USER_TOKEN_HEADER), ["account-token"]);
+        assert_eq!(
+            header(&captured[2], "authorization"),
+            ["Bearer account-token"]
+        );
+        assert!(header(&captured[2], USER_TOKEN_HEADER).is_empty());
+    }
+
+    #[test]
+    fn a_broken_sign_in_is_reported_and_nothing_is_sent() {
+        let (base_url, handle) =
+            spawn_test_server(vec![(200, "OK", "application/json", NATIVE_DISCOVERY)]);
+        let session = signed_in_session(&base_url, 1);
+        let err = session
+            .raw_request("GET", "/api/v1/library", None, &[])
+            .expect_err("an expired sign-in is not signed out");
+        assert!(matches!(err, ClientError::SignIn(_)), "{err}");
+        assert_eq!(handle.join().expect("server join").len(), 1);
     }
 
     #[test]

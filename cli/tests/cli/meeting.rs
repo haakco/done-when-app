@@ -1118,8 +1118,8 @@ fn f83_two_accounts_isolated_dbs_owner_token_override_and_sign_out_outbox_guard(
         config_dir.to_path_buf(),
         bob_store.clone(),
     );
-    let alice_db = ctx_alice.meeting_db_path();
-    let bob_db = ctx_bob.meeting_db_path();
+    let alice_db = ctx_alice.meeting_db_path().unwrap();
+    let bob_db = ctx_bob.meeting_db_path().unwrap();
     assert_ne!(
         alice_db, bob_db,
         "two accounts on the same host MUST get separate SQLite databases"
@@ -1184,6 +1184,16 @@ fn f83_two_accounts_isolated_dbs_owner_token_override_and_sign_out_outbox_guard(
             .is_some(),
         "refused sign-out must keep credentials intact"
     );
+
+    // An owner token in the environment must not hide the account's unsent work.
+    let (code, _, err) = run_cli_with_store(
+        &server.base_url,
+        &config_dir,
+        alice_store.clone(),
+        Some(OWNER_TOKEN),
+        &["sign-out"],
+    );
+    assert_eq!((code, err.contains("1 pending")), (1, true), "{err}");
 
     // `done-when sign-out --force` succeeds, clears credentials, and removes Alice's local DB.
     let (code, out, err) = run_cli_with_store(

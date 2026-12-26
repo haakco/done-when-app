@@ -341,17 +341,17 @@ fn an_expired_session_is_not_sent() {
         &["new", "counter", "--name", "Laps", "--target", "10"],
         "",
     );
-    assert_eq!(code, 0, "{err}");
-    assert!(
-        api.requests()
-            .iter()
-            .all(|r| r.header("x-custd-user-token").is_none())
-    );
-    let (_, out, _) = run_with_store(&api.base_url, &dir, store, &["list", "--json"], "");
     assert_eq!(
-        serde_json::from_str::<Value>(&out).unwrap()["signedIn"],
-        false
+        (code, err.contains("sign in again")),
+        (1, true),
+        "an unusable sign-in is shown, never treated as signed out: {err}"
     );
+    assert!(
+        api.requests().iter().all(|r| r.method != "POST"),
+        "nothing is created under the wrong identity"
+    );
+    let (code, _, err) = run_with_store(&api.base_url, &dir, store, &["list", "--json"], "");
+    assert_eq!((code, err.contains("sign in again")), (1, true), "{err}");
 }
 
 #[test]

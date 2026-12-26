@@ -1164,28 +1164,31 @@ pub fn login(ctx: &Context, prompt: &mut dyn std::io::Write) -> CliResult<LoginR
     })
 }
 
-/// Signs out of the active account on `ctx.host`. Refuses when unsent offline outbox
-/// entries exist for this account unless `force` is true; removes the account's local
-/// SQLite cache DB so local state never leaks to the next account.
+/// Signs out of the signed-in account on `ctx.host`, whatever owner token is set. Refuses while
+/// that account has unsent offline changes unless `force` is true, and removes its local
+/// database so nothing leaks to the next account. When the credential cannot be read, `force`
+/// still clears it and leaves the local databases alone.
 pub fn sign_out(ctx: &Context, force: bool) -> CliResult<SignOutReport> {
-    let db_path = ctx.meeting_db_path();
+    let db_path = match ctx.account_db_path() {
+        Ok(path) => Some(path).filter(|path| path.is_file()),
+        Err(_) if force => None,
+        Err(error) => return Err(error),
+    };
     let mut discarded_ops = 0usize;
-    if db_path.is_file() {
-        let store = done_when_client::LocalStore::open(&db_path)?;
+    if let Some(path) = &db_path {
+        let store = done_when_client::LocalStore::open(path)?;
         let pending = store.pending_outbox_count()?;
         let parked = store.parked_outbox_count()?;
-        let unsent = pending + parked;
-        drop(store);
-        if unsent > 0 && !force {
+        discarded_ops = pending + parked;
+        if discarded_ops > 0 && !force {
             return Err(CliError::Usage(format!(
                 "cannot sign out: {pending} pending and {parked} parked offline change(s) have not synced yet; run `done-when meeting sync` first or pass `--force` to discard them"
             )));
         }
-        discarded_ops = unsent;
     }
     ctx.clear_sign_in_credentials()?;
-    if db_path.is_file() {
-        done_when_client::LocalStore::remove_db_files(&db_path)?;
+    if let Some(path) = &db_path {
+        done_when_client::LocalStore::remove_db_files(path)?;
     }
     Ok(SignOutReport {
         host: ctx.host.clone(),
