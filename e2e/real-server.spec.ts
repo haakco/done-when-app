@@ -117,6 +117,10 @@ test.describe("Real Go server + Postgres browser E2E", () => {
       await page.getByLabel("Meeting title").fill(meetingTitle);
       await page.getByRole("button", { name: /Create meeting \(/ }).click();
 
+      await expect(page).toHaveURL(/\/meet\/types\/[^/]+$/);
+      await expect(page.getByRole("heading", { level: 1, name: meetingTitle })).toBeVisible();
+      await page.getByRole("button", { name: "Start & open HUD" }).click();
+
       await expect(page).toHaveURL(/\/meet\/run\/[^/]+$/);
       const runUrl = page.url();
       const runId = runUrl.split("/").at(-1) ?? "";
