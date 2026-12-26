@@ -164,8 +164,8 @@ test.describe("Real Go server + Postgres browser E2E", () => {
       for (const name of parts) await expect(shared.locator("summary", { hasText: name })).toBeVisible();
       await expect(viewerPage.getByRole("button", { name: "Save plan" })).toHaveCount(0);
 
-      for (const { pageErrors, consoleErrors, serverErrors } of [diag, viewerDiag]) {
-        expect([...pageErrors, ...consoleErrors, ...serverErrors]).toEqual([]);
+      for (const { pageErrors, consoleErrors, serverErrors, refusals } of [diag, viewerDiag]) {
+        expect([...pageErrors, ...consoleErrors, ...serverErrors, ...refusals]).toEqual([]);
       }
     } finally {
       await context.close();

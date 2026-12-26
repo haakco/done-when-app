@@ -20,6 +20,8 @@ export interface RealServerDiagnostics {
   readonly pageErrors: string[];
   readonly consoleErrors: string[];
   readonly serverErrors: string[];
+  /** Requests the server refused, apart from the 404 that says a counter has no forecast yet. */
+  readonly refusals: string[];
 }
 
 async function listen(server: Server): Promise<string> {
@@ -119,12 +121,14 @@ export function attachRealServerDiagnostics(page: Page): RealServerDiagnostics {
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
   const serverErrors: string[] = [];
+  const refusals: string[] = [];
 
   page.on("pageerror", (err: Error) => {
     pageErrors.push(err.message);
   });
   page.on("console", (msg: ConsoleMessage) => {
-    if (msg.type() === "error") {
+    // Refused requests are recorded below, with their address.
+    if (msg.type() === "error" && !msg.text().startsWith("Failed to load resource")) {
       consoleErrors.push(msg.text());
     }
   });
@@ -134,10 +138,13 @@ export function attachRealServerDiagnostics(page: Page): RealServerDiagnostics {
     if (res.status() === 503 && res.url().endsWith("/realtime-grant")) {
       return;
     }
+    const line = `${res.status()} ${res.request().method()} ${res.url()}`;
     if (res.status() >= 500) {
-      serverErrors.push(`${res.status()} ${res.request().method()} ${res.url()}`);
+      serverErrors.push(line);
+    } else if (res.status() >= 400 && !(res.status() === 404 && new URL(res.url()).pathname.endsWith("/forecast/latest"))) {
+      refusals.push(line);
     }
   });
 
-  return { pageErrors, consoleErrors, serverErrors };
+  return { pageErrors, consoleErrors, serverErrors, refusals };
 }
