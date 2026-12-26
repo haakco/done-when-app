@@ -343,7 +343,8 @@ export class FakeCustd {
     const item = itemParam ? this.items.get(itemParam) : undefined;
     if (item?.ownerUser === user) return { item, role: "owner", user, viaCollection: false };
     const collection = [...this.items.values()].find(
-      (candidate) => candidate.ownerUser === user && candidate.entries.some((entry) => entry.itemUuid === itemParam),
+      (candidate) => candidate.ownerUser === user
+        && (candidate.entries.some((entry) => entry.itemUuid === itemParam) || candidate.plan?.parts.some((part) => part.itemUuid === itemParam)),
     );
     const entryItem = itemParam ? this.items.get(itemParam) : undefined;
     if (collection && entryItem) return { item: entryItem, role: "share", user, viaCollection: true };

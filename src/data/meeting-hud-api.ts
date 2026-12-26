@@ -954,23 +954,24 @@ export function useMeetingLibrary(
 export function useMeetingType(
   client: MeetingHudApiClient,
   id: string | undefined,
+  enabled = true,
 ): UseQueryResult<MeetingTypeResponseDto, MeetingApiError> {
   return useQuery<MeetingTypeResponseDto, MeetingApiError>({
     queryKey: meetingQueryKeys.type(id ?? ""),
     queryFn: () => client.getMeetingType(id ?? ""),
-    enabled: Boolean(id),
+    enabled: enabled && Boolean(id),
   });
 }
 
 export function useMeetingRun(
   client: MeetingHudApiClient,
   id: string | undefined,
-  sinceSeq?: number,
+  enabled = true,
 ): UseQueryResult<RunSnapshotDto, MeetingApiError> {
   return useQuery<RunSnapshotDto, MeetingApiError>({
     queryKey: meetingQueryKeys.run(id ?? ""),
-    queryFn: () => client.getRun(id ?? "", sinceSeq),
-    enabled: Boolean(id),
+    queryFn: () => client.getRun(id ?? ""),
+    enabled: enabled && Boolean(id),
   });
 }
 
@@ -1078,7 +1079,10 @@ export function useMeetingMutations(
       await client.deleteMeetingType(id);
       return undefined;
     },
-    onSuccess: invalidateLibraryAndTypes,
+    onSuccess: (_data, id) => {
+      queryClient.removeQueries({ queryKey: meetingQueryKeys.type(id) });
+      void invalidateLibraryAndTypes();
+    },
   });
 
   const createRun = useMutation<
@@ -1173,9 +1177,9 @@ export function useMeetingMutations(
       await client.deleteRun(runId);
       return undefined;
     },
-    onSuccess: async (_data, runId) => {
+    onSuccess: (_data, runId) => {
       queryClient.removeQueries({ queryKey: meetingQueryKeys.run(runId) });
-      await queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() });
+      void queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() });
     },
   });
 
