@@ -1063,6 +1063,7 @@ pub fn run(ctx: &Context, run_id: Option<&str>, tz_raw: Option<&str>) -> CliResu
         &mut app,
         &mut sync,
         &stop,
+        &read_terminal_events()?,
         &worker.rx,
         live_watcher.as_ref().map(|w| &w.rx),
     );
@@ -1090,11 +1091,30 @@ pub fn run(ctx: &Context, run_id: Option<&str>, tz_raw: Option<&str>) -> CliResu
     result
 }
 
+/// Reads the terminal on its own thread. Reading from a terminal that was closed never returns,
+/// and the HUD must still save its work then.
+fn read_terminal_events() -> io::Result<mpsc::Receiver<io::Result<Event>>> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("done-when-tui-input".to_owned())
+        .spawn(move || {
+            loop {
+                let ev = event::read();
+                let failed = ev.is_err();
+                if tx.send(ev).is_err() || failed {
+                    break;
+                }
+            }
+        })?;
+    Ok(rx)
+}
+
 fn run_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut HudApp,
     sync: &mut SyncClient,
     stop: &AtomicBool,
+    terminal_rx: &mpsc::Receiver<io::Result<Event>>,
     sync_rx: &mpsc::Receiver<SyncUpdate>,
     live_rx: Option<&mpsc::Receiver<LiveUpdate>>,
 ) -> CliResult<()> {
@@ -1105,10 +1125,11 @@ fn run_loop(
         }
         let now = sync.api().server_now();
         terminal.draw(|frame| app.render(frame, now))?;
-        if !event::poll(TICK_INTERVAL)? {
-            continue;
-        }
-        let ev = event::read()?;
+        let ev = match terminal_rx.recv_timeout(TICK_INTERVAL) {
+            Ok(ev) => ev?,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         if app.handle_event(ev, sync.api().server_now(), sync) {
             break;
         }
