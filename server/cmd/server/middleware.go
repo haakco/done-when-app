@@ -20,11 +20,11 @@ import (
 )
 
 const (
-	requestIDHeader          = "X-Request-Id"
-	maxRequestIDLen          = 128
-	errorReportCloseTimeout  = 3 * time.Second
-	notificationSendTimeout  = 5 * time.Second
-	notificationSendScope    = "apps.notifications.send"
+	requestIDHeader         = "X-Request-Id"
+	maxRequestIDLen         = 128
+	errorReportCloseTimeout = 3 * time.Second
+	notificationSendTimeout = 5 * time.Second
+	notificationSendScope   = "apps.notifications.send"
 )
 
 var custdULIDPattern = regexp.MustCompile(`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`)
