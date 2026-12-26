@@ -84,7 +84,7 @@ When `DONE_WHEN_REAL_SERVER_URL` points at a running Go server + Postgres (or a 
   cd apps/macos && MEETING_HUD_FIXTURES_DIR=../../fixtures/meeting-hud swift test
   ```
 
-Unified signed releases for the CLI, Tauri desktop installers, and native macOS bundle are published to Custd `/downloads` by `.github/workflows/client-release.yml` (see [`docs/RELEASE-SIGNING.md`](docs/RELEASE-SIGNING.md)).
+A `cli-v<version>` tag publishes the terminal client to Custd `/downloads`; a `v<version>` tag also publishes signed desktop installers. Both run `.github/workflows/client-release.yml` (see [`docs/RELEASE-SIGNING.md`](docs/RELEASE-SIGNING.md)).
 
 ## Install the Terminal Client (`cli/`)
 
@@ -165,7 +165,7 @@ Production runs two Custd Hosting apps bound to `haakco/done-when-app` (`main`):
 - **`done-when-ssr`** (Node 26) — serves all web pages, SSR routes, and `/assets/*`
 - **`done-when`** (Go 1.27) — serves `/api/v1/*` and proxies all non-API routes to `done-when-ssr`
 
-Pushing to `main` automatically queues push deploys for **both** apps via Custd's GitHub webhook (`app-delivery`), in arbitrary order.
+Pushing to `main` automatically queues push deploys for **both** apps via Custd's GitHub webhook (`app-delivery`), in arbitrary order. The webhook does not wait for CI, so merge only when the pull request's `gate` check is green. `gate` passes when every CI job that the change needs passed.
 
 Use `scripts/deploy.sh` as the deterministic ordered deploy and convergence verifier. It refuses to run on a dirty working tree or when `HEAD` does not match `origin/main`, deploys `done-when-ssr` first and waits until `state == "ready"`, `running == true`, and `sourceCommitSha == origin/main`, then deploys `done-when` and verifies the same convergence (exiting non-zero on `failed` or timeout), and prints both live apps' verified `appliedRevision` and `sourceCommitSha`:
 

@@ -6,6 +6,10 @@
 # Without it, Dependabot applies `allow` to security updates too, and the crates
 # other than the SDK would get no security pull requests.
 #
+# The desktop app has its own lock file, which such a pull request does not update. Its `desktop`
+# check then fails until `cargo update -p custd-sdk --manifest-path apps/desktop/src-tauri/Cargo.toml`
+# is run and committed to the pull request.
+#
 # The JS packages pin the SDK as `github:haakco/custd-sdk#vX&path:/sdk-js`.
 # Dependabot reads the whole fragment as one ref, which never looks like a
 # version tag, so it cannot bump those pins; they are bumped by hand.

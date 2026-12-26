@@ -11,6 +11,23 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      desktop: ${{ steps.changes.outputs.desktop }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 26
+      - name: Find out whether the desktop app is affected
+        id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: node scripts/ci-checks.ts changes "$BASE" "$GITHUB_SHA"
+
   web:
     runs-on: ubuntu-latest
     steps:
@@ -209,3 +226,24 @@ jobs:
         with:
           node-version: 26
       - run: node fixtures/meeting-hud/verify-fixtures.mjs
+
+  desktop:
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    uses: ./.github/workflows/desktop.yml
+
+  # The one check that branch protection and client releases ask for. It always runs, because
+  # GitHub counts a skipped required check as passed.
+  gate:
+    if: always()
+    needs: [changes, web, e2e, rust, server, real-server-e2e, fixtures, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 26
+      - name: Require every needed check
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: node scripts/ci-checks.ts gate

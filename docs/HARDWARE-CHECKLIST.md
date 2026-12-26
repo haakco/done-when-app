@@ -17,6 +17,20 @@ typing** in text fields, and check screen-reader focus/labels.
 | Global/HUD shortcuts ignored while focus is in text input/textarea | [ ] | [ ] | [ ] | [ ] |
 | Screen reader announces controls, state changes, and errors (VoiceOver / Narrator / Orca) | [ ] | [ ] | [ ] | [ ] |
 
+## Desktop shell — sign-in, links, files and actions
+
+| Check | macOS | Windows 11 | Linux X11 | Linux Wayland |
+| --- | :---: | :---: | :---: | :---: |
+| Every "Sign in" opens the system browser; the app window never leaves Done When | [ ] | [ ] | [ ] | [ ] |
+| Work made signed out is in the account after sign-in | [ ] | [ ] | [ ] | [ ] |
+| "Sign out" with unsent changes says how many would be lost, and Cancel keeps them | [ ] | [ ] | [ ] | [ ] |
+| Switching server shows none of the other server's meetings or links | [ ] | [ ] | [ ] | [ ] |
+| Copied share links open in a normal browser | [ ] | [ ] | [ ] | [ ] |
+| CSV, Excel, YAML and summary files are where the message says; a second save keeps the first | [ ] | [ ] | [ ] | [ ] |
+| Cut, copy, paste and select all work from the keyboard in every text field | [ ] | [ ] | [ ] | [ ] |
+| Click-through off by shortcut also clears the checkbox | [ ] | [ ] | [ ] | [ ] |
+| A slow action leaves the window usable; "Always allow" on a command with spaces runs it next time | [ ] | [ ] | [ ] | [ ] |
+
 ## K4a — HUD window behavior, persistence & Wayland limits
 
 Verify live appearance controls over another active app window.
