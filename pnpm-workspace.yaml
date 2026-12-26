@@ -3,8 +3,12 @@ onlyBuiltDependencies:
   - "@haakco/custd-sdk"
   - "@haakco/custd-react"
   - esbuild
-# Ignore dependency versions published less than 36 hours ago (same guard as Custd).
+# Ignore dependency versions published less than 36 hours ago (same guard as Custd),
+# except first-party HaakCo SDK releases we publish ourselves.
 minimumReleaseAge: 2160
+minimumReleaseAgeExclude:
+  - "@haakco/custd-sdk"
+  - "@haakco/custd-react"
 overrides:
   # Patched releases; the packages that use these still ask for vulnerable versions.
   "cross-spawn@>=7.0.0 <7.1.2": 7.1.2

@@ -40,6 +40,13 @@ function ModelEmbedRead({ token }: { token: string }) {
 /** `/edit/<kind>#<owner token>`: the token stays in the fragment, so no server or page view sees it. */
 export function OwnerPage() {
   const { hash } = useLocation();
+  const [hydrated, setHydrated] = useState(false);
+  useEffect(() => {
+    setHydrated(true);
+  }, []);
+  // Wait until mount before inspecting the URL fragment: SSR never receives `#hash`,
+  // so rendering Not Found on the server would mismatch client hydration (React #418).
+  if (!hydrated) return <Loading what="item" />;
   const access = ownerAccessFromHash(hash);
   if (access === null) return <ItemFailed error={new AppItemError(404, APP_ITEM_ERROR_CODES.notFound)} what="item" />;
   return <WithData>{({ data }) => <ItemPage data={data} access={access} route="owner" />}</WithData>;

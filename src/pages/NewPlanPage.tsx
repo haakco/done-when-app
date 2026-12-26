@@ -1,5 +1,5 @@
 import { useMutation } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "react-router";
 import { Field } from "../components/Field";
 import { WriteError } from "../components/ItemStates";
@@ -40,7 +40,11 @@ export function NewPlanPage() {
 
 function PlanForm({ data }: { data: DoneWhenData }) {
   const navigate = useNavigate();
-  const [name, setName] = useState(readPlanDraft);
+  const [name, setName] = useState("");
+  useEffect(() => {
+    const saved = readPlanDraft();
+    if (saved) setName((current) => (current === "" ? saved : current));
+  }, []);
   const create = useMutation({
     mutationFn: () => data.createPlan(name.trim()),
     onSuccess: (created) => {
