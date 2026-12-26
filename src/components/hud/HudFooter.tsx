@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { ParkedOp } from "../../data/meeting-hud-api";
 import type { SyncStatusState } from "./hud-helpers";
+import { useConfirmFocus } from "../use-confirm-focus";
 
 export interface HudFooterProps {
   readonly readOnly: boolean;
@@ -34,6 +35,9 @@ export function HudFooter({
   onConfirmCancel,
 }: HudFooterProps) {
   const [confirmingCancel, setConfirmingCancel] = useState(false);
+  const { safeRef, triggerRef } = useConfirmFocus(confirmingCancel, () => {
+    setConfirmingCancel(false);
+  });
   const firstParked = parkedOps[0];
 
   return (
@@ -101,7 +105,7 @@ export function HudFooter({
 
         {!readOnly && !isCompleted && onConfirmCancel ? (
           confirmingCancel ? (
-            <span className="hud-cancel-confirm">
+            <span className="hud-cancel-confirm" role="alertdialog" aria-label="Confirm delete run">
               <span>Delete run?</span>
               <button
                 type="button"
@@ -112,6 +116,7 @@ export function HudFooter({
                 {isDeleting ? "Deleting…" : "Confirm"}
               </button>
               <button
+                ref={safeRef}
                 type="button"
                 className="hud-chip hud-chip--quiet"
                 disabled={isDeleting}
@@ -124,6 +129,7 @@ export function HudFooter({
             </span>
           ) : (
             <button
+              ref={triggerRef}
               type="button"
               className="hud-chip hud-chip--danger"
               onClick={() => {

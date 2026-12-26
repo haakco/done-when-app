@@ -4,6 +4,7 @@ import { useChannel, type UseChannelOptions } from "@haakco/custd-react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   DEFAULT_SHARED_POLL_MS,
+  MeetingApiError,
   MeetingHudApiClient,
   createBrowserMeetingClient,
   meetingQueryKeys,
@@ -23,6 +24,8 @@ import { HudView } from "../components/hud/HudView";
 import {
   computeSyncStatus,
   deriveRatingsByPath,
+  getFirstCheckablePath,
+  getPresenterPath,
 } from "../components/hud/hud-helpers";
 import "../styles/hud.css";
 
@@ -43,11 +46,17 @@ export function MeetingShareHudPage({
   );
   const query = useSharedMeetingRun(client, token, undefined, false);
   const isFinished = Boolean(query.data?.run.completedAt);
+  // The link worked before and is refused now: it was replaced, or the meeting was deleted.
+  const [linkGone, setLinkGone] = useState(false);
+  const isLinkGone = linkGone || Boolean(query.error?.isNotFound);
   const channelName =
-    token && query.data && !isFinished ? `run.${query.data.run.id}` : null;
+    token && query.data && !isFinished && !isLinkGone ? `run.${query.data.run.id}` : null;
   const channel = useChannel<RunSnapshotDto>(channelName, {
     load: async () => {
-      const snapshot = await client.getSharedRun(token ?? "");
+      const snapshot = await client.getSharedRun(token ?? "").catch((err: unknown) => {
+        if (err instanceof MeetingApiError && err.isNotFound) setLinkGone(true);
+        throw err;
+      });
       queryClient.setQueryData(meetingQueryKeys.sharedRun(token ?? ""), snapshot);
       return snapshot;
     },
@@ -63,6 +72,9 @@ export function MeetingShareHudPage({
     typeof navigator !== "undefined" ? !navigator.onLine : false,
   );
   const [showSummary, setShowSummary] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<string | null>(null);
+  // A viewer can look at another item until the presenter moves on.
+  const [picked, setPicked] = useState<{ path: string; presenterPath: string | null } | null>(null);
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -154,6 +166,21 @@ export function MeetingShareHudPage({
     );
   }
 
+  if (isLinkGone) {
+    return (
+      <div className="hud-root">
+        <div className="hud-state-wrap">
+          <div className="hud-state-panel" role="alert">
+            <h1 className="hud-state-heading">This link no longer works</h1>
+            <p className="hud-state-text">
+              It was replaced or the meeting was removed. Ask the person who shared it for a new link.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!query.data || !template) {
     const message = query.error
       ? query.error.message
@@ -200,6 +227,9 @@ export function MeetingShareHudPage({
     updatedAt: n.updatedAt,
   }));
   const ratings = deriveRatingsByPath(snapshot.ratings);
+  const presenterPath =
+    getPresenterPath(snapshot.run.activePath, snapshot.events) ?? getFirstCheckablePath(template);
+  const activePath = picked?.presenterPath === presenterPath ? picked.path : presenterPath;
   const syncStatus = computeSyncStatus({
     readOnly: true,
     isShareView: true,
@@ -214,7 +244,12 @@ export function MeetingShareHudPage({
     if (!finishedMarkdown || !template) return;
     const finishedDate = new Date(snapshot.run.completedAt ?? snapshot.serverTime);
     const fileName = exportFileName(template.title, finishedDate, "csv").replace(/\.csv$/, ".md");
-    saveFile(new Blob([finishedMarkdown], { type: "text/markdown;charset=utf-8" }), fileName);
+    saveFile(new Blob([finishedMarkdown], { type: "text/markdown;charset=utf-8" }), fileName).then(
+      setSaveStatus,
+      (err: unknown) => {
+        setSaveStatus(err instanceof Error ? err.message : "Could not save the summary.");
+      },
+    );
   }
 
   return (
@@ -222,7 +257,9 @@ export function MeetingShareHudPage({
       {snapshot.run.completedAt ? (
         <div className="hud-finished-banner" role="status">
           <div className="hud-finished-banner-inner">
-            <span className="hud-finished-label">✓ Meeting finished</span>
+            <span className="hud-finished-label">
+              ✓ Meeting finished{saveStatus ? ` — ${saveStatus}` : ""}
+            </span>
             <div className="hud-finished-actions">
               <a
                 href="#shared-meeting-summary"
@@ -262,6 +299,10 @@ export function MeetingShareHudPage({
         nowMs={nowMs}
         completedAt={snapshot.run.completedAt}
         events={snapshot.events}
+        activePath={activePath}
+        onActivePathChange={(path) => {
+          setPicked({ path, presenterPath });
+        }}
         notes={notes}
         rollCall={rollCall}
         ratings={ratings}

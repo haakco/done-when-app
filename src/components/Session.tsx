@@ -2,6 +2,7 @@ import type { BrowserSignIn, SignInState } from "@haakco/custd-sdk";
 import { SIGN_IN_ERROR_CODES, SIGN_IN_STATUSES } from "@haakco/custd-sdk";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { useDoneWhen } from "../data";
+import { useDesktopSession } from "./desktop/desktop-session";
 
 export type SessionView = {
   /** False when this app has sign-in turned off. */
@@ -18,6 +19,8 @@ export type SessionView = {
 };
 
 export type SessionAccount = {
+  /** Tells this account from any other that signs in on the same browser. */
+  key: string;
   issuer: string;
   /** The Custd API the signed-in person's profile is read from. */
   apiBaseUrl: string;
@@ -52,8 +55,16 @@ function failureMessage(state: SignInState): string | null {
   }
 }
 
+function accountKey(issuer: string, idToken: string | undefined): string {
+  const payload = idToken?.split(".")[1];
+  if (!payload) return issuer;
+  const claims = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/"))) as { sub?: string };
+  return `${issuer} ${claims.sub ?? ""}`;
+}
+
 function sessionAccount(client: BrowserSignIn, issuer: string, apiBaseUrl: string): SessionAccount {
   return {
+    key: accountKey(issuer, client.currentSession()?.idToken),
     issuer,
     apiBaseUrl,
     idToken: client.currentSession()?.idToken,
@@ -68,6 +79,7 @@ function sessionAccount(client: BrowserSignIn, issuer: string, apiBaseUrl: strin
 
 /** The signed-in state, or a signed-out one when sign-in is unavailable. */
 export function useSession(): SessionView {
+  const desktop = useDesktopSession();
   const state = useDoneWhen();
   const client: BrowserSignIn | null = state.status === "ready" ? state.signIn : null;
   const subscribe = useCallback((listener: () => void) => (client ? client.subscribe(listener) : noSubscribe()), [client]);
@@ -81,6 +93,7 @@ export function useSession(): SessionView {
     () => (client && issuer && signedIn ? sessionAccount(client, issuer, apiBaseUrl) : null),
     [client, issuer, apiBaseUrl, signedIn],
   );
+  if (desktop) return desktop;
   return {
     available: client !== null,
     loading: state.status === "loading" || signInState.status === SIGN_IN_STATUSES.signingIn,

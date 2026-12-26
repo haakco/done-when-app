@@ -16,6 +16,7 @@ import {
   createTauriFetch,
   isTauriDesktop,
 } from "../components/desktop/desktop-bridge";
+import { hostStorage, type KeyValueStorage } from "../lib/app-host";
 import type {
   FinishSummary,
   NoteKind,
@@ -329,8 +330,9 @@ export class MeetingApiError extends Error {
     code: string,
     message: string,
     conflictData?: MeetingApiConflictData,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = "MeetingApiError";
     this.status = status;
     this.code = code;
@@ -357,8 +359,9 @@ export class MeetingApiError extends Error {
     return this.status === 0 && this.code === "network_error";
   }
 
+  /** Worth trying again later: no answer arrived, sign-in could not be renewed, or the server is busy. */
   get isTransient(): boolean {
-    return this.isNetwork || this.status === 429 || this.status >= 500;
+    return this.status === 0 || this.status === 429 || this.status >= 500;
   }
 
   get isPermanentRefusal(): boolean {
@@ -374,6 +377,12 @@ export class MeetingApiError extends Error {
 
 // ── HTTP Client ──────────────────────────────────────────────────────────────
 
+/** A request with no answer by now is given up, so one stuck request never blocks later saves. */
+const REQUEST_TIMEOUT_MS = 15_000;
+
+/** Marks changes made with this browser's own owner link, before anyone signed in. */
+const LINK_OWNER_KEY = "link";
+
 export type BearerTokenProvider = (options?: {
   readonly forceRefresh?: boolean;
 }) => Promise<string | undefined>;
@@ -383,6 +392,8 @@ export interface MeetingHudApiClientOptions {
   readonly bearerToken?: string | undefined;
   readonly bearerTokenProvider?: BearerTokenProvider | undefined;
   readonly ownerToken?: string | undefined;
+  /** Identifies the signed-in account, so changes queued by one account are never sent by another. */
+  readonly accountKey?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
 }
 
@@ -434,11 +445,25 @@ function extractConflictData(value: unknown): MeetingApiConflictData | undefined
   return { note, rollCall, type };
 }
 
+function noAnswerError(cause: unknown): MeetingApiError {
+  const timedOut = cause instanceof DOMException && cause.name === "TimeoutError";
+  const detail = cause instanceof Error ? cause.message : "Network request failed";
+  return new MeetingApiError(
+    0,
+    "network_error",
+    timedOut ? "The server took too long to answer." : detail,
+    undefined,
+    { cause },
+  );
+}
+
 export class MeetingHudApiClient {
   private readonly baseUrl: string;
   private readonly bearerToken: string | undefined;
   private readonly bearerTokenProvider: BearerTokenProvider | undefined;
   private ownerToken: string | undefined;
+  private readonly accountKey: string | undefined;
+  private linkClaimPending = false;
   private readonly fetchImpl: typeof fetch;
   private serverTimeOffsetMs = 0;
 
@@ -447,11 +472,32 @@ export class MeetingHudApiClient {
     this.bearerToken = options.bearerToken;
     this.bearerTokenProvider = options.bearerTokenProvider;
     this.ownerToken = options.ownerToken;
+    this.accountKey = options.accountKey;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   }
 
   hasBearerAuth(): boolean {
     return Boolean(this.bearerToken || this.bearerTokenProvider);
+  }
+
+  /** Who a change queued now belongs to. */
+  get ownerKey(): string | undefined {
+    return this.hasBearerAuth() ? this.accountKey : LINK_OWNER_KEY;
+  }
+
+  /** While true, this browser's own meetings have not joined the signed-in account yet. */
+  setLinkClaimPending(pending: boolean): void {
+    this.linkClaimPending = pending;
+  }
+
+  /** A change queued by an account that is not signed in now; it waits for that account. */
+  isFromOtherAccount(op: PendingOp): boolean {
+    return op.owner !== undefined && op.owner !== LINK_OWNER_KEY && op.owner !== this.ownerKey;
+  }
+
+  canSend(op: PendingOp): boolean {
+    const awaitsClaim = this.hasBearerAuth() && this.linkClaimPending && op.owner !== this.accountKey;
+    return !awaitsClaim && !this.isFromOtherAccount(op);
   }
 
   getServerTimeOffsetMs(): number {
@@ -480,16 +526,22 @@ export class MeetingHudApiClient {
 
   private async resolveBearerToken(forceRefresh = false): Promise<string | undefined> {
     if (this.bearerTokenProvider) {
-      const fresh = await this.bearerTokenProvider(
-        forceRefresh ? { forceRefresh: true } : undefined,
-      );
+      let fresh: string | undefined;
+      try {
+        fresh = await this.bearerTokenProvider(forceRefresh ? { forceRefresh: true } : undefined);
+      } catch (cause) {
+        // Never fall back to an unsigned request: the server would refuse it for good.
+        throw new MeetingApiError(
+          0,
+          "sign_in_unavailable",
+          "Your sign-in could not be renewed. Changes are kept here and sent when it works again.",
+          undefined,
+          { cause },
+        );
+      }
       if (fresh && fresh.trim().length > 0) return fresh.trim();
     }
     return this.bearerToken;
-  }
-
-  async refreshBearerToken(): Promise<string | undefined> {
-    return this.resolveBearerToken(true);
   }
 
   private async buildHeaders(
@@ -528,6 +580,7 @@ export class MeetingHudApiClient {
     const init: RequestInit = {
       method: options.method ?? "GET",
       headers,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     };
     if (options.body !== undefined) {
       init.body = JSON.stringify(options.body);
@@ -537,8 +590,7 @@ export class MeetingHudApiClient {
     try {
       response = await this.fetchImpl(url, init);
     } catch (err) {
-      const detail = err instanceof Error ? err.message : "Network request failed";
-      throw new MeetingApiError(0, "network_error", detail);
+      throw noAnswerError(err);
     }
     return { response, usedAuth };
   }
@@ -587,11 +639,15 @@ export class MeetingHudApiClient {
       return undefined as T;
     }
 
-    if (options.expectText) {
-      return (await response.text()) as T;
+    let raw: string;
+    try {
+      raw = await response.text();
+    } catch (err) {
+      throw noAnswerError(err);
     }
+    if (options.expectText) return raw as T;
 
-    const data: unknown = await response.json();
+    const data: unknown = JSON.parse(raw);
     this.recordServerTime(data);
     return data as T;
   }
@@ -859,10 +915,10 @@ export function clearInMemoryOutboxState(): void {
   notifyOutboxListeners();
 }
 
-function getStorage(): Storage | null {
+function getStorage(): KeyValueStorage | null {
   if (typeof window === "undefined") return null;
   try {
-    return window.localStorage;
+    return hostStorage(window.localStorage);
   } catch {
     storageDegraded = true;
     storageWarning = STORAGE_WARNING_TEXT;
@@ -956,24 +1012,38 @@ export async function claimStoredOwnerTokenIfSignedIn(
   const stored = loadStoredOwnerToken();
   if (!stored) return null;
 
-  const existing = inFlightOwnerClaims.get(stored);
-  if (existing) return existing;
+  client.setLinkClaimPending(true);
+  let promise = inFlightOwnerClaims.get(stored);
+  if (!promise) {
+    promise = startOwnerLinkClaim(client, stored);
+    inFlightOwnerClaims.set(stored, promise);
+  }
+  try {
+    const claimed = await promise;
+    client.setLinkClaimPending(false);
+    client.setOwnerToken(undefined);
+    return claimed;
+  } catch (err) {
+    client.setLinkClaimPending(err instanceof MeetingApiError && err.isTransient);
+    throw err;
+  }
+}
 
-  const promise = client
+function startOwnerLinkClaim(
+  client: MeetingHudApiClient,
+  stored: string,
+): Promise<ClaimOwnerLinkResponseDto> {
+  return client
     .claimOwnerLink(stored)
     .then((response) => {
       if (loadStoredOwnerToken() === stored) {
         clearStoredOwnerToken();
       }
-      client.setOwnerToken(undefined);
       return response;
     })
     .finally(() => {
       inFlightOwnerClaims.delete(stored);
     });
-
-  inFlightOwnerClaims.set(stored, promise);
-  return promise;
 }
 
 export async function getOrMintOwnerToken(
@@ -995,6 +1065,7 @@ export function createBrowserMeetingClient(options?: {
   readonly baseUrl?: string | undefined;
   readonly bearerToken?: string | undefined;
   readonly bearerTokenProvider?: BearerTokenProvider | undefined;
+  readonly accountKey?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
 }): MeetingHudApiClient {
   const bearerToken = options?.bearerToken;
@@ -1006,6 +1077,7 @@ export function createBrowserMeetingClient(options?: {
     baseUrl: options?.baseUrl,
     bearerToken,
     bearerTokenProvider,
+    accountKey: options?.accountKey,
     ownerToken,
     fetchImpl,
   });
@@ -1020,7 +1092,9 @@ export interface NoteDraft {
   readonly kind: NoteKind;
   readonly body: string;
   readonly revision: number;
+  /** The server's note this text was written on top of. */
   readonly baseRevision?: number | undefined;
+  readonly baseBody?: string | undefined;
   readonly updatedAt: string;
 }
 
@@ -1029,7 +1103,11 @@ export type PendingOpPayload =
   | {
       readonly type: "note";
       readonly noteId: string;
+      /** `revision` stays the server's revision this edit started from, plus one, until it is sent. */
       readonly payload: UpsertNoteRequestDto;
+      readonly baseBody?: string | undefined;
+      /** Text of an earlier try that got no answer, so it may have been stored after all. */
+      readonly attemptedBody?: string | undefined;
     }
   | {
       readonly type: "rollCall";
@@ -1045,6 +1123,8 @@ export interface PendingOp {
   readonly opId: string;
   readonly runId: string;
   readonly createdAt: string;
+  /** Who made the change; see `MeetingHudApiClient.isFromOtherAccount`. */
+  readonly owner?: string | undefined;
   readonly op: PendingOpPayload;
 }
 
@@ -1061,22 +1141,30 @@ export interface FlushPendingOpsResult {
   readonly remaining: number;
   readonly parked: number;
   readonly finished?: boolean | undefined;
+  readonly deleted?: boolean | undefined;
 }
 
+/** What the server now holds for a note or roll call after a queued edit was sent. */
+export type SavedEdit =
+  | {
+      readonly type: "note";
+      readonly noteId: string;
+      readonly path: string | null;
+      readonly kind: NoteKind;
+      readonly sentBody: string;
+      readonly saved: SavedNote;
+    }
+  | {
+      readonly type: "rollCall";
+      readonly sent: RollCallData;
+      readonly saved: SavedRollCall;
+    };
+
+export type SavedNote = Pick<RunNoteDto, "id" | "body" | "revision">;
+export type SavedRollCall = Pick<RunRollCallDto, "data" | "revision">;
+
 export interface FlushPendingOpsOptions {
-  readonly getLatestLocalNoteBody?: (noteId: string) => string | undefined;
-  readonly onNoteConflict?: (
-    entry: PendingOp,
-    mergedBody: string,
-    latestSnapshot?: RunSnapshotDto,
-    newRevision?: number,
-  ) => void;
-  readonly onRollCallConflict?: (
-    entry: PendingOp,
-    mergedData: RollCallData,
-    latestSnapshot?: RunSnapshotDto,
-    newRevision?: number,
-  ) => void;
+  readonly onSaved?: (edit: SavedEdit) => void;
 }
 
 function draftKey(runId: string, noteId: string): string {
@@ -1125,33 +1213,85 @@ function readPendingOpsArray(): PendingOp[] {
 }
 
 export function enqueuePendingOp(op: PendingOp): void {
-  const queue = readPendingOpsArray();
-  queue.push(op);
+  writePendingOps([...readPendingOpsArray(), op]);
+}
+
+function writePendingOps(queue: PendingOp[]): void {
   memoryPendingOps = [...queue];
   writeJson(PENDING_OPS_STORAGE_KEY, queue);
 }
 
 /**
- * Enqueues a note op, replacing any older queued note op for the same run and noteId
- * so stale intermediate keystrokes do not overwrite newer edits.
+ * Queues a note edit in place of the unsent edit of the same note, and returns what was queued.
+ * The queued edit keeps the revision it started from, so the server can still tell when another
+ * device saved in between. `builtOn` is the text this edit was typed over: when the unsent text is
+ * something else, it came from another tab and is merged instead of replaced.
  */
-export function enqueueOrReplaceNoteOp(op: PendingOp): void {
-  if (op.op.type !== "note") {
+export function enqueueOrReplaceNoteOp(op: PendingOp, builtOn = ""): PendingOp {
+  const { op: edit } = op;
+  if (edit.type !== "note") {
     enqueuePendingOp(op);
-    return;
+    return op;
   }
-  const targetNoteId = op.op.noteId;
-  const queue = readPendingOpsArray().filter(
-    (entry) =>
-      !(
-        entry.runId === op.runId &&
-        entry.op.type === "note" &&
-        entry.op.noteId === targetNoteId
-      ),
+  const isSameNote = (entry: PendingOp): boolean =>
+    entry.runId === op.runId && entry.op.type === "note" && entry.op.noteId === edit.noteId;
+  const queue = readPendingOpsArray();
+  const unsent = queue.find(isSameNote)?.op;
+  let queued = op;
+  if (unsent?.type === "note") {
+    const keepBase = unsent.payload.revision <= edit.payload.revision ? unsent : edit;
+    queued = {
+      ...op,
+      op: {
+        ...edit,
+        payload: {
+          ...edit.payload,
+          body: mergeConflictingNoteBodies(unsent.payload.body, edit.payload.body, builtOn),
+          revision: keepBase.payload.revision,
+        },
+        baseBody: keepBase.baseBody,
+        attemptedBody: unsent.attemptedBody,
+      },
+    };
+  }
+  writePendingOps([...queue.filter((entry) => !isSameNote(entry)), queued]);
+  // This text already holds the refused text it was typed over, so that refusal is settled by it.
+  const parked = readParkedOpsArray();
+  const open = parked.filter(
+    ({ op: entry }) => !(isSameNote(entry) && entry.op.type === "note" && entry.op.payload.body === builtOn),
   );
-  queue.push(op);
-  memoryPendingOps = [...queue];
-  writeJson(PENDING_OPS_STORAGE_KEY, queue);
+  if (open.length !== parked.length) writeParkedOps(open);
+  return queued;
+}
+
+/** Queues a roll-call change; same rules as `enqueueOrReplaceNoteOp`. */
+export function enqueueOrReplaceRollCallOp(op: PendingOp, builtOn: RollCallData): PendingOp {
+  const { op: edit } = op;
+  if (edit.type !== "rollCall") {
+    enqueuePendingOp(op);
+    return op;
+  }
+  const isSameRollCall = (entry: PendingOp): boolean =>
+    entry.runId === op.runId && entry.op.type === "rollCall";
+  const queue = readPendingOpsArray();
+  const unsent = queue.find(isSameRollCall)?.op;
+  let queued = op;
+  if (unsent?.type === "rollCall") {
+    const keepBase = unsent.payload.revision <= edit.payload.revision ? unsent : edit;
+    queued = {
+      ...op,
+      op: {
+        type: "rollCall",
+        payload: {
+          data: mergeConflictingRollCall(unsent.payload.data, edit.payload.data, builtOn),
+          revision: keepBase.payload.revision,
+        },
+        baseData: keepBase.baseData,
+      },
+    };
+  }
+  writePendingOps([...queue.filter((entry) => !isSameRollCall(entry)), queued]);
+  return queued;
 }
 
 export function listPendingOps(runId?: string): PendingOp[] {
@@ -1160,9 +1300,7 @@ export function listPendingOps(runId?: string): PendingOp[] {
 }
 
 export function removePendingOp(opId: string): void {
-  const next = readPendingOpsArray().filter((entry) => entry.opId !== opId);
-  memoryPendingOps = [...next];
-  writeJson(PENDING_OPS_STORAGE_KEY, next);
+  writePendingOps(readPendingOpsArray().filter((entry) => entry.opId !== opId));
 }
 
 function readParkedOpsArray(): ParkedOp[] {
@@ -1179,6 +1317,11 @@ function readParkedOpsArray(): ParkedOp[] {
     storageWarning = STORAGE_WARNING_TEXT;
     return [...memoryParkedOps];
   }
+}
+
+function writeParkedOps(parked: ParkedOp[]): void {
+  memoryParkedOps = [...parked];
+  writeJson(PARKED_OPS_STORAGE_KEY, parked);
 }
 
 export function listParkedOps(runId?: string): ParkedOp[] {
@@ -1220,8 +1363,7 @@ export function parkPendingOp(
     (item) => !isSameParkedLogicalOp(item.op, entry),
   );
   rest.push(parkedEntry);
-  memoryParkedOps = [...rest];
-  writeJson(PARKED_OPS_STORAGE_KEY, rest);
+  writeParkedOps(rest);
   return parkedEntry;
 }
 
@@ -1229,11 +1371,17 @@ export function dismissParkedOp(opId: string): void {
   const all = readParkedOpsArray();
   const target = all.find((item) => item.op.opId === opId);
   const next = all.filter((item) => item.op.opId !== opId);
-  memoryParkedOps = [...next];
-  writeJson(PARKED_OPS_STORAGE_KEY, next);
+  writeParkedOps(next);
   if (target && target.op.op.type === "note") {
     clearNoteDraft(target.op.runId, target.op.op.noteId);
   }
+}
+
+/** Forgets everything kept for a run that no longer exists. */
+export function discardRunOutbox(runId: string): void {
+  writePendingOps(readPendingOpsArray().filter((entry) => entry.runId !== runId));
+  writeParkedOps(readParkedOpsArray().filter((entry) => entry.op.runId !== runId));
+  for (const draft of loadNoteDrafts(runId)) clearNoteDraft(runId, draft.noteId);
 }
 
 export function retryParkedOp(opId: string): PendingOp | null {
@@ -1241,25 +1389,37 @@ export function retryParkedOp(opId: string): PendingOp | null {
   const target = all.find((item) => item.op.opId === opId);
   if (!target) return null;
   const remaining = all.filter((item) => item.op.opId !== opId);
-  memoryParkedOps = [...remaining];
-  writeJson(PARKED_OPS_STORAGE_KEY, remaining);
-  enqueuePendingOp(target.op);
-  return target.op;
+  writeParkedOps(remaining);
+  return enqueueOrReplaceNoteOp(target.op);
 }
 
-/** Preserves both remote and local note bodies when two devices edit the same note concurrently. */
+const NOTE_MERGE_DIVIDER = "\n\n--- Unsynced local edit ---\n";
+
+/**
+ * Keeps both texts when a note was edited in two places. `base` is the text the local edit started
+ * from: where the remote note still holds exactly that text, the local edit takes its place.
+ */
 export function mergeConflictingNoteBodies(
   remoteBody: string,
   localBody: string,
+  base = "",
 ): string {
-  const remoteTrimmed = remoteBody.trim();
-  const localTrimmed = localBody.trim();
-  if (remoteTrimmed === localTrimmed) return remoteBody;
-  if (remoteTrimmed.length === 0) return localBody;
-  if (localTrimmed.length === 0) return remoteBody;
-  if (remoteBody.includes(localTrimmed)) return remoteBody;
-  if (localBody.includes(remoteTrimmed)) return localBody;
-  return `${remoteBody.trimEnd()}\n\n--- Unsynced local edit ---\n${localBody.trimStart()}`;
+  const remote = remoteBody.trim();
+  const local = localBody.trim();
+  const started = base.trim();
+  if (remote === local || local === started) return remoteBody;
+  if (remote === started || remote.length === 0) return localBody;
+  if (local.length === 0) return remoteBody;
+  if (remoteBody.includes(local)) return remoteBody;
+  if (localBody.includes(remote)) return localBody;
+  const blocks = remoteBody.split(NOTE_MERGE_DIVIDER);
+  const startedAt = started ? blocks.findIndex((block) => block.trim() === started) : -1;
+  if (startedAt >= 0) return blocks.with(startedAt, localBody).join(NOTE_MERGE_DIVIDER);
+  return `${remoteBody.trimEnd()}${NOTE_MERGE_DIVIDER}${localBody.trimStart()}`;
+}
+
+function sameRollCall(a: RollCallData, b: RollCallData): boolean {
+  return JSON.stringify([a.original, a.present, a.additional]) === JSON.stringify([b.original, b.present, b.additional]);
 }
 
 function dedupeStrings(items: readonly string[]): string[] {
@@ -1280,6 +1440,7 @@ export function mergeConflictingRollCall(
   local: RollCallData,
   base?: RollCallData,
 ): RollCallData {
+  if (base && sameRollCall(remote, base)) return local;
   const original = dedupeStrings([...remote.original, ...local.original]);
   const additional = dedupeStrings([...remote.additional, ...local.additional]);
   const allNames = dedupeStrings([...original, ...additional]);
@@ -1314,248 +1475,211 @@ export function mergeConflictingRollCall(
   return { original, present, additional };
 }
 
-async function replayPendingOp(
+function isRevisionConflict(err: unknown): err is MeetingApiError {
+  return err instanceof MeetingApiError && err.isConflict && !err.isRunFinished;
+}
+
+type NoteEdit = Extract<PendingOpPayload, { type: "note" }>;
+type RollCallEdit = Extract<PendingOpPayload, { type: "rollCall" }>;
+
+/** Saves a note; when another device saved first, merges with its text and saves on top of that. */
+async function sendNote(client: MeetingHudApiClient, runId: string, edit: NoteEdit): Promise<SavedNote> {
+  const { payload } = edit;
+  try {
+    return (await client.upsertNote(runId, edit.noteId, payload)).note;
+  } catch (err) {
+    if (!isRevisionConflict(err)) throw err;
+    const current =
+      err.conflictData?.note ??
+      (await client.getRun(runId)).notes.find((note) => note.id === edit.noteId);
+    const base = current?.body === edit.attemptedBody ? edit.attemptedBody : edit.baseBody;
+    const { note } = await client.upsertNote(runId, current?.id ?? edit.noteId, {
+      ...payload,
+      body: mergeConflictingNoteBodies(current?.body ?? "", payload.body, base),
+      revision: (current?.revision ?? 0) + 1,
+    });
+    return note;
+  }
+}
+
+async function sendRollCall(client: MeetingHudApiClient, runId: string, edit: RollCallEdit): Promise<SavedRollCall> {
+  try {
+    return (await client.upsertRollCall(runId, edit.payload)).rollCall;
+  } catch (err) {
+    if (!isRevisionConflict(err)) throw err;
+    const current = err.conflictData?.rollCall ?? (await client.getRun(runId)).rollCall;
+    const { rollCall } = await client.upsertRollCall(runId, {
+      data:
+        current && current.revision > 0
+          ? mergeConflictingRollCall(current.data, edit.payload.data, edit.baseData)
+          : edit.payload.data,
+      revision: (current?.revision ?? 0) + 1,
+    });
+    return rollCall;
+  }
+}
+
+/** Takes a saved note edit off the queue and moves text typed while it was sending onto the saved note. */
+function settleNote(entry: PendingOp, edit: NoteEdit, saved: SavedNote): void {
+  const onSaved = (body: string): string =>
+    mergeConflictingNoteBodies(saved.body, body, edit.payload.body);
+  writePendingOps(
+    readPendingOpsArray().flatMap((other) => {
+      if (other.opId === entry.opId) return [];
+      if (other.runId !== entry.runId || other.op.type !== "note" || other.op.noteId !== edit.noteId) {
+        return [other];
+      }
+      const { payload } = other.op;
+      return [
+        {
+          ...other,
+          op: {
+            type: "note" as const,
+            noteId: saved.id,
+            payload: { ...payload, body: onSaved(payload.body), revision: saved.revision + 1 },
+            baseBody: saved.body,
+          },
+        },
+      ];
+    }),
+  );
+  const draft = loadNoteDrafts(entry.runId).find((item) => item.noteId === edit.noteId);
+  if (!draft) return;
+  const body = onSaved(draft.body);
+  if (body === saved.body || saved.id !== draft.noteId) clearNoteDraft(draft.runId, draft.noteId);
+  if (body !== saved.body) {
+    saveNoteDraft({
+      ...draft,
+      noteId: saved.id,
+      body,
+      revision: saved.revision + 1,
+      baseRevision: saved.revision,
+      baseBody: saved.body,
+    });
+  }
+}
+
+function settleRollCall(entry: PendingOp, edit: RollCallEdit, saved: SavedRollCall): void {
+  writePendingOps(
+    readPendingOpsArray().flatMap((other) => {
+      if (other.opId === entry.opId) return [];
+      if (other.runId !== entry.runId || other.op.type !== "rollCall") return [other];
+      return [
+        {
+          ...other,
+          op: {
+            type: "rollCall" as const,
+            payload: {
+              data: mergeConflictingRollCall(saved.data, other.op.payload.data, edit.payload.data),
+              revision: saved.revision + 1,
+            },
+            baseData: saved.data,
+          },
+        },
+      ];
+    }),
+  );
+}
+
+async function sendPendingOp(
   client: MeetingHudApiClient,
   entry: PendingOp,
+  onSaved: FlushPendingOpsOptions["onSaved"],
 ): Promise<void> {
-  switch (entry.op.type) {
+  const { runId, op } = entry;
+  switch (op.type) {
+    case "note": {
+      const saved = await sendNote(client, runId, op);
+      settleNote(entry, op, saved);
+      onSaved?.({
+        type: "note",
+        noteId: op.noteId,
+        path: op.payload.path ?? null,
+        kind: op.payload.kind,
+        sentBody: op.payload.body,
+        saved,
+      });
+      return;
+    }
+    case "rollCall": {
+      const saved = await sendRollCall(client, runId, op);
+      settleRollCall(entry, op, saved);
+      onSaved?.({ type: "rollCall", sent: op.payload.data, saved });
+      return;
+    }
     case "events":
-      await client.appendEvents(entry.runId, entry.op.events);
-      return;
-    case "note":
-      await client.upsertNote(entry.runId, entry.op.noteId, entry.op.payload);
-      return;
-    case "rollCall":
-      await client.upsertRollCall(entry.runId, entry.op.payload);
-      return;
+      await client.appendEvents(runId, op.events);
+      break;
     case "ratings":
-      await client.updateRatings(entry.runId, entry.op.ratings);
-      return;
+      await client.updateRatings(runId, op.ratings);
+      break;
     case "bounds":
-      await client.updateBounds(entry.runId, entry.op.payload);
-      return;
+      await client.updateBounds(runId, op.payload);
+      break;
     case "finish":
-      await client.finishRun(entry.runId, entry.op.payload);
-      return;
+      await client.finishRun(runId, op.payload);
+      break;
     case "cancel":
-      await client.deleteRun(entry.runId);
+      await client.deleteRun(runId).catch((err: unknown) => {
+        // Already gone is what was asked for.
+        if (!(err instanceof MeetingApiError && err.isNotFound)) throw err;
+      });
+      discardRunOutbox(runId);
       return;
   }
+  removePendingOp(entry.opId);
 }
 
-function clearDraftIfAcknowledged(
-  runId: string,
-  noteId: string,
-  acknowledgedBody: string,
-  acknowledgedRevision: number,
-): void {
-  const current = loadNoteDrafts(runId).find((draft) => draft.noteId === noteId);
-  if (
-    current &&
-    (current.body === acknowledgedBody || current.revision <= acknowledgedRevision)
-  ) {
-    clearNoteDraft(runId, noteId);
-  }
+/** Remembers note text that was sent without an answer, in the edit now queued for that note. */
+function rememberAttempt(entry: PendingOp): void {
+  const { op: tried } = entry;
+  if (tried.type !== "note") return;
+  writePendingOps(
+    readPendingOpsArray().map((other) =>
+      other.runId === entry.runId && other.op.type === "note" && other.op.noteId === tried.noteId
+        ? { ...other, op: { ...other.op, attemptedBody: tried.payload.body } }
+        : other,
+    ),
+  );
 }
 
+/** Sends a run's queued changes in order, stopping at the first one that has to wait. */
 export async function flushPendingOps(
   client: MeetingHudApiClient,
   runId: string,
   options?: FlushPendingOpsOptions,
 ): Promise<FlushPendingOpsResult> {
-  const pending = listPendingOps(runId);
+  // Read again for each change: typing can replace a queued note while another change is sending.
+  const sendable = (): PendingOp[] => listPendingOps(runId).filter((entry) => client.canSend(entry));
   let flushed = 0;
   let parked = 0;
   let finished = false;
+  let deleted = false;
 
-  for (const entry of pending) {
+  for (let entry = sendable()[0]; entry; entry = sendable()[0]) {
     try {
-      await replayPendingOp(client, entry);
-      removePendingOp(entry.opId);
-      if (entry.op.type === "note") {
-        clearDraftIfAcknowledged(
-          runId,
-          entry.op.noteId,
-          entry.op.payload.body,
-          entry.op.payload.revision,
-        );
-      }
-      if (entry.op.type === "finish") {
-        finished = true;
-      }
+      await sendPendingOp(client, entry, options?.onSaved);
       flushed += 1;
+      if (entry.op.type === "finish") finished = true;
+      if (entry.op.type === "cancel") deleted = true;
     } catch (err) {
-      if (err instanceof MeetingApiError && err.isTransient) {
+      if (!(err instanceof MeetingApiError)) throw err;
+      if (err.isTransient || isRevisionConflict(err)) {
+        rememberAttempt(entry);
         break;
       }
-      // F97: Never treat 401 as an immediate permanent refusal — renew Bearer token and retry once before parking.
-      if (err instanceof MeetingApiError && err.isUnauthorized) {
-        if (client.hasBearerAuth()) {
-          const renewed = await client.refreshBearerToken().catch(() => undefined);
-          if (renewed) {
-            try {
-              await replayPendingOp(client, entry);
-              removePendingOp(entry.opId);
-              if (entry.op.type === "note") {
-                clearDraftIfAcknowledged(
-                  runId,
-                  entry.op.noteId,
-                  entry.op.payload.body,
-                  entry.op.payload.revision,
-                );
-              }
-              if (entry.op.type === "finish") {
-                finished = true;
-              }
-              flushed += 1;
-              continue;
-            } catch (retryErr) {
-              if (retryErr instanceof MeetingApiError && retryErr.isTransient) {
-                break;
-              }
-              if (retryErr instanceof MeetingApiError) {
-                removePendingOp(entry.opId);
-                parkPendingOp(entry, retryErr, client.serverNow().toISOString());
-                parked += 1;
-                continue;
-              }
-              throw retryErr;
-            }
-          }
-        }
-        removePendingOp(entry.opId);
-        parkPendingOp(entry, err, client.serverNow().toISOString());
-        parked += 1;
-        continue;
-      }
-      if (
-        err instanceof MeetingApiError &&
-        err.isConflict &&
-        !err.isRunFinished &&
-        entry.op.type === "note"
-      ) {
-        const noteOp = entry.op;
-        try {
-          let latest: RunSnapshotDto | undefined;
-          let serverNote = err.conflictData?.note;
-          if (!serverNote) {
-            latest = await client.getRun(runId);
-            serverNote = latest.notes.find(
-              (note) =>
-                note.id === noteOp.noteId ||
-                (noteOp.payload.kind === "item" &&
-                  note.kind === "item" &&
-                  note.path === noteOp.payload.path),
-            );
-          }
-          const latestDraft = loadNoteDrafts(runId).find(
-            (draft) => draft.noteId === noteOp.noteId,
-          );
-          const localBody =
-            options?.getLatestLocalNoteBody?.(noteOp.noteId) ??
-            latestDraft?.body ??
-            noteOp.payload.body;
-          const mergedBody = mergeConflictingNoteBodies(
-            serverNote?.body ?? "",
-            localBody,
-          );
-          const nextRevision =
-            Math.max(serverNote?.revision ?? 0, noteOp.payload.revision) + 1;
-          const targetNoteId = serverNote?.id ?? noteOp.noteId;
-          await client.upsertNote(runId, targetNoteId, {
-            ...noteOp.payload,
-            body: mergedBody,
-            revision: nextRevision,
-          });
-          removePendingOp(entry.opId);
-          // Only clear the draft if the user hasn't typed even newer text during the conflict retry.
-          const postRetryLocal =
-            options?.getLatestLocalNoteBody?.(noteOp.noteId) ??
-            loadNoteDrafts(runId).find((d) => d.noteId === noteOp.noteId)?.body;
-          if (!postRetryLocal || postRetryLocal === localBody || postRetryLocal === mergedBody) {
-            clearNoteDraft(runId, noteOp.noteId);
-          }
-          flushed += 1;
-          options?.onNoteConflict?.(entry, mergedBody, latest, nextRevision);
-          continue;
-        } catch (conflictErr) {
-          if (conflictErr instanceof MeetingApiError && conflictErr.isTransient) {
-            break;
-          }
-          if (
-            conflictErr instanceof MeetingApiError &&
-            (conflictErr.isPermanentRefusal || conflictErr.isUnauthorized)
-          ) {
-            removePendingOp(entry.opId);
-            parkPendingOp(entry, conflictErr, client.serverNow().toISOString());
-            parked += 1;
-            continue;
-          }
-          throw conflictErr;
-        }
-      }
-      if (
-        err instanceof MeetingApiError &&
-        err.isConflict &&
-        !err.isRunFinished &&
-        entry.op.type === "rollCall"
-      ) {
-        const rollCallOp = entry.op;
-        try {
-          let latest: RunSnapshotDto | undefined;
-          let serverRollCall = err.conflictData?.rollCall;
-          if (!serverRollCall) {
-            latest = await client.getRun(runId);
-            serverRollCall = latest.rollCall;
-          }
-          const mergedData = serverRollCall
-            ? mergeConflictingRollCall(
-                serverRollCall.data,
-                rollCallOp.payload.data,
-                rollCallOp.baseData,
-              )
-            : rollCallOp.payload.data;
-          const nextRevision =
-            Math.max(serverRollCall?.revision ?? 0, rollCallOp.payload.revision) + 1;
-          await client.upsertRollCall(runId, {
-            data: mergedData,
-            revision: nextRevision,
-          });
-          removePendingOp(entry.opId);
-          flushed += 1;
-          options?.onRollCallConflict?.(entry, mergedData, latest, nextRevision);
-          continue;
-        } catch (conflictErr) {
-          if (conflictErr instanceof MeetingApiError && conflictErr.isTransient) {
-            break;
-          }
-          if (
-            conflictErr instanceof MeetingApiError &&
-            (conflictErr.isPermanentRefusal || conflictErr.isUnauthorized)
-          ) {
-            removePendingOp(entry.opId);
-            parkPendingOp(entry, conflictErr, client.serverNow().toISOString());
-            parked += 1;
-            continue;
-          }
-          throw conflictErr;
-        }
-      }
-      if (err instanceof MeetingApiError && err.isPermanentRefusal) {
-        removePendingOp(entry.opId);
-        parkPendingOp(entry, err, client.serverNow().toISOString());
-        parked += 1;
-        continue;
-      }
-      throw err;
+      removePendingOp(entry.opId);
+      parkPendingOp(entry, err, client.serverNow().toISOString());
+      parked += 1;
     }
   }
 
   return {
     flushed,
-    remaining: listPendingOps(runId).length,
+    remaining: sendable().length,
     parked,
     ...(finished ? { finished: true } : {}),
+    ...(deleted ? { deleted: true } : {}),
   };
 }
 

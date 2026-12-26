@@ -11,6 +11,7 @@ import {
   OWNER_TOKEN_HEADER,
   clearInMemoryOutboxState,
   dismissParkedOp,
+  enqueueOrReplaceNoteOp,
   enqueuePendingOp,
   flushPendingOps,
   getOutboxStorageWarning,
@@ -36,7 +37,7 @@ import { MeetingShareHudPage } from "../../pages/MeetingShareHudPage";
 import { MeetingSummaryPage } from "../../pages/MeetingSummaryPage";
 import { DeleteItemSection } from "../OwnerSettings";
 import { MeetingTypePage } from "../../pages/MeetingTypePage";
-import { GuardedPlanView } from "../../pages/ItemPage";
+import { PlanView } from "../../pages/PlanView";
 import { HudView } from "./HudView";
 import { MeetingOutboxSync } from "./MeetingOutboxSync";
 import type { DoneWhenData } from "../../data";
@@ -379,7 +380,6 @@ describe("F70, F97, F94, F102, F103, F104 client & outbox resilience", () => {
     expect(mergedRc.present).toEqual(["Bob", "GuestR", "GuestL"]);
     expect(mergedRc.additional).toEqual(["GuestR", "GuestL"]);
 
-    const inFlightLocalText = "Device A initial + typed meanwhile";
     let putAttempts = 0;
     const sentBodies: string[] = [];
 
@@ -391,6 +391,19 @@ describe("F70, F97, F94, F102, F103, F104 client & outbox resilience", () => {
           const body = JSON.parse(typeof init.body === "string" ? init.body : "{}") as { body: string; revision: number };
           sentBodies.push(body.body);
           if (putAttempts === 1) {
+            enqueueOrReplaceNoteOp(
+              {
+                opId: "op-note-2",
+                runId: "r1",
+                createdAt: STARTED_AT,
+                op: {
+                  type: "note",
+                  noteId: "n1",
+                  payload: { path: "s/a", kind: "item", body: "Device A initial + typed meanwhile", revision: 2 },
+                },
+              },
+              "Device A initial",
+            );
             return Promise.resolve(
               jsonResp(
                 {
@@ -443,12 +456,12 @@ describe("F70, F97, F94, F102, F103, F104 client & outbox resilience", () => {
       },
     });
 
-    const result = await flushPendingOps(client, "r1", {
-      getLatestLocalNoteBody: () => inFlightLocalText,
-    });
-    expect(result).toEqual({ flushed: 1, remaining: 0, parked: 0 });
-    expect(sentBodies[1]).toContain("Device B remote text");
-    expect(sentBodies[1]).toContain("Device A initial + typed meanwhile");
+    const result = await flushPendingOps(client, "r1");
+    expect(result).toEqual({ flushed: 2, remaining: 0, parked: 0 });
+    // The typing lands on top of the merged note: both texts, each once.
+    expect(sentBodies.at(-1)).toBe(
+      "Device B remote text\n\n--- Unsynced local edit ---\nDevice A initial + typed meanwhile",
+    );
   });
 
   it("F102: queues and flushes in memory with visible warning when localStorage throws QuotaExceededError", async () => {
@@ -663,14 +676,27 @@ describe("F90 & F92 Desktop bridge normalization & wiring", () => {
         }),
       ),
       getActionStore: vi.fn(() => Promise.resolve({ allowEverything: false, rules: [] })),
-      saveActionRule: vi.fn(() => Promise.resolve({ allowEverything: false, rules: [] })),
+      setActionDecisions: vi.fn(() => Promise.resolve({ allowEverything: false, rules: [] })),
       deleteActionRule: vi.fn(() => Promise.resolve({ allowEverything: false, rules: [] })),
       setAllowEverything: vi.fn(() => Promise.resolve({ allowEverything: false, rules: [] })),
-      evaluateAction: vi.fn(() => Promise.resolve("willAsk" as const)),
+      reviewAction: vi.fn(() =>
+        Promise.resolve({ decision: "willAsk" as const, displayCommand: "", suggestedPattern: "" }),
+      ),
+      allowMatchingActions: vi.fn(() => Promise.resolve({ allowEverything: false, rules: [] })),
+      getActionsInventory: vi.fn(() =>
+        Promise.resolve({
+          groups: [],
+          ruleCoverage: [],
+          totalActions: 0,
+          willAskCount: 0,
+          blockedCount: 0,
+          allowedCount: 0,
+        }),
+      ),
       runAction: vi.fn(() =>
         Promise.resolve({ exitCode: 0, stdout: "", stderr: "", success: true }),
       ),
-      saveSummaryMarkdown: vi.fn(() => Promise.resolve()),
+      saveSummaryMarkdown: vi.fn((path: string) => Promise.resolve(path)),
       revealInFileManager: vi.fn(() => Promise.resolve()),
       getLocalLibrary,
       syncLocalNow,
@@ -697,7 +723,7 @@ describe("F90 & F92 Desktop bridge normalization & wiring", () => {
     expect(screen.getByText(/2 pending local/i)).toBeTruthy();
 
     // Sync now
-    fireEvent.click(screen.getByRole("button", { name: "Sync now" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Sync now" }));
     await waitFor(() => {
       expect(syncLocalNow).toHaveBeenCalledTimes(1);
       expect(screen.getByText(/Synced 2 changes/i)).toBeTruthy();
@@ -803,7 +829,7 @@ describe("F96, F98, F99, F100, F101 page-level guarantees", () => {
     );
   });
 
-  it("F101: GuardedPlanView keeps the very first input into Part name without clearing it", () => {
+  it("F101: PlanView keeps the very first input into Part name without clearing it", () => {
     const planRead: AppItemRead = {
       item: {
         itemUuid: "plan-f101",
@@ -839,7 +865,7 @@ describe("F96, F98, F99, F100, F101 page-level guarantees", () => {
       <CustdHostedAppProvider>
         <QueryClientProvider client={queryClient}>
           <MemoryRouter>
-            <GuardedPlanView
+            <PlanView
               data={data}
               access="own-tok"
               read={planRead}
@@ -981,7 +1007,7 @@ describe("F96, F98, F99, F100, F101 page-level guarantees", () => {
     expect(screen.getByRole("link", { name: "Open meeting" })).toBeTruthy();
 
     failSync = false;
-    fireEvent.click(screen.getByRole("button", { name: "Sync now" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Sync now" }));
     await waitFor(() => {
       expect(screen.queryByText(/Unsent changes/i)).toBeNull();
     });

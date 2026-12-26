@@ -11,8 +11,10 @@ import {
   MeetingApiError,
   MeetingHudApiClient,
   clearNoteDraft,
+  discardRunOutbox,
   dismissParkedOp,
   enqueueOrReplaceNoteOp,
+  enqueueOrReplaceRollCallOp,
   enqueuePendingOp,
   flushPendingOps,
   getOutboxStorageWarning,
@@ -21,6 +23,7 @@ import {
   loadNoteDrafts,
   meetingQueryKeys,
   mergeConflictingNoteBodies,
+  mergeConflictingRollCall,
   noteIdForPath,
   parkPendingOp,
   retryParkedOp,
@@ -32,12 +35,13 @@ import {
   type PendingOp,
   type PendingOpPayload,
   type RunSnapshotDto,
+  type SavedEdit,
+  type SavedRollCall,
   type UpsertNoteRequestDto,
 } from "../data/meeting-hud-api";
 import {
   applyingRollCall,
   buildFinishSummary,
-  getLastActivated,
   parseMeetingYaml,
   type FallbackTransition,
   type MeetingTemplate,
@@ -48,11 +52,12 @@ import {
   type TimingEventType,
 } from "../lib/meeting-hud-core";
 import {
-  createDesktopBridge,
-  isTauriDesktop,
+  getDesktopBridge,
   type DesktopBridge,
   type DesktopLocalRunSnapshot,
 } from "../components/desktop/desktop-bridge";
+import { sendAllPending, syncDesktop } from "../components/desktop/desktop-sync";
+import { absoluteUrl } from "../lib/links";
 import { HudView } from "../components/hud/HudView";
 import { WithMeetingClient } from "../components/hud/use-meeting-session-client";
 import {
@@ -61,6 +66,7 @@ import {
   createClientId,
   deriveRatingsByPath,
   getFirstCheckablePath,
+  getPresenterPath,
 } from "../components/hud/hud-helpers";
 import "../styles/hud.css";
 
@@ -72,9 +78,14 @@ interface PendingDebouncedNote {
   readonly noteId: string;
   readonly path: string;
   readonly body: string;
+  /** What the note box showed when this typing started. */
+  readonly builtOn: string;
+}
+
+/** The server's copy that text typed here is based on. */
+interface SyncedNote {
   readonly revision: number;
-  readonly baseRevision: number;
-  readonly updatedAt: string;
+  readonly body: string;
 }
 
 function noteIdentityKey(note: {
@@ -83,6 +94,15 @@ function noteIdentityKey(note: {
   readonly kind: string;
 }): string {
   return note.kind === "item" && note.path ? `item:${note.path}` : `id:${note.id}`;
+}
+
+/** Notes with text the server has not accepted: still typing, queued, or refused. */
+function unsentNoteIds(runId: string, typingIds: Iterable<string>): Set<string> {
+  const ids = new Set(typingIds);
+  for (const { op } of [...listPendingOps(runId), ...listParkedOps(runId).map((parked) => parked.op)]) {
+    if (op.type === "note") ids.add(op.noteId);
+  }
+  return ids;
 }
 
 function mergeNotesWithDrafts(
@@ -114,7 +134,7 @@ function mergeNotesWithDrafts(
     const draftBase = draft.baseRevision ?? Math.max(0, draft.revision - 1);
     const body =
       serverNote && serverRev > draftBase && serverNote.body !== draft.body
-        ? mergeConflictingNoteBodies(serverNote.body, draft.body)
+        ? mergeConflictingNoteBodies(serverNote.body, draft.body, draft.baseBody)
         : draft.body;
 
     byKey.set(key, {
@@ -215,6 +235,9 @@ function HudRunWorkspace({
   const [finishPending, setFinishPending] = useState<boolean>(() =>
     listPendingOps(runId).some((entry) => entry.op.type === "finish"),
   );
+  const [deletePending, setDeletePending] = useState<boolean>(() =>
+    listPendingOps(runId).some((entry) => entry.op.type === "cancel"),
+  );
   const [isFinishing, setIsFinishing] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [desktopSyncBusy, setDesktopSyncBusy] = useState(false);
@@ -254,8 +277,8 @@ function HudRunWorkspace({
   const pendingDebouncedNotesRef = useRef<Map<string, PendingDebouncedNote>>(
     new Map(),
   );
-  const noteRevRef = useRef<Map<string, number>>(new Map());
-  const rollCallRevRef = useRef<number>(snapshot.rollCall?.revision ?? 0);
+  const syncedNotesRef = useRef<Map<string, SyncedNote>>(new Map());
+  const syncedRollCallRef = useRef<SavedRollCall | null>(snapshot.rollCall ?? null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryAttemptsRef = useRef(0);
   const drainPromiseRef = useRef<Promise<void> | null>(null);
@@ -267,15 +290,19 @@ function HudRunWorkspace({
     return parsed.ok ? parsed.template : null;
   }, [snapshot.run.resolvedTemplateYaml]);
 
-  const rollCall = useMemo<RollCallData>(() => {
-    const serverRev = snapshot.rollCall?.revision ?? 0;
-    if (localRollCall && localRollCall.revision > serverRev) {
-      return localRollCall.data;
-    }
-    if (snapshot.rollCall) return snapshot.rollCall.data;
+  const agendaRollCall = useMemo<RollCallData>(() => {
     const original = parsedTemplate?.participants ?? [];
     return { original, present: original, additional: [] };
-  }, [localRollCall, parsedTemplate, snapshot.rollCall]);
+  }, [parsedTemplate]);
+
+  const rollCall = useMemo<RollCallData>(() => {
+    const serverRev = snapshot.rollCall?.revision ?? 0;
+    const isUnsent = listPendingOps(runId).some((entry) => entry.op.type === "rollCall");
+    if (localRollCall && (isUnsent || localRollCall.revision > serverRev)) {
+      return localRollCall.data;
+    }
+    return snapshot.rollCall?.data ?? agendaRollCall;
+  }, [agendaRollCall, localRollCall, runId, snapshot.rollCall]);
 
   const template = useMemo<MeetingTemplate | null>(() => {
     if (!parsedTemplate) return null;
@@ -283,11 +310,8 @@ function HudRunWorkspace({
   }, [parsedTemplate, rollCall, runId]);
 
   const serverActivePath = useMemo(() => {
-    const fromRun = snapshot.run.activePath?.trim();
-    if (fromRun) return fromRun;
-    const fromEvents = getLastActivated(snapshot.events);
-    if (fromEvents) return fromEvents;
-    return template ? getFirstCheckablePath(template) : null;
+    const presenterPath = getPresenterPath(snapshot.run.activePath, snapshot.events);
+    return presenterPath ?? (template ? getFirstCheckablePath(template) : null);
   }, [snapshot.events, snapshot.run.activePath, template]);
 
   // F96: Preserve user's selected/active item while their own selection/advance event is still sending
@@ -333,6 +357,51 @@ function HudRunWorkspace({
     setPendingCount(pending.length);
     setParkedOps(listParkedOps(runId));
     setFinishPending(pending.some((entry) => entry.op.type === "finish"));
+    setDeletePending(pending.some((entry) => entry.op.type === "cancel"));
+  }, [runId]);
+
+  // Shows what the server now holds, keeping anything typed here while it was sending.
+  const applySavedEdit = useCallback((edit: SavedEdit): void => {
+    if (!mountedRef.current) return;
+    if (edit.type === "rollCall") {
+      syncedRollCallRef.current = edit.saved;
+      setLocalRollCall((prev) => ({
+        data: prev
+          ? mergeConflictingRollCall(edit.saved.data, prev.data, edit.sent)
+          : edit.saved.data,
+        revision: edit.saved.revision,
+      }));
+      return;
+    }
+    const { noteId, path, kind, sentBody, saved } = edit;
+    const onSaved = (body: string): string =>
+      mergeConflictingNoteBodies(saved.body, body, sentBody);
+    syncedNotesRef.current.set(saved.id, { revision: saved.revision, body: saved.body });
+    const typing = pendingDebouncedNotesRef.current.get(noteId);
+    if (typing) {
+      pendingDebouncedNotesRef.current.delete(noteId);
+      pendingDebouncedNotesRef.current.set(saved.id, {
+        ...typing,
+        noteId: saved.id,
+        body: onSaved(typing.body),
+        builtOn: onSaved(typing.builtOn),
+      });
+    }
+    setLocalNotes((prev) => {
+      const isSaved = (note: RunNote): boolean =>
+        note.id === noteId || (kind === "item" && note.kind === "item" && note.path === path);
+      return [
+        ...prev.filter((note) => !isSaved(note)),
+        {
+          id: saved.id,
+          runId,
+          path,
+          kind,
+          body: onSaved(prev.find(isSaved)?.body ?? sentBody),
+          revision: saved.revision,
+        },
+      ];
+    });
   }, [runId]);
 
   const drainQueueRef = useRef<() => Promise<void>>(() => Promise.resolve());
@@ -349,6 +418,14 @@ function HudRunWorkspace({
       void drainQueueRef.current();
     }, delay);
   }, []);
+
+  const leaveDeletedRun = useCallback(async (): Promise<void> => {
+    pendingDebouncedNotesRef.current.clear();
+    discardRunOutbox(runId);
+    queryClient.removeQueries({ queryKey: meetingQueryKeys.run(runId) });
+    await queryClient.invalidateQueries({ queryKey: meetingQueryKeys.library() });
+    if (mountedRef.current) await navigate("/meet");
+  }, [navigate, queryClient, runId]);
 
   const drainQueue = useCallback(async (): Promise<void> => {
     if (drainPromiseRef.current) {
@@ -368,56 +445,13 @@ function HudRunWorkspace({
       let hadFlushed = false;
       let hadTransientRemaining = false;
       let finishSynced = false;
+      let deleteSynced = false;
 
       try {
         const shouldDrainAgain = (): boolean => drainAgainRef.current;
         do {
           drainAgainRef.current = false;
-          const result = await flushPendingOps(client, runId, {
-            getLatestLocalNoteBody: (noteId) => {
-              const debounced = pendingDebouncedNotesRef.current.get(noteId);
-              if (debounced) return debounced.body;
-              return loadNoteDrafts(runId).find((d) => d.noteId === noteId)?.body;
-            },
-            onNoteConflict: (entry, mergedBody, latest, newRevision) => {
-              if (!mountedRef.current) return;
-              if (latest) {
-                queryClient.setQueryData(meetingQueryKeys.run(runId), latest);
-              }
-              if (entry.op.type === "note") {
-                const targetId = entry.op.noteId;
-                if (newRevision !== undefined) {
-                  noteRevRef.current.set(targetId, newRevision);
-                }
-                const newerTyping = pendingDebouncedNotesRef.current.get(targetId);
-                if (!newerTyping || newerTyping.body === entry.op.payload.body) {
-                  setLocalNotes((prev) =>
-                    prev.map((note) =>
-                      note.id === targetId
-                        ? {
-                            ...note,
-                            body: mergedBody,
-                            ...(newRevision !== undefined
-                              ? { revision: newRevision }
-                              : {}),
-                          }
-                        : note,
-                    ),
-                  );
-                }
-              }
-            },
-            onRollCallConflict: (_entry, mergedData, latest, newRevision) => {
-              if (!mountedRef.current) return;
-              if (latest) {
-                queryClient.setQueryData(meetingQueryKeys.run(runId), latest);
-              }
-              if (newRevision !== undefined) {
-                rollCallRevRef.current = newRevision;
-                setLocalRollCall({ data: mergedData, revision: newRevision });
-              }
-            },
-          });
+          const result = await flushPendingOps(client, runId, { onSaved: applySavedEdit });
           if (result.flushed > 0) {
             hadFlushed = true;
             retryAttemptsRef.current = 0;
@@ -425,6 +459,9 @@ function HudRunWorkspace({
           }
           if (result.finished) {
             finishSynced = true;
+          }
+          if (result.deleted) {
+            deleteSynced = true;
           }
           if (result.remaining > 0) {
             hadTransientRemaining = true;
@@ -443,6 +480,10 @@ function HudRunWorkspace({
         if (mountedRef.current) setIsSaving(false);
       }
 
+      if (deleteSynced) {
+        await leaveDeletedRun();
+        return;
+      }
       if (hadFlushed) {
         await queryClient.invalidateQueries({
           queryKey: meetingQueryKeys.run(runId),
@@ -469,8 +510,10 @@ function HudRunWorkspace({
     drainPromiseRef.current = promise;
     await promise;
   }, [
+    applySavedEdit,
     clearRetryTimer,
     client,
+    leaveDeletedRun,
     navigate,
     queryClient,
     runId,
@@ -482,23 +525,47 @@ function HudRunWorkspace({
     drainQueueRef.current = drainQueue;
   }, [drainQueue]);
 
+  const newPendingOp = useCallback(
+    (op: PendingOpPayload): PendingOp => ({
+      opId: createClientId(),
+      runId,
+      createdAt: client.serverNow().toISOString(),
+      owner: client.ownerKey,
+      op,
+    }),
+    [client, runId],
+  );
+
   const enqueueOp = useCallback(
-    (payload: PendingOpPayload): PendingOp => {
-      const entry: PendingOp = {
-        opId: createClientId(),
-        runId,
-        createdAt: client.serverNow().toISOString(),
-        op: payload,
-      };
-      if (payload.type === "note") {
-        enqueueOrReplaceNoteOp(entry);
-      } else {
-        enqueuePendingOp(entry);
+    (payload: PendingOpPayload): void => {
+      enqueuePendingOp(newPendingOp(payload));
+      syncQueueStateFromStorage();
+    },
+    [newPendingOp, syncQueueStateFromStorage],
+  );
+
+  const enqueueNote = useCallback(
+    ({ noteId, path, body, builtOn }: PendingDebouncedNote): void => {
+      const synced = syncedNotesRef.current.get(noteId);
+      const { op } = enqueueOrReplaceNoteOp(
+        newPendingOp({
+          type: "note",
+          noteId,
+          payload: { path, kind: "item", body, revision: (synced?.revision ?? 0) + 1 },
+          baseBody: synced?.body,
+        }),
+        builtOn,
+      );
+      // Another tab's unsent text for this note was merged in: show it here too.
+      if (op.type === "note" && op.payload.body !== body && mountedRef.current) {
+        const merged = op.payload.body;
+        setLocalNotes((prev) =>
+          prev.map((note) => (note.id === noteId ? { ...note, body: merged } : note)),
+        );
       }
       syncQueueStateFromStorage();
-      return entry;
     },
-    [client, runId, syncQueueStateFromStorage],
+    [newPendingOp, syncQueueStateFromStorage],
   );
 
   const flushDebouncedNotesToQueue = useCallback((): void => {
@@ -510,20 +577,12 @@ function HudRunWorkspace({
 
     const pendingNotes = pendingDebouncedNotesRef.current;
     if (pendingNotes.size === 0) return;
-    for (const draft of pendingNotes.values()) {
-      const payload: UpsertNoteRequestDto = {
-        path: draft.path,
-        kind: "item",
-        body: draft.body,
-        revision: draft.revision,
-      };
-      enqueueOp({ type: "note", noteId: draft.noteId, payload });
-    }
+    for (const typed of pendingNotes.values()) enqueueNote(typed);
     pendingNotes.clear();
     if (mountedRef.current) {
       setDebouncedNoteIds(new Set());
     }
-  }, [enqueueOp]);
+  }, [enqueueNote]);
 
   // Re-send any persisted drafts from localStorage on mount/load (F3) and reconcile with server (F8)
   const restoredDraftsRef = useRef(false);
@@ -562,24 +621,17 @@ function HudRunWorkspace({
       if (existingParkedNoteIds.has(draft.noteId)) {
         continue;
       }
-      const serverRev = serverNote?.revision ?? 0;
-      const draftBase = draft.baseRevision ?? Math.max(0, draft.revision - 1);
-      const bodyToSend =
-        serverNote && serverRev > draftBase && serverNote.body !== draft.body
-          ? mergeConflictingNoteBodies(serverNote.body, draft.body)
-          : draft.body;
-      const targetId = serverNote?.id ?? draft.noteId;
-      const nextRev = Math.max(serverRev, draft.revision) + (serverNote && serverRev >= draft.revision ? 1 : 0);
-      noteRevRef.current.set(targetId, nextRev);
+      const baseRevision = draft.baseRevision ?? Math.max(0, draft.revision - 1);
       enqueueOp({
         type: "note",
-        noteId: targetId,
+        noteId: serverNote?.id ?? draft.noteId,
         payload: {
           path: draft.path ?? undefined,
           kind: draft.kind,
-          body: bodyToSend,
-          revision: nextRev,
+          body: draft.body,
+          revision: baseRevision + 1,
         },
+        baseBody: draft.baseBody,
       });
       queuedAny = true;
     }
@@ -591,10 +643,7 @@ function HudRunWorkspace({
 
   // Clear acknowledged localStorage drafts and update revision watermarks when server snapshot catches up (F8)
   useEffect(() => {
-    const pendingIds = new Set<string>(pendingDebouncedNotesRef.current.keys());
-    for (const op of listPendingOps(runId)) {
-      if (op.op.type === "note") pendingIds.add(op.op.noteId);
-    }
+    const pendingIds = unsentNoteIds(runId, pendingDebouncedNotesRef.current.keys());
 
     const serverByKey = new Map<string, { id: string; body: string; revision: number }>();
     for (const n of snapshot.notes) {
@@ -602,9 +651,9 @@ function HudRunWorkspace({
         noteIdentityKey({ id: n.id, path: n.path ?? null, kind: n.kind }),
         { id: n.id, body: n.body, revision: n.revision },
       );
-      const prevKnownRev = noteRevRef.current.get(n.id) ?? 0;
-      if (n.revision > prevKnownRev) {
-        noteRevRef.current.set(n.id, n.revision);
+      // Unsent text keeps the copy it was based on, so sending it can tell that another device saved.
+      if (!pendingIds.has(n.id) && n.revision > (syncedNotesRef.current.get(n.id)?.revision ?? 0)) {
+        syncedNotesRef.current.set(n.id, { revision: n.revision, body: n.body });
       }
     }
 
@@ -621,8 +670,13 @@ function HudRunWorkspace({
       }
     }
 
-    if (snapshot.rollCall && snapshot.rollCall.revision > rollCallRevRef.current) {
-      rollCallRevRef.current = snapshot.rollCall.revision;
+    const isRollCallUnsent = listPendingOps(runId).some((entry) => entry.op.type === "rollCall");
+    if (
+      snapshot.rollCall &&
+      !isRollCallUnsent &&
+      snapshot.rollCall.revision > (syncedRollCallRef.current?.revision ?? 0)
+    ) {
+      syncedRollCallRef.current = snapshot.rollCall;
     }
   }, [runId, snapshot.notes, snapshot.rollCall]);
 
@@ -691,10 +745,7 @@ function HudRunWorkspace({
   }, [localEvents, snapshot.events]);
 
   const notes = useMemo<RunNote[]>(() => {
-    const unsentIds = new Set<string>(debouncedNoteIds);
-    for (const op of listPendingOps(runId)) {
-      if (op.op.type === "note") unsentIds.add(op.op.noteId);
-    }
+    const unsentIds = unsentNoteIds(runId, debouncedNoteIds);
     const serverNotes: RunNote[] = snapshot.notes.map((n) => ({
       id: n.id,
       runId: n.runId,
@@ -758,14 +809,20 @@ function HudRunWorkspace({
     }
   }, [finishPending, navigate, runId, snapshot.run.completedAt]);
 
+  const isLocked = Boolean(snapshot.run.completedAt) || finishPending || deletePending;
+
   const handleActivePathChange = useCallback(
     (nextPath: string, prevPath: string | null): void => {
-      if (snapshot.run.completedAt || finishPending) return;
+      if (isLocked) return;
       if (nextPath === DONE_ROW_PATH) {
         setLocalActiveOverride({
           path: nextPath,
           baseSeq: snapshot.run.changeSeq,
         });
+        return;
+      }
+      if (prevPath === DONE_ROW_PATH && nextPath === serverActivePath) {
+        setLocalActiveOverride(null);
         return;
       }
       const ts = client.serverNow().toISOString();
@@ -792,12 +849,12 @@ function HudRunWorkspace({
       });
       sendEvents(batch);
     },
-    [client, finishPending, sendEvents, snapshot.run.changeSeq, snapshot.run.completedAt],
+    [client, isLocked, sendEvents, serverActivePath, snapshot.run.changeSeq],
   );
 
   const handleToggleComplete = useCallback(
     (path: string, nextCompleted: boolean): void => {
-      if (snapshot.run.completedAt || finishPending) return;
+      if (isLocked) return;
       const ts = client.serverNow().toISOString();
       sendEvents([
         {
@@ -808,12 +865,12 @@ function HudRunWorkspace({
         },
       ]);
     },
-    [client, finishPending, sendEvents, snapshot.run.completedAt],
+    [client, isLocked, sendEvents],
   );
 
   const handleNoteChange = useCallback(
     (path: string, body: string): void => {
-      if (snapshot.run.completedAt || finishPending) return;
+      if (isLocked) return;
       const serverNote = snapshot.notes.find(
         (entry) => entry.kind === "item" && entry.path === path,
       );
@@ -822,13 +879,12 @@ function HudRunWorkspace({
       );
       // F104: Collision-free URL-safe note ID encoding.
       const noteId = serverNote?.id ?? existing?.id ?? noteIdForPath(path);
-      const serverRev = serverNote?.revision ?? 0;
-      const prevPending = pendingDebouncedNotesRef.current.get(noteId);
-      // F94: Increment revision ONCE per debounced save, NOT on every keystroke.
-      const baseRevision =
-        prevPending?.baseRevision ??
-        Math.max(noteRevRef.current.get(noteId) ?? 0, serverRev);
-      const targetRev = prevPending?.revision ?? baseRevision + 1;
+      const synced = syncedNotesRef.current.get(noteId) ?? {
+        revision: serverNote?.revision ?? 0,
+        body: serverNote?.body ?? "",
+      };
+      syncedNotesRef.current.set(noteId, synced);
+      const revision = synced.revision + 1;
       const updatedAt = client.serverNow().toISOString();
 
       saveNoteDraft({
@@ -837,8 +893,9 @@ function HudRunWorkspace({
         path,
         kind: "item",
         body,
-        revision: targetRev,
-        baseRevision,
+        revision,
+        baseRevision: synced.revision,
+        baseBody: synced.body,
         updatedAt,
       });
 
@@ -846,9 +903,7 @@ function HudRunWorkspace({
         noteId,
         path,
         body,
-        revision: targetRev,
-        baseRevision,
-        updatedAt,
+        builtOn: pendingDebouncedNotesRef.current.get(noteId)?.builtOn ?? existing?.body ?? "",
       });
       setDebouncedNoteIds(new Set(pendingDebouncedNotesRef.current.keys()));
 
@@ -864,42 +919,34 @@ function HudRunWorkspace({
             path,
             kind: "item",
             body,
-            revision: targetRev,
+            revision,
             updatedAt,
           },
         ];
       });
 
-      const prevTimer = noteTimersRef.current.get(noteId);
+      const prevTimer = noteTimersRef.current.get(path);
       if (prevTimer) clearTimeout(prevTimer);
 
       const timer = setTimeout(() => {
-        noteTimersRef.current.delete(noteId);
-        const latest = pendingDebouncedNotesRef.current.get(noteId);
-        if (!latest) return;
-        pendingDebouncedNotesRef.current.delete(noteId);
+        noteTimersRef.current.delete(path);
+        const typed = [...pendingDebouncedNotesRef.current.values()].find(
+          (entry) => entry.path === path,
+        );
+        if (!typed) return;
+        pendingDebouncedNotesRef.current.delete(typed.noteId);
         setDebouncedNoteIds(new Set(pendingDebouncedNotesRef.current.keys()));
-        noteRevRef.current.set(noteId, latest.revision);
-        enqueueOp({
-          type: "note",
-          noteId: latest.noteId,
-          payload: {
-            path: latest.path,
-            kind: "item",
-            body: latest.body,
-            revision: latest.revision,
-          },
-        });
+        enqueueNote(typed);
         void drainQueue();
       }, NOTE_DEBOUNCE_MS);
-      noteTimersRef.current.set(noteId, timer);
+      noteTimersRef.current.set(path, timer);
     },
-    [client, drainQueue, enqueueOp, finishPending, notes, runId, snapshot.notes, snapshot.run.completedAt],
+    [client, drainQueue, enqueueNote, isLocked, notes, runId, snapshot.notes],
   );
 
   const handleAddSpinOff = useCallback(
     (path: string | null, body: string): void => {
-      if (snapshot.run.completedAt || finishPending) return;
+      if (isLocked) return;
       const noteId = createClientId();
       const updatedAt = client.serverNow().toISOString();
       const payload: UpsertNoteRequestDto = {
@@ -923,21 +970,24 @@ function HudRunWorkspace({
       enqueueOp({ type: "note", noteId, payload });
       void drainQueue();
     },
-    [client, drainQueue, enqueueOp, finishPending, runId, snapshot.run.completedAt],
+    [client, drainQueue, enqueueOp, isLocked, runId],
   );
 
   const handleRollCallChange = useCallback(
     (next: RollCallData, fallback: FallbackTransition | null): void => {
-      if (snapshot.run.completedAt || finishPending) return;
-      const baseData = rollCall;
-      const nextRev = rollCallRevRef.current + 1;
-      rollCallRevRef.current = nextRev;
-      setLocalRollCall({ data: next, revision: nextRev });
-      enqueueOp({
-        type: "rollCall",
-        payload: { data: next, revision: nextRev },
-        baseData,
-      });
+      if (isLocked) return;
+      const synced = syncedRollCallRef.current;
+      const revision = (synced?.revision ?? 0) + 1;
+      const { op } = enqueueOrReplaceRollCallOp(
+        newPendingOp({
+          type: "rollCall",
+          payload: { data: next, revision },
+          baseData: synced?.data ?? agendaRollCall,
+        }),
+        rollCall,
+      );
+      setLocalRollCall({ data: op.type === "rollCall" ? op.payload.data : next, revision });
+      syncQueueStateFromStorage();
 
       if (fallback) {
         const ts = client.serverNow().toISOString();
@@ -965,12 +1015,12 @@ function HudRunWorkspace({
         void drainQueue();
       }
     },
-    [client, drainQueue, enqueueOp, finishPending, rollCall, sendEvents, snapshot.run.changeSeq, snapshot.run.completedAt],
+    [agendaRollCall, client, drainQueue, isLocked, newPendingOp, rollCall, sendEvents, snapshot.run.changeSeq, syncQueueStateFromStorage],
   );
 
   const handleRatingChange = useCallback(
     (path: string, participant: string, score: number | null): void => {
-      if (snapshot.run.completedAt || finishPending) return;
+      if (isLocked) return;
       setLocalRatings((prev) => ({
         baseSeq: snapshot.run.changeSeq,
         updates: {
@@ -984,11 +1034,11 @@ function HudRunWorkspace({
       enqueueOp({ type: "ratings", ratings: [{ path, participant, score }] });
       void drainQueue();
     },
-    [drainQueue, enqueueOp, finishPending, snapshot.run.changeSeq, snapshot.run.completedAt],
+    [drainQueue, enqueueOp, isLocked, snapshot.run.changeSeq],
   );
 
   const handleFinish = useCallback((): void => {
-    if (!template || isFinishing || finishPending || snapshot.run.completedAt) return;
+    if (!template || isFinishing || isLocked) return;
     setIsFinishing(true);
 
     void (async () => {
@@ -1036,13 +1086,7 @@ function HudRunWorkspace({
           if (mountedRef.current) setFinishPending(true);
           scheduleBoundedRetry();
         } else if (err instanceof MeetingApiError) {
-          const op: PendingOp = {
-            opId: createClientId(),
-            runId,
-            createdAt: client.serverNow().toISOString(),
-            op: { type: "finish", payload: finishPayload },
-          };
-          parkPendingOp(op, err, client.serverNow().toISOString());
+          parkPendingOp(newPendingOp({ type: "finish", payload: finishPayload }), err, client.serverNow().toISOString());
           syncQueueStateFromStorage();
         }
         if (mountedRef.current) setIsFinishing(false);
@@ -1053,14 +1097,14 @@ function HudRunWorkspace({
     drainQueue,
     enqueueOp,
     events,
-    finishPending,
     flushDebouncedNotesToQueue,
     isFinishing,
+    isLocked,
     navigate,
+    newPendingOp,
     queryClient,
     runId,
     scheduleBoundedRetry,
-    snapshot.run.completedAt,
     snapshot.run.startedAt,
     syncQueueStateFromStorage,
     template,
@@ -1073,24 +1117,16 @@ function HudRunWorkspace({
     void (async () => {
       try {
         await client.deleteRun(runId);
-        queryClient.removeQueries({ queryKey: meetingQueryKeys.run(runId) });
-        await queryClient.invalidateQueries({
-          queryKey: meetingQueryKeys.library(),
-        });
-        await navigate("/meet");
+        await leaveDeletedRun();
       } catch (err) {
-        if (err instanceof MeetingApiError && err.isTransient) {
+        if (err instanceof MeetingApiError && err.isNotFound) {
+          await leaveDeletedRun();
+        } else if (err instanceof MeetingApiError && err.isTransient) {
           if (err.isNetwork && mountedRef.current) setIsOffline(true);
           enqueueOp({ type: "cancel" });
           scheduleBoundedRetry();
         } else if (err instanceof MeetingApiError) {
-          const op: PendingOp = {
-            opId: createClientId(),
-            runId,
-            createdAt: client.serverNow().toISOString(),
-            op: { type: "cancel" },
-          };
-          parkPendingOp(op, err, client.serverNow().toISOString());
+          parkPendingOp(newPendingOp({ type: "cancel" }), err, client.serverNow().toISOString());
           syncQueueStateFromStorage();
         }
         if (mountedRef.current) setIsDeleting(false);
@@ -1100,8 +1136,8 @@ function HudRunWorkspace({
     client,
     enqueueOp,
     isDeleting,
-    navigate,
-    queryClient,
+    leaveDeletedRun,
+    newPendingOp,
     runId,
     scheduleBoundedRetry,
     syncQueueStateFromStorage,
@@ -1120,10 +1156,14 @@ function HudRunWorkspace({
 
   const handleDismissParked = useCallback(
     (opId: string): void => {
+      const dismissed = listParkedOps(runId).find((entry) => entry.op.opId === opId)?.op.op;
       dismissParkedOp(opId);
+      if (dismissed?.type === "note") {
+        setLocalNotes((prev) => prev.filter((note) => note.id !== dismissed.noteId));
+      }
       syncQueueStateFromStorage();
     },
-    [syncQueueStateFromStorage],
+    [runId, syncQueueStateFromStorage],
   );
 
   const handleShare = useCallback((): void => {
@@ -1133,8 +1173,7 @@ function HudRunWorkspace({
     void client
       .createShareLink(runId)
       .then((res) => {
-        const origin = typeof window !== "undefined" ? window.location.origin : "";
-        const url = `${origin}/meet/share/${encodeURIComponent(res.shareToken)}`;
+        const url = absoluteUrl(`/meet/share/${encodeURIComponent(res.shareToken)}`);
         setShareUrl(url);
         const clipboard =
           typeof navigator !== "undefined"
@@ -1161,8 +1200,7 @@ function HudRunWorkspace({
     void client
       .rotateShareLink(runId)
       .then((res) => {
-        const origin = typeof window !== "undefined" ? window.location.origin : "";
-        const url = `${origin}/meet/share/${encodeURIComponent(res.shareToken)}`;
+        const url = absoluteUrl(`/meet/share/${encodeURIComponent(res.shareToken)}`);
         setShareUrl(url);
         const clipboard =
           typeof navigator !== "undefined"
@@ -1186,19 +1224,19 @@ function HudRunWorkspace({
     if (!desktopBridge?.syncLocalNow || desktopSyncBusy) return;
     setDesktopSyncBusy(true);
     setDesktopSyncStatus(null);
-    void desktopBridge
-      .syncLocalNow(runId)
-      .then((report) => {
+    flushDebouncedNotesToQueue();
+    void syncDesktop(
+      desktopBridge,
+      async () => {
+        await drainQueue();
+        await sendAllPending(client);
+      },
+      runId,
+    )
+      .then((result) => {
         if (!mountedRef.current) return;
-        setDesktopSyncStatus(
-          report.lastError
-            ? report.lastError
-            : !report.online
-              ? `Offline — ${report.remaining} local pending`
-              : report.flushed > 0
-                ? `Synced ${report.flushed}`
-                : "Synced",
-        );
+        syncQueueStateFromStorage();
+        setDesktopSyncStatus(result.message);
         void queryClient.invalidateQueries({
           queryKey: meetingQueryKeys.run(runId),
         });
@@ -1212,7 +1250,16 @@ function HudRunWorkspace({
       .finally(() => {
         if (mountedRef.current) setDesktopSyncBusy(false);
       });
-  }, [desktopBridge, desktopSyncBusy, queryClient, runId]);
+  }, [
+    client,
+    desktopBridge,
+    desktopSyncBusy,
+    drainQueue,
+    flushDebouncedNotesToQueue,
+    queryClient,
+    runId,
+    syncQueueStateFromStorage,
+  ]);
 
   if (!template) {
     return (
@@ -1236,9 +1283,10 @@ function HudRunWorkspace({
 
   const effectiveFinishPending = finishPending && !snapshot.run.completedAt;
   const syncStatus = computeSyncStatus({
-    readOnly: Boolean(snapshot.run.completedAt) || effectiveFinishPending,
+    readOnly: isLocked,
     isCompleted: Boolean(snapshot.run.completedAt),
     finishPending: effectiveFinishPending,
+    deletePending,
     isOffline,
     isSaving,
     pendingCount,
@@ -1260,6 +1308,7 @@ function HudRunWorkspace({
       ratings={ratings}
       readOnly={Boolean(snapshot.run.completedAt)}
       finishPending={effectiveFinishPending}
+      deletePending={deletePending}
       isFinishing={isFinishing}
       isDeleting={isDeleting}
       syncStatus={syncStatus}
@@ -1308,7 +1357,7 @@ function MeetingHudPageContent({
   const queryClient = useQueryClient();
   const desktopBridge = useMemo<DesktopBridge | null>(() => {
     if (providedDesktopBridge !== undefined) return providedDesktopBridge;
-    return isTauriDesktop() ? createDesktopBridge() : null;
+    return getDesktopBridge();
   }, [providedDesktopBridge]);
   const [localSnapshot, setLocalSnapshot] = useState<RunSnapshotDto | null>(null);
   const query = useMeetingRun(client, runId);
@@ -1357,6 +1406,24 @@ function MeetingHudPageContent({
             <p className="hud-state-text">No meeting run ID was provided.</p>
             <div className="hud-state-actions">
               <Link to="/meet" className="hud-chip hud-chip--select">
+                Back to meetings
+              </Link>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (query.isPaused && !effectiveSnapshot) {
+    return (
+      <div className="hud-root">
+        <div className="hud-state-wrap">
+          <div className="hud-state-panel" role="status">
+            <h1 className="hud-state-heading">You’re offline</h1>
+            <p className="hud-state-text">This meeting opens as soon as you’re back online.</p>
+            <div className="hud-state-actions">
+              <Link to="/meet" className="hud-chip hud-chip--quiet">
                 Back to meetings
               </Link>
             </div>

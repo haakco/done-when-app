@@ -8,12 +8,9 @@ import {
 import { ActionConfirmDialog } from "../desktop/ActionConfirmDialog";
 import { OverlaySettingsPanel } from "../desktop/OverlaySettingsPanel";
 import {
-  createDesktopBridge,
-  exactPatternForSpec,
-  formatActionSpec,
-  isTauriDesktop,
+  getDesktopBridge,
   machineActionToSpec,
-  parseActionPatternInput,
+  type ActionRuleStore,
   type ActionSpec,
   type DesktopBridge,
   type OverlaySettings,
@@ -40,11 +37,11 @@ import { HudPanels } from "./HudPanels";
 import { ProgressRail } from "./ProgressRail";
 import {
   DONE_ROW_PATH,
-  createClientId,
   equalizeSectionWeights,
   findSectionAndItem,
   getFirstCheckablePath,
   getNavigablePaths,
+  getPathLabel,
   isItemCheckable,
   isTextEntryTarget,
   type SyncStatusState,
@@ -58,6 +55,7 @@ interface PendingActionConfirm {
   readonly label: string;
   readonly spec: ActionSpec;
   readonly displayCommand: string;
+  readonly suggestedPattern: string;
 }
 
 export interface HudViewProps {
@@ -75,6 +73,7 @@ export interface HudViewProps {
   readonly readOnly: boolean;
   readonly isShareView?: boolean;
   readonly finishPending?: boolean;
+  readonly deletePending?: boolean;
   readonly isFinishing?: boolean;
   readonly isDeleting?: boolean;
   readonly syncStatus: SyncStatusState;
@@ -121,6 +120,7 @@ export function HudView({
   readOnly,
   isShareView = false,
   finishPending = false,
+  deletePending = false,
   isFinishing = false,
   isDeleting = false,
   syncStatus,
@@ -148,17 +148,26 @@ export function HudView({
   desktopSyncStatus,
 }: HudViewProps) {
   const isCompleted = Boolean(completedAt);
-  const controlsReadOnly = readOnly || isShareView || isCompleted || finishPending;
+  const waitingMessage = deletePending
+    ? "Delete waiting to send. Editing is locked."
+    : finishPending
+      ? "Finish waiting to send. Editing is locked until synced."
+      : null;
+  const controlsReadOnly = readOnly || isShareView || isCompleted || waitingMessage !== null;
 
   const desktopBridge = useMemo<DesktopBridge | null>(() => {
     if (providedDesktopBridge !== undefined) return providedDesktopBridge;
-    return isTauriDesktop() ? createDesktopBridge() : null;
+    return getDesktopBridge();
   }, [providedDesktopBridge]);
 
   const [weightsEqualized, setWeightsEqualized] = useState(false);
   const [rollCallOpen, setRollCallOpen] = useState(false);
   const [overlayOpen, setOverlayOpen] = useState(false);
   const [confirmingFinish, setConfirmingFinish] = useState(false);
+  const [pathBeforeDone, setPathBeforeDone] = useState<string | null>(null);
+  // The note box stays on its item while someone types in it, even when another device moves on.
+  const [pinnedNotePath, setPinnedNotePath] = useState<string | null>(null);
+  const [spinOffDraft, setSpinOffDraft] = useState("");
   const [overlaySettings, setOverlaySettings] =
     useState<OverlaySettings | null>(null);
   const [platformCaps, setPlatformCaps] =
@@ -166,6 +175,7 @@ export function HudView({
   const [desktopError, setDesktopError] = useState<string | null>(null);
   const [actionConfirm, setActionConfirm] =
     useState<PendingActionConfirm | null>(null);
+  const [actionConfirmError, setActionConfirmError] = useState<string | null>(null);
   const [actionStatus, setActionStatus] = useState<string | null>(null);
 
   const notesRef = useRef<HTMLTextAreaElement | null>(null);
@@ -198,6 +208,24 @@ export function HudView({
       active = false;
       document.documentElement.classList.remove(TRANSPARENT_HTML_CLASS);
       document.body.classList.remove(TRANSPARENT_HTML_CLASS);
+    };
+  }, [desktopBridge]);
+
+  // The menu shortcut turns click-through off in the shell; show that, and never save it back on.
+  useEffect(() => {
+    if (!desktopBridge?.onClickThroughDisabled) return undefined;
+    const listening = desktopBridge.onClickThroughDisabled(() => {
+      setOverlaySettings((prev) => (prev ? { ...prev, clickThrough: false } : prev));
+    });
+    listening.catch((err: unknown) => {
+      setDesktopError(
+        err instanceof Error ? err.message : "Could not watch click-through.",
+      );
+    });
+    return () => {
+      void listening.then((stop) => {
+        stop();
+      }, () => undefined);
     };
   }, [desktopBridge]);
 
@@ -237,7 +265,7 @@ export function HudView({
   }, [activePath, effectiveBaseTemplate, navigablePaths, isShareView]);
 
   const effectiveConfirmingFinish =
-    confirmingFinish && !isCompleted && !finishPending;
+    confirmingFinish && !isCompleted && waitingMessage === null;
 
   const startedAtMs = Date.parse(startedAt);
   const effectiveNowMs = completedAt ? Date.parse(completedAt) : nowMs;
@@ -282,13 +310,25 @@ export function HudView({
     [effectiveBaseTemplate, resolvedActivePath],
   );
 
-  const activeNoteBody = useMemo(() => {
-    if (!resolvedActivePath || resolvedActivePath === DONE_ROW_PATH) return "";
-    const match = notes.find(
-      (entry) => entry.kind === "item" && entry.path === resolvedActivePath,
-    );
-    return match?.body ?? "";
-  }, [notes, resolvedActivePath]);
+  const activeItemPath = resolvedActivePath === DONE_ROW_PATH ? null : resolvedActivePath;
+  const notePath = pinnedNotePath ?? activeItemPath;
+  const noteBody =
+    notes.find((entry) => entry.kind === "item" && entry.path === notePath)?.body ?? "";
+
+  const unsavedLabels = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          (parkedOps ?? []).map(({ op: { op } }) => {
+            if (op.type !== "note") return "other changes";
+            if (op.payload.kind === "spin-off") return "a spin-off";
+            const label = getPathLabel(effectiveBaseTemplate, op.payload.path ?? null);
+            return label ? `note on ${label}` : "a note";
+          }),
+        ),
+      ),
+    [effectiveBaseTemplate, parkedOps],
+  );
 
   const spinOffs = useMemo(
     () => notes.filter((entry) => entry.kind === "spin-off"),
@@ -300,7 +340,10 @@ export function HudView({
       if (nextPath === resolvedActivePath) return;
       if (nextPath !== DONE_ROW_PATH) {
         setConfirmingFinish(false);
+      } else {
+        setPathBeforeDone(resolvedActivePath);
       }
+      setPinnedNotePath(null);
       if (controlledActivePath === undefined) {
         setInternalActivePath(nextPath);
       }
@@ -327,10 +370,34 @@ export function HudView({
   const handleRequestFinish = useMemo(() => {
     return (): void => {
       if (controlsReadOnly) return;
-      selectPath(DONE_ROW_PATH);
       setConfirmingFinish(true);
     };
-  }, [controlsReadOnly, selectPath]);
+  }, [controlsReadOnly]);
+
+  const handleKeepGoing = useMemo(() => {
+    return (): void => {
+      setConfirmingFinish(false);
+      if (resolvedActivePath === DONE_ROW_PATH && pathBeforeDone) selectPath(pathBeforeDone);
+    };
+  }, [pathBeforeDone, resolvedActivePath, selectPath]);
+
+  const submitSpinOff = useMemo(() => {
+    return (): void => {
+      const body = spinOffDraft.trim();
+      if (!body) return;
+      onAddSpinOff?.(activeItemPath ?? pathBeforeDone, body);
+      setSpinOffDraft("");
+    };
+  }, [activeItemPath, onAddSpinOff, pathBeforeDone, spinOffDraft]);
+
+  const handleConfirmFinish = useMemo(() => {
+    return (): void => {
+      setConfirmingFinish(false);
+      submitSpinOff();
+      onFinish?.();
+    };
+  }, [onFinish, submitSpinOff]);
+
   const handleRollCallChange = (next: RollCallData): void => {
     const result = applyRollCallWithActiveFallback(
       template,
@@ -364,7 +431,7 @@ export function HudView({
           (target as HTMLElement).blur();
         } else if (effectiveConfirmingFinish) {
           event.preventDefault();
-          setConfirmingFinish(false);
+          handleKeepGoing();
         } else if (rollCallOpen) {
           event.preventDefault();
           setRollCallOpen(false);
@@ -431,13 +498,12 @@ export function HudView({
           return;
         }
         event.preventDefault();
+        if (effectiveConfirmingFinish) {
+          handleConfirmFinish();
+          return;
+        }
         if (resolvedActivePath === DONE_ROW_PATH) {
-          if (effectiveConfirmingFinish) {
-            setConfirmingFinish(false);
-            onFinish?.();
-          } else {
-            setConfirmingFinish(true);
-          }
+          setConfirmingFinish(true);
           return;
         }
         notesRef.current?.focus();
@@ -466,13 +532,12 @@ export function HudView({
           return;
         }
         event.preventDefault();
+        if (effectiveConfirmingFinish) {
+          handleConfirmFinish();
+          return;
+        }
         if (resolvedActivePath === DONE_ROW_PATH) {
-          if (effectiveConfirmingFinish) {
-            setConfirmingFinish(false);
-            onFinish?.();
-          } else {
-            setConfirmingFinish(true);
-          }
+          setConfirmingFinish(true);
           return;
         }
         if (activeInfo && isItemCheckable(activeInfo.section, activeInfo.item)) {
@@ -497,8 +562,9 @@ export function HudView({
     controlsReadOnly,
     desktopBridge,
     effectiveConfirmingFinish,
+    handleConfirmFinish,
+    handleKeepGoing,
     navigablePaths,
-    onFinish,
     onToggleComplete,
     overlayOpen,
     resolvedActivePath,
@@ -584,17 +650,17 @@ export function HudView({
 
   function handleTriggerAction(label: string, spec: ActionSpec): void {
     if (!desktopBridge || controlsReadOnly) return;
-    const displayCommand = formatActionSpec(spec);
     setActionStatus(null);
     void desktopBridge
-      .evaluateAction(spec)
-      .then((decision) => {
+      .reviewAction(spec)
+      .then(({ decision, displayCommand, suggestedPattern }) => {
         if (decision === "blocked") {
           setActionStatus(`${label} is blocked by a device rule.`);
           return;
         }
         if (decision === "willAsk") {
-          setActionConfirm({ label, spec, displayCommand });
+          setActionConfirmError(null);
+          setActionConfirm({ label, spec, displayCommand, suggestedPattern });
           return;
         }
         executeDesktopAction(label, spec, false);
@@ -606,47 +672,20 @@ export function HudView({
       });
   }
 
-  function handleConfirmAlwaysAllowThis(): void {
+  function saveRuleThenRun(
+    save: (bridge: DesktopBridge, spec: ActionSpec) => Promise<ActionRuleStore>,
+  ): void {
     if (!desktopBridge || !actionConfirm) return;
     const { label, spec } = actionConfirm;
-    setActionConfirm(null);
-    void desktopBridge
-      .saveActionRule({
-        id: createClientId(),
-        effect: "allow",
-        pattern: exactPatternForSpec(spec),
-      })
+    setActionConfirmError(null);
+    void save(desktopBridge, spec)
       .then(() => {
+        setActionConfirm(null);
         executeDesktopAction(label, spec, false);
       })
       .catch((err: unknown) => {
-        setActionStatus(
-          err instanceof Error ? err.message : "Could not save allow rule.",
-        );
-      });
-  }
-
-  function handleConfirmAlwaysAllowMatching(patternText: string): void {
-    if (!desktopBridge || !actionConfirm) return;
-    const pattern = parseActionPatternInput(patternText);
-    if (!pattern) {
-      setActionStatus("Enter a valid wildcard pattern.");
-      return;
-    }
-    const { label, spec } = actionConfirm;
-    setActionConfirm(null);
-    void desktopBridge
-      .saveActionRule({
-        id: createClientId(),
-        effect: "allow",
-        pattern,
-      })
-      .then(() => {
-        executeDesktopAction(label, spec, false);
-      })
-      .catch((err: unknown) => {
-        setActionStatus(
-          err instanceof Error ? err.message : "Could not save allow rule.",
+        setActionConfirmError(
+          err instanceof Error ? err.message : "Could not save the rule.",
         );
       });
   }
@@ -807,9 +846,13 @@ export function HudView({
               weightsEqualized={weightsEqualized}
               readOnly={isShareView}
               isCompleted={isCompleted}
-              finishPending={finishPending}
+              waitingMessage={waitingMessage}
               isFinishing={isFinishing}
               confirmingFinish={effectiveConfirmingFinish}
+              unsavedLabels={unsavedLabels}
+              onRetryUnsaved={() => {
+                for (const { op } of parkedOps ?? []) onRetryParked?.(op.opId);
+              }}
               onSelectPath={selectPath}
               onToggleComplete={(path, nextCompleted) => {
                 onToggleComplete?.(path, nextCompleted);
@@ -823,36 +866,32 @@ export function HudView({
               }}
               onRequestFinish={handleRequestFinish}
               onFinish={onFinish}
-              onConfirmFinish={() => {
-                setConfirmingFinish(false);
-                onFinish?.();
-              }}
-              onCancelConfirmFinish={() => {
-                setConfirmingFinish(false);
-              }}
+              onConfirmFinish={handleConfirmFinish}
+              onCancelConfirmFinish={handleKeepGoing}
             />
 
             <HudPanels
-              activePath={resolvedActivePath}
-              activeLabel={
-                activeInfo
-                  ? activeInfo.item.slug === "section"
-                    ? activeInfo.section.title
-                    : activeInfo.item.title
-                  : null
-              }
-              noteBody={activeNoteBody}
+              notePath={notePath}
+              noteLabel={getPathLabel(effectiveBaseTemplate, notePath)}
+              noteBody={noteBody}
               spinOffs={spinOffs}
+              spinOffPath={activeItemPath}
+              spinOffDraft={spinOffDraft}
               readOnly={isShareView}
-              isCompleted={isCompleted || finishPending}
+              isCompleted={isCompleted || waitingMessage !== null}
               notesRef={notesRef}
               spinOffRef={spinOffRef}
+              onNoteFocus={() => {
+                setPinnedNotePath(activeItemPath);
+              }}
+              onNoteBlur={() => {
+                setPinnedNotePath(null);
+              }}
               onNoteChange={(path, body) => {
                 onNoteChange?.(path, body);
               }}
-              onAddSpinOff={(path, body) => {
-                onAddSpinOff?.(path, body);
-              }}
+              onSpinOffDraftChange={setSpinOffDraft}
+              onSubmitSpinOff={submitSpinOff}
             />
           </div>
 
@@ -861,7 +900,7 @@ export function HudView({
 
         <HudFooter
           readOnly={isShareView}
-          isCompleted={isCompleted || finishPending}
+          isCompleted={isCompleted || waitingMessage !== null}
           syncStatus={syncStatus}
           isDeleting={isDeleting}
           parkedOps={parkedOps}
@@ -878,13 +917,19 @@ export function HudView({
           label={actionConfirm.label}
           spec={actionConfirm.spec}
           displayCommand={actionConfirm.displayCommand}
+          suggestedPattern={actionConfirm.suggestedPattern}
+          error={actionConfirmError}
           onRunOnce={() => {
             const { label, spec } = actionConfirm;
             setActionConfirm(null);
             executeDesktopAction(label, spec, true);
           }}
-          onAlwaysAllowThis={handleConfirmAlwaysAllowThis}
-          onAlwaysAllowMatching={handleConfirmAlwaysAllowMatching}
+          onAlwaysAllowThis={() => {
+            saveRuleThenRun((bridge, spec) => bridge.setActionDecisions([spec], "allow"));
+          }}
+          onAlwaysAllowMatching={(pattern) => {
+            saveRuleThenRun((bridge, spec) => bridge.allowMatchingActions(spec, pattern));
+          }}
           onDeny={() => {
             setActionConfirm(null);
           }}

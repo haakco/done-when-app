@@ -1,47 +1,52 @@
-import { useId, useState, type SubmitEvent, type RefObject } from "react";
+import { useId, type SubmitEvent, type RefObject } from "react";
 import type { RunNote } from "../../lib/meeting-hud-core";
-import { DONE_ROW_PATH } from "./hud-helpers";
 
 export interface HudPanelsProps {
-  readonly activePath: string | null;
-  readonly activeLabel: string | null;
+  /** The item the note box writes to; null when no item is selected. */
+  readonly notePath: string | null;
+  readonly noteLabel: string | null;
   readonly noteBody: string;
   readonly spinOffs: readonly RunNote[];
+  readonly spinOffPath: string | null;
+  readonly spinOffDraft: string;
   readonly readOnly: boolean;
   readonly isCompleted: boolean;
   readonly notesRef: RefObject<HTMLTextAreaElement | null>;
   readonly spinOffRef: RefObject<HTMLInputElement | null>;
+  readonly onNoteFocus: () => void;
+  readonly onNoteBlur: () => void;
   readonly onNoteChange: (path: string, body: string) => void;
-  readonly onAddSpinOff: (path: string | null, body: string) => void;
+  readonly onSpinOffDraftChange: (draft: string) => void;
+  readonly onSubmitSpinOff: () => void;
 }
 
 export function HudPanels({
-  activePath,
-  activeLabel,
+  notePath,
+  noteLabel,
   noteBody,
   spinOffs,
+  spinOffPath,
+  spinOffDraft,
   readOnly,
   isCompleted,
   notesRef,
   spinOffRef,
+  onNoteFocus,
+  onNoteBlur,
   onNoteChange,
-  onAddSpinOff,
+  onSpinOffDraftChange,
+  onSubmitSpinOff,
 }: HudPanelsProps) {
   const notesId = useId();
   const spinOffId = useId();
-  const [spinOffDraft, setSpinOffDraft] = useState("");
 
-  const hasNoteTarget = activePath !== null && activePath !== DONE_ROW_PATH;
+  const hasNoteTarget = notePath !== null;
   const noteDisabled = readOnly || isCompleted || !hasNoteTarget;
-  const spinOffPath = hasNoteTarget ? activePath : null;
   const canCaptureSpinOff = !readOnly && !isCompleted;
 
   function handleSpinOffSubmit(event: SubmitEvent<HTMLFormElement>): void {
     event.preventDefault();
-    const trimmed = spinOffDraft.trim();
-    if (trimmed.length === 0 || !canCaptureSpinOff) return;
-    onAddSpinOff(spinOffPath, trimmed);
-    setSpinOffDraft("");
+    if (canCaptureSpinOff) onSubmitSpinOff();
   }
 
   return (
@@ -51,7 +56,7 @@ export function HudPanels({
           className={`hud-panel-header${hasNoteTarget ? " hud-panel-header--active" : ""}`}
         >
           <label htmlFor={notesId}>
-            Notes{activeLabel ? ` · ${activeLabel}` : ""}
+            Notes{noteLabel ? ` · ${noteLabel}` : ""}
           </label>
         </div>
         <textarea
@@ -65,9 +70,11 @@ export function HudPanels({
               ? "Capture notes for this item…"
               : "Select an agenda item to take notes…"
           }
+          onFocus={onNoteFocus}
+          onBlur={onNoteBlur}
           onChange={(event) => {
             if (hasNoteTarget) {
-              onNoteChange(activePath, event.target.value);
+              onNoteChange(notePath, event.target.value);
             }
           }}
         />
@@ -108,7 +115,7 @@ export function HudPanels({
               value={spinOffDraft}
               placeholder={`Capture spin-off [${spinOffPath ?? "meeting"}]…`}
               onChange={(event) => {
-                setSpinOffDraft(event.target.value);
+                onSpinOffDraftChange(event.target.value);
               }}
             />
             <button

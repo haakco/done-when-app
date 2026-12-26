@@ -1144,7 +1144,8 @@
 
 .hud-sync-status[data-sync-status="offline"],
 .hud-sync-status[data-sync-status="stale"],
-.hud-sync-status[data-sync-status="finish-pending"] {
+.hud-sync-status[data-sync-status="finish-pending"],
+.hud-sync-status[data-sync-status="delete-pending"] {
   color: var(--hud-amber);
 }
 

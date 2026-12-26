@@ -2,8 +2,7 @@ import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { CopyButton } from "../components/CopyButton";
 import {
-  createDesktopBridge,
-  isTauriDesktop,
+  getDesktopBridge,
   type DesktopBridge,
 } from "../components/desktop/desktop-bridge";
 import {
@@ -11,8 +10,10 @@ import {
   useMeetingMutations,
   useMeetingRun,
 } from "../data/meeting-hud-api";
+import { useConfirmFocus } from "../components/use-confirm-focus";
 import { WithMeetingClient } from "../components/hud/use-meeting-session-client";
 import { exportFileName, workbookCsv } from "../lib/exports";
+import { absoluteUrl } from "../lib/links";
 import { meetingWorkbook } from "../lib/meeting-export";
 import { deriveRatingsByPath } from "../components/hud/hud-helpers";
 import {
@@ -67,7 +68,7 @@ function MeetingSummaryPageContent({
   const navigate = useNavigate();
   const desktopBridge = useMemo<DesktopBridge | null>(() => {
     if (providedDesktopBridge !== undefined) return providedDesktopBridge;
-    return isTauriDesktop() ? createDesktopBridge() : null;
+    return getDesktopBridge();
   }, [providedDesktopBridge]);
   const runQuery = useMeetingRun(client, runId);
   const { createShareLink, deleteRun } = useMeetingMutations(client);
@@ -79,6 +80,7 @@ function MeetingSummaryPageContent({
   const [fileError, setFileError] = useState<string | null>(null);
   const [isSavingFile, setIsSavingFile] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const { safeRef, triggerRef } = useConfirmFocus(confirmDelete, () => { setConfirmDelete(false); });
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const snapshot = runQuery.data;
@@ -206,10 +208,17 @@ function MeetingSummaryPageContent({
   } = computed;
   const exportDate = new Date(finishedAt);
 
+  async function saveExport(blob: Blob, fileName: string): Promise<void> {
+    try {
+      setExportStatus(await saveFile(blob, fileName));
+    } catch (err) {
+      setExportStatus(err instanceof Error ? err.message : "Could not save the file.");
+    }
+  }
+
   function handleDownloadMarkdown(): void {
     const fileName = exportFileName(template.title, exportDate, "csv").replace(/\.csv$/, ".md");
-    saveFile(new Blob([markdown], { type: "text/markdown;charset=utf-8" }), fileName);
-    setExportStatus(`Downloaded ${fileName}.`);
+    void saveExport(new Blob([markdown], { type: "text/markdown;charset=utf-8" }), fileName);
   }
 
   async function handleSaveToFile(): Promise<void> {
@@ -219,9 +228,9 @@ function MeetingSummaryPageContent({
     try {
       const fileName = exportFileName(template.title, exportDate, "csv").replace(/\.csv$/, ".md");
       const targetPath = await desktopBridge.getDefaultSummaryPath(fileName);
-      await desktopBridge.saveSummaryMarkdown(targetPath, markdown);
-      setSavedPath(targetPath);
-      setExportStatus(`Saved to ${targetPath}.`);
+      const saved = await desktopBridge.saveSummaryMarkdown(targetPath, markdown);
+      setSavedPath(saved);
+      setExportStatus(`Saved to ${saved}.`);
     } catch (err) {
       setFileError(err instanceof Error ? err.message : "Could not save summary file.");
     } finally {
@@ -241,8 +250,7 @@ function MeetingSummaryPageContent({
 
   function handleDownloadCsv(): void {
     const fileName = exportFileName(template.title, exportDate, "csv");
-    saveFile(new Blob([workbookCsv(workbook)], { type: "text/csv;charset=utf-8" }), fileName);
-    setExportStatus(`Downloaded ${fileName}.`);
+    void saveExport(new Blob([workbookCsv(workbook)], { type: "text/csv;charset=utf-8" }), fileName);
   }
 
   async function handleDownloadXlsx(): Promise<void> {
@@ -250,8 +258,7 @@ function MeetingSummaryPageContent({
     try {
       const blob = await writeXlsx(workbook);
       const fileName = exportFileName(template.title, exportDate, "xlsx");
-      saveFile(blob, fileName);
-      setExportStatus(`Downloaded ${fileName}.`);
+      setExportStatus(await saveFile(blob, fileName));
     } catch (err) {
       setExportStatus(err instanceof Error ? err.message : "Could not build Excel file.");
     }
@@ -262,8 +269,7 @@ function MeetingSummaryPageContent({
     setShareError(null);
     try {
       const res = await createShareLink.mutateAsync(runId);
-      const origin = typeof window !== "undefined" ? window.location.origin : "";
-      setShareUrl(`${origin}/meet/share/${encodeURIComponent(res.shareToken)}`);
+      setShareUrl(absoluteUrl(`/meet/share/${encodeURIComponent(res.shareToken)}`));
     } catch (err) {
       setShareError(err instanceof Error ? err.message : "Could not create share link.");
     }
@@ -304,6 +310,7 @@ function MeetingSummaryPageContent({
             {createShareLink.isPending ? "Creating link…" : "Share live view"}
           </button>
           <button
+            ref={triggerRef}
             type="button"
             className="button button--danger"
             onClick={() => { setConfirmDelete(true); }}
@@ -339,6 +346,7 @@ function MeetingSummaryPageContent({
               {deleteRun.isPending ? "Deleting…" : "Confirm delete"}
             </button>
             <button
+              ref={safeRef}
               type="button"
               className="button button--quiet"
               onClick={() => { setConfirmDelete(false); }}

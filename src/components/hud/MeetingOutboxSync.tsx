@@ -3,63 +3,64 @@ import { Link, useLocation } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   MeetingHudApiClient,
+  dismissParkedOp,
   flushPendingOps,
   getOutboxStorageWarning,
   listParkedOps,
   listPendingOps,
   meetingQueryKeys,
+  removePendingOp,
   subscribeOutboxState,
+  type ParkedOp,
+  type PendingOp,
 } from "../../data/meeting-hud-api";
+import { CopyButton } from "../CopyButton";
+import { useConfirmFocus } from "../use-confirm-focus";
 import { WithMeetingClient } from "./use-meeting-session-client";
 
 const BACKGROUND_DRAIN_MS = 10_000;
 
-interface OutboxSummary {
-  readonly pendingCount: number;
-  readonly parkedCount: number;
-  readonly runIds: readonly string[];
+interface OutboxSnapshot {
+  readonly pending: readonly PendingOp[];
+  readonly parked: readonly ParkedOp[];
   readonly storageWarning: string | null;
 }
 
 function readOutboxSnapshotJson(): string {
-  const pending = listPendingOps();
-  const parked = listParkedOps();
-  const runIds = Array.from(
-    new Set([
-      ...pending.map((op) => op.runId),
-      ...parked.map((entry) => entry.op.runId),
-    ]),
-  );
   return JSON.stringify({
-    pendingCount: pending.length,
-    parkedCount: parked.length,
-    runIds,
+    pending: listPendingOps(),
+    parked: listParkedOps(),
     storageWarning: getOutboxStorageWarning(),
-  } satisfies OutboxSummary);
+  } satisfies OutboxSnapshot);
 }
 
 const EMPTY_OUTBOX_JSON = JSON.stringify({
-  pendingCount: 0,
-  parkedCount: 0,
-  runIds: [],
+  pending: [],
+  parked: [],
   storageWarning: null,
-} satisfies OutboxSummary);
+} satisfies OutboxSnapshot);
+
+const HTTP_NOT_FOUND = 404;
 
 function OutboxDrainerAndBanner({
   client,
-  summary,
+  outbox,
 }: {
   readonly client: MeetingHudApiClient;
-  readonly summary: OutboxSummary;
+  readonly outbox: OutboxSnapshot;
 }) {
   const location = useLocation();
   const queryClient = useQueryClient();
   const [syncing, setSyncing] = useState(false);
+  const [confirmingDismiss, setConfirmingDismiss] = useState(false);
+  const { safeRef, triggerRef } = useConfirmFocus(confirmingDismiss, () => {
+    setConfirmingDismiss(false);
+  });
   const drainingRef = useRef(false);
 
   const drainAllRuns = useCallback(async (): Promise<void> => {
     if (drainingRef.current) return;
-    const pending = listPendingOps();
+    const pending = listPendingOps().filter((op) => client.canSend(op));
     if (pending.length === 0) return;
     drainingRef.current = true;
     setSyncing(true);
@@ -95,11 +96,13 @@ function OutboxDrainerAndBanner({
     ? decodeURIComponent(onRunHudRoute[1])
     : null;
 
+  const waiting = outbox.pending.filter((op) => !client.isFromOtherAccount(op));
+  const otherAccount = outbox.pending.filter((op) => client.isFromOtherAccount(op));
+  // Avoid duplicating MeetingHudPage's own drain when the only pending run is open right now.
+  const hasBackgroundWork = waiting.some((op) => op.runId !== activeHudRunId);
+
   useEffect(() => {
-    if (summary.pendingCount === 0) return undefined;
-    // Avoid duplicating MeetingHudPage's own drain when the only pending run is open right now.
-    const hasOtherRuns = summary.runIds.some((id) => id !== activeHudRunId);
-    if (!hasOtherRuns && activeHudRunId !== null) return undefined;
+    if (!hasBackgroundWork) return undefined;
 
     const initialTimer = setTimeout(() => {
       void drainAllRuns();
@@ -119,40 +122,44 @@ function OutboxDrainerAndBanner({
       window.removeEventListener("online", handleOnline);
       clearInterval(interval);
     };
-  }, [activeHudRunId, drainAllRuns, summary.pendingCount, summary.runIds]);
+  }, [drainAllRuns, hasBackgroundWork]);
 
-  const otherRunIds = summary.runIds.filter((id) => id !== activeHudRunId);
+  const isElsewhere = (runId: string): boolean => runId !== activeHudRunId;
   const showBanner =
-    otherRunIds.length > 0 ||
-    (activeHudRunId === null &&
-      (summary.pendingCount > 0 ||
-        summary.parkedCount > 0 ||
-        summary.storageWarning !== null));
+    waiting.some((op) => isElsewhere(op.runId)) ||
+    otherAccount.length > 0 ||
+    outbox.parked.some((entry) => isElsewhere(entry.op.runId)) ||
+    (activeHudRunId === null && outbox.storageWarning !== null);
 
   if (!showBanner) return null;
 
-  const firstRunId = otherRunIds[0] ?? summary.runIds[0];
+  const stuck = [...outbox.parked.map((entry) => entry.op), ...otherAccount];
+  const stuckText = stuck
+    .flatMap((entry) => (entry.op.type === "note" ? [entry.op.payload.body.trim()] : []))
+    .filter(Boolean)
+    .join("\n\n");
+  const openRunId = [
+    ...waiting,
+    ...outbox.parked.filter((entry) => entry.status !== HTTP_NOT_FOUND).map((entry) => entry.op),
+  ].find((op) => isElsewhere(op.runId))?.runId;
   const parts: string[] = [];
-  if (summary.pendingCount > 0) {
-    parts.push(`${summary.pendingCount} pending`);
-  }
-  if (summary.parkedCount > 0) {
-    parts.push(`${summary.parkedCount} failed`);
-  }
+  if (waiting.length > 0) parts.push(`${waiting.length} pending`);
+  if (outbox.parked.length > 0) parts.push(`${outbox.parked.length} failed`);
+  if (otherAccount.length > 0) parts.push(`${otherAccount.length} from another account`);
 
   return (
     <div
       className="meeting-outbox-banner"
-      role={summary.parkedCount > 0 || summary.storageWarning ? "alert" : "status"}
+      role={stuck.length > 0 || outbox.storageWarning ? "alert" : "status"}
     >
       <div className="meeting-outbox-banner__inner">
         <span>
           <strong>Unsent changes</strong>
           {parts.length > 0 ? ` (${parts.join(", ")})` : ""}
-          {summary.storageWarning ? ` — ${summary.storageWarning}` : ""}
+          {outbox.storageWarning ? ` — ${outbox.storageWarning}` : ""}
         </span>
         <div className="meeting-outbox-banner__actions">
-          {summary.pendingCount > 0 ? (
+          {waiting.length > 0 ? (
             <button
               type="button"
               className="button"
@@ -164,13 +171,56 @@ function OutboxDrainerAndBanner({
               {syncing ? "Syncing…" : "Sync now"}
             </button>
           ) : null}
-          {firstRunId ? (
+          {openRunId ? (
             <Link
               className="button button--quiet"
-              to={`/meet/run/${encodeURIComponent(firstRunId)}`}
+              to={`/meet/run/${encodeURIComponent(openRunId)}`}
             >
               Open meeting
             </Link>
+          ) : null}
+          {stuckText ? <CopyButton text={stuckText} label="Copy text" showText={false} /> : null}
+          {stuck.length > 0 && !confirmingDismiss ? (
+            <button
+              ref={triggerRef}
+              type="button"
+              className="button button--quiet"
+              onClick={() => {
+                setConfirmingDismiss(true);
+              }}
+            >
+              Dismiss
+            </button>
+          ) : null}
+          {stuck.length > 0 && confirmingDismiss ? (
+            <span
+              className="meeting-outbox-banner__actions"
+              role="alertdialog"
+              aria-label="Confirm dismiss unsent changes"
+            >
+              <span>Delete these unsent changes?</span>
+              <button
+                type="button"
+                className="button button--danger"
+                onClick={() => {
+                  setConfirmingDismiss(false);
+                  for (const op of outbox.parked) dismissParkedOp(op.op.opId);
+                  for (const op of otherAccount) removePendingOp(op.opId);
+                }}
+              >
+                Delete
+              </button>
+              <button
+                ref={safeRef}
+                type="button"
+                className="button button--quiet"
+                onClick={() => {
+                  setConfirmingDismiss(false);
+                }}
+              >
+                Keep
+              </button>
+            </span>
           ) : null}
         </div>
       </div>
@@ -192,17 +242,14 @@ export function MeetingOutboxSync({
     readOutboxSnapshotJson,
     () => EMPTY_OUTBOX_JSON,
   );
-  const summary = JSON.parse(snapshotJson) as OutboxSummary;
-  const hasWork =
-    summary.pendingCount > 0 ||
-    summary.parkedCount > 0 ||
-    summary.storageWarning !== null;
-
-  if (!hasWork) return null;
+  const outbox = JSON.parse(snapshotJson) as OutboxSnapshot;
+  if (outbox.pending.length === 0 && outbox.parked.length === 0 && outbox.storageWarning === null) {
+    return null;
+  }
 
   return (
-    <WithMeetingClient client={providedClient}>
-      {(client) => <OutboxDrainerAndBanner client={client} summary={summary} />}
+    <WithMeetingClient client={providedClient} waiting={null}>
+      {(client) => <OutboxDrainerAndBanner client={client} outbox={outbox} />}
     </WithMeetingClient>
   );
 }

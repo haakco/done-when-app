@@ -22,6 +22,7 @@ import {
   getVisibleLeaves,
   isItemCheckable,
 } from "./hud-helpers";
+import { useConfirmFocus } from "../use-confirm-focus";
 
 export interface HudAgendaProps {
   readonly runId: string;
@@ -33,9 +34,13 @@ export interface HudAgendaProps {
   readonly weightsEqualized: boolean;
   readonly readOnly: boolean;
   readonly isCompleted: boolean;
-  readonly finishPending?: boolean;
+  /** Set while a finish or delete waits to be sent; editing is locked until then. */
+  readonly waitingMessage?: string | null;
   readonly isFinishing?: boolean;
   readonly confirmingFinish?: boolean;
+  /** Names of what could not be saved, so nobody finishes without knowing. */
+  readonly unsavedLabels?: readonly string[];
+  readonly onRetryUnsaved?: (() => void) | undefined;
   readonly onSelectPath: (path: string) => void;
   readonly onToggleComplete: (path: string, nextCompleted: boolean) => void;
   readonly onDoneAndNext?: (() => void) | undefined;
@@ -85,15 +90,12 @@ function RatingRows({
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
 
-  function handleChange(participant: string, raw: string): void {
-    setDrafts((prev) => ({ ...prev, [participant]: raw }));
+  // Saved when the box is left, so "10" is never saved as "1" on the way, and other devices' scores show again.
+  function handleCommit(participant: string): void {
+    const raw = drafts[participant];
+    if (raw === undefined) return;
     const trimmed = raw.trim();
-    if (trimmed === "") {
-      setErrors((prev) => omitKey(prev, participant));
-      onRatingChange(path, participant, null);
-      return;
-    }
-    const num = Number(trimmed);
+    const num = trimmed === "" ? null : Number(trimmed);
     if (!validateRating(num)) {
       setErrors((prev) => ({
         ...prev,
@@ -101,8 +103,9 @@ function RatingRows({
       }));
       return;
     }
+    setDrafts((prev) => omitKey(prev, participant));
     setErrors((prev) => omitKey(prev, participant));
-    onRatingChange(path, participant, num);
+    if (num !== (pathRatings?.[participant] ?? null)) onRatingChange(path, participant, num);
   }
 
   function handleClear(participant: string): void {
@@ -139,7 +142,14 @@ function RatingRows({
                 aria-invalid={errorMsg !== undefined ? "true" : undefined}
                 aria-describedby={errorMsg !== undefined ? errId : undefined}
                 onChange={(event) => {
-                  handleChange(participant, event.target.value);
+                  const raw = event.target.value;
+                  setDrafts((prev) => ({ ...prev, [participant]: raw }));
+                }}
+                onBlur={() => {
+                  handleCommit(participant);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") handleCommit(participant);
                 }}
               />
               <span className="hud-rating-suffix">/10</span>
@@ -337,9 +347,11 @@ export function HudAgenda({
   weightsEqualized,
   readOnly,
   isCompleted,
-  finishPending = false,
+  waitingMessage = null,
   isFinishing = false,
   confirmingFinish = false,
+  unsavedLabels = [],
+  onRetryUnsaved,
   onSelectPath,
   onToggleComplete,
   onDoneAndNext,
@@ -351,15 +363,23 @@ export function HudAgenda({
   onCancelConfirmFinish,
 }: HudAgendaProps) {
   const doneRef = useRef<HTMLDivElement | null>(null);
-  const doneActive = activePath === DONE_ROW_PATH;
+  const confirmRef = useRef<HTMLDivElement | null>(null);
+  const hasUnsaved = unsavedLabels.length > 0;
+  const { safeRef, triggerRef } = useConfirmFocus(confirmingFinish);
+  const doneActive = activePath === DONE_ROW_PATH || confirmingFinish;
   const openLabels = getOpenCheckableLabels(template, completedPaths);
-  const editingLocked = readOnly || isCompleted || finishPending;
+  const editingLocked = readOnly || isCompleted || waitingMessage !== null;
 
   useEffect(() => {
     if (doneActive && doneRef.current && typeof doneRef.current.scrollIntoView === "function") {
       doneRef.current.scrollIntoView({ block: "nearest" });
     }
   }, [doneActive]);
+
+  // Space or Enter confirms from the question itself; with unsaved changes, Retry has focus instead.
+  useEffect(() => {
+    if (confirmingFinish && !hasUnsaved) confirmRef.current?.focus();
+  }, [confirmingFinish, hasUnsaved]);
 
   const allocBySlug = new Map<string, SectionAllocation>();
   for (const alloc of pacing.sections) {
@@ -496,7 +516,7 @@ export function HudAgenda({
                     isActive={activePath === item.path}
                     isDone={completedPaths.has(item.path)}
                     readOnly={readOnly}
-                    isCompleted={isCompleted || finishPending}
+                    isCompleted={isCompleted || waitingMessage !== null}
                     pacing={pacing}
                     participants={participants}
                     pathRatings={ratings[item.path]}
@@ -530,26 +550,43 @@ export function HudAgenda({
                 Saved → View meeting summary
               </Link>
             </>
-          ) : finishPending ? (
+          ) : waitingMessage !== null ? (
             <div className="hud-done-confirm" role="status">
-              <span>Finish waiting to send. Editing is locked until synced.</span>
+              <span>{waitingMessage}</span>
             </div>
           ) : confirmingFinish ? (
             <div
+              ref={confirmRef}
               className="hud-done-confirm"
               role="alertdialog"
               aria-label="Confirm finish meeting"
+              tabIndex={-1}
             >
               <span>
+                {hasUnsaved ? (
+                  <strong>{`Not saved: ${unsavedLabels.join(", ")}. The summary will miss this. `}</strong>
+                ) : null}
                 {openLabels.length > 0
                   ? `Still open (${openLabels.length}): ${openLabels.join(", ")}. Finish meeting anyway?`
                   : "Finish meeting and export summary?"}
-                <span className="hud-kbd-only"> Press Space/Enter again or confirm.</span>
+                {hasUnsaved ? null : (
+                  <span className="hud-kbd-only"> Press Space/Enter again or confirm.</span>
+                )}
               </span>
               <div className="hud-done-confirm-actions">
+                {hasUnsaved ? (
+                  <button
+                    ref={safeRef}
+                    type="button"
+                    className="hud-chip hud-chip--select"
+                    onClick={onRetryUnsaved}
+                  >
+                    Retry saving
+                  </button>
+                ) : null}
                 <button
                   type="button"
-                  className="hud-chip hud-chip--select"
+                  className={hasUnsaved ? "hud-chip hud-chip--quiet" : "hud-chip hud-chip--select"}
                   disabled={isFinishing}
                   onClick={onConfirmFinish ?? onFinish}
                 >
@@ -567,6 +604,7 @@ export function HudAgenda({
             </div>
           ) : (
             <button
+              ref={triggerRef}
               type="button"
               className="hud-done-btn"
               disabled={isFinishing}
