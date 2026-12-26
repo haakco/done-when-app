@@ -38,6 +38,7 @@ function fakeShell(answers: Record<string, unknown> = {}): Shell {
   const all: Record<string, unknown> = {
     desktop_get_session: { host: HOST_A, signedIn: true, authAvailable: true, accountKey: "account:sub:1" },
     desktop_sign_out: { host: HOST_A, signedIn: false, authAvailable: true },
+    desktop_stranded_work: 0,
     desktop_local_library: { types: [], runs: [], latestRunId: null, pendingOutboxCount: 0 },
     desktop_sync_now: { flushed: 0, remaining: 0, online: true, lastError: null, latestRunId: null },
     ...answers,
@@ -178,11 +179,64 @@ describe("desktop sign-in", () => {
   });
 });
 
+function renderAccount(shell: Shell): void {
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <DesktopAccountControl bridge={shell.bridge} />
+    </QueryClientProvider>,
+  );
+}
+
+describe("unsent changes without an account", () => {
+  const did = (shell: Shell, name: string) => shell.calls.some(({ cmd }) => cmd === name);
+  const waiting = {
+    desktop_stranded_work: 2,
+    desktop_adopt_stranded_work: 2,
+    desktop_sync_now: { flushed: 2, remaining: 0, online: true, lastError: null, latestRunId: null },
+  };
+
+  it("are shown, and sent only after the person moves them in", async () => {
+    const shell = fakeShell(waiting);
+    renderAccount(shell);
+    fireEvent.click(await screen.findByRole("button", { name: "2 changes without an account" }));
+    expect(screen.getByRole("alertdialog").textContent).toContain("sends them to https://a.example as you");
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    expect(did(shell, "desktop_adopt_stranded_work")).toBe(false);
+    expect(did(shell, "desktop_sync_now")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "2 changes without an account" }));
+    fireEvent.click(screen.getByRole("button", { name: "Move 2 changes into my account" }));
+    expect((await screen.findByRole("status")).textContent).toBe("Synced 2 changes.");
+    expect(did(shell, "desktop_adopt_stranded_work")).toBe(true);
+    expect(screen.queryByRole("button", { name: /without an account/ })).toBeNull();
+  });
+
+  it("stay offered when moving them fails", async () => {
+    const shell = fakeShell({ ...waiting, desktop_adopt_stranded_work: new Error("Disk is full") });
+    renderAccount(shell);
+    fireEvent.click(await screen.findByRole("button", { name: "2 changes without an account" }));
+    fireEvent.click(screen.getByRole("button", { name: "Move 2 changes into my account" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("Disk is full");
+    expect(did(shell, "desktop_sync_now")).toBe(false);
+    expect(screen.getByRole("button", { name: "Move 2 changes into my account" })).toBeTruthy();
+  });
+
+  it("are not offered while signed out", async () => {
+    const shell = fakeShell({
+      ...waiting,
+      desktop_get_session: { host: HOST_A, signedIn: false, authAvailable: true },
+    });
+    renderAccount(shell);
+    await screen.findByRole("button", { name: "Sign in" });
+    expect(did(shell, "desktop_stranded_work")).toBe(false);
+  });
+});
+
 describe("signing out with unsent changes", () => {
   it("says what is lost, and discards only when told to", async () => {
     queueNote("run-1");
     const shell = fakeShell();
-    render(<DesktopAccountControl bridge={shell.bridge} />);
+    renderAccount(shell);
     fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
 
     const dialog = await screen.findByRole("alertdialog");
@@ -202,7 +256,7 @@ describe("signing out with unsent changes", () => {
   it("keeps the changes when signing out fails", async () => {
     queueNote("run-1");
     const shell = fakeShell({ desktop_sign_out: new Error("Keychain is locked") });
-    render(<DesktopAccountControl bridge={shell.bridge} />);
+    renderAccount(shell);
     fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
     fireEvent.click(await screen.findByRole("button", { name: "Delete 1 change and sign out" }));
     expect(await screen.findByText("Keychain is locked")).toBeTruthy();
@@ -211,7 +265,7 @@ describe("signing out with unsent changes", () => {
 
   it("signs out at once when nothing is waiting", async () => {
     const shell = fakeShell();
-    render(<DesktopAccountControl bridge={shell.bridge} />);
+    renderAccount(shell);
     fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeTruthy();
     expect(shell.calls).toContainEqual({ cmd: "desktop_sign_out", args: { force: false } });

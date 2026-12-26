@@ -266,6 +266,10 @@ export interface DesktopBridge {
   desktopSignIn(): Promise<DesktopSessionInfo>;
   /** `discardUnsent` also signs out when changes on this computer were never sent. */
   desktopSignOut(discardUnsent?: boolean): Promise<DesktopSessionInfo>;
+  /** How many unsent changes on this computer belong to no account. */
+  readonly getStrandedWork?: () => Promise<number>;
+  /** Moves those changes into the signed-in account; only after the person said so. */
+  readonly adoptStrandedWork?: () => Promise<number>;
   desktopApiRequest(request: DesktopApiRequest): Promise<DesktopApiResponse>;
   getDefaultSummaryPath(suggestedFilename: string): Promise<string>;
   importMeetingHudFolder(folderPath: string): Promise<DesktopImportReport>;
@@ -414,6 +418,9 @@ export function createDesktopBridge(
       invokeNormalized<DesktopSessionInfo>(transport, "desktop_sign_out", {
         force: discardUnsent,
       }),
+    getStrandedWork: () => invokeNormalized<number>(transport, "desktop_stranded_work"),
+    adoptStrandedWork: () =>
+      invokeNormalized<number>(transport, "desktop_adopt_stranded_work"),
     desktopApiRequest: (request) =>
       invokeNormalized<DesktopApiResponse>(transport, "desktop_api_request", {
         request,

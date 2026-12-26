@@ -1,10 +1,12 @@
 import {
+  createBrowserMeetingClient,
   flushPendingOps,
   listParkedOps,
   listPendingOps,
   type MeetingHudApiClient,
 } from "../../data/meeting-hud-api";
-import type { DesktopBridge } from "./desktop-bridge";
+import type { DesktopBridge, DesktopSessionInfo } from "./desktop-bridge";
+import { desktopAccountKey } from "./desktop-session";
 
 export interface SyncResult {
   readonly message: string;
@@ -13,7 +15,7 @@ export interface SyncResult {
   readonly failed: boolean;
 }
 
-function changes(count: number): string {
+export function changes(count: number): string {
   return `${count} ${count === 1 ? "change" : "changes"}`;
 }
 
@@ -61,4 +63,13 @@ export async function syncDesktop(
     return { message: `${changes(stillWaiting)} still waiting to send.`, unsent, failed: true };
   }
   return { message: sent > 0 ? `Synced ${changes(sent)}.` : "Up to date.", unsent, failed: false };
+}
+
+/** Sends everything waiting on this computer as the signed-in account. */
+export function syncAccount(bridge: DesktopBridge, info: DesktopSessionInfo): Promise<SyncResult> {
+  const client = createBrowserMeetingClient({
+    accountKey: desktopAccountKey(info),
+    bearerTokenProvider: () => Promise.resolve(undefined),
+  });
+  return syncDesktop(bridge, () => sendAllPending(client));
 }

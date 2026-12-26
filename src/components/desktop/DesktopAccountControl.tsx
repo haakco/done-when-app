@@ -1,6 +1,5 @@
 import { useId, useState } from "react";
 import {
-  createBrowserMeetingClient,
   discardRunOutbox,
   listParkedOps,
   listPendingOps,
@@ -8,7 +7,8 @@ import {
 import { useConfirmFocus } from "../use-confirm-focus";
 import type { DesktopBridge } from "./desktop-bridge";
 import { desktopAccountKey, desktopSessionFor, useDesktopSessionState } from "./desktop-session";
-import { countUnsentChanges, sendAllPending, syncDesktop } from "./desktop-sync";
+import { changes, countUnsentChanges, syncAccount } from "./desktop-sync";
+import { StrandedWork } from "./StrandedWork";
 import "./desktop.css";
 
 function discardStoredChanges(): void {
@@ -52,11 +52,7 @@ export function DesktopAccountControl({ bridge }: { readonly bridge: DesktopBrid
 
   async function syncThenSignOut(): Promise<void> {
     if (!info) return;
-    const client = createBrowserMeetingClient({
-      accountKey: desktopAccountKey(info),
-      bearerTokenProvider: () => Promise.resolve(undefined),
-    });
-    const result = await syncDesktop(bridge, () => sendAllPending(client));
+    const result = await syncAccount(bridge, info);
     if (result.unsent > 0) setProblem(result.message);
     await signOutWhenSent();
   }
@@ -69,9 +65,10 @@ export function DesktopAccountControl({ bridge }: { readonly bridge: DesktopBrid
     return failure ? <span role="alert">{failure}</span> : null;
   }
   const disabled = pending || busy;
-  const changesText = `${unsent} ${unsent === 1 ? "change" : "changes"}`;
+  const changesText = changes(unsent);
   return (
     <>
+      {info.signedIn ? <StrandedWork key={desktopAccountKey(info)} bridge={bridge} info={info} /> : null}
       <button
         ref={triggerRef}
         type="button"

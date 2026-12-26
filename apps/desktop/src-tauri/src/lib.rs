@@ -627,6 +627,71 @@ async fn desktop_local_run(
     .await
 }
 
+/// Sends the waiting changes, then takes over what the server has.
+fn sync_and_refresh(
+    sync: &mut SyncClient,
+    run_id: Option<&str>,
+) -> Result<DesktopSyncReport, String> {
+    let flush = sync
+        .flush_outbox()
+        .map_err(|err| format!("Sync failed: {err}"))?;
+    let mut last_error = flush.last_error;
+    if flush.parked > 0 && last_error.is_none() {
+        last_error = Some(format!(
+            "{} change(s) were refused by the server and parked.",
+            flush.parked
+        ));
+    }
+    if flush.online {
+        if let Err(err) = sync.pull_library()
+            && !err.is_network()
+            && last_error.is_none()
+        {
+            last_error = Some(format!("Library refresh failed: {err}"));
+        }
+        if let Some(target_run_id) = run_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Err(err) = sync.pull_run(target_run_id)
+            && !err.is_network()
+            && last_error.is_none()
+        {
+            last_error = Some(format!("Run refresh failed: {err}"));
+        }
+    }
+    Ok(DesktopSyncReport {
+        flushed: flush.flushed,
+        remaining: flush.remaining + flush.parked,
+        online: flush.online,
+        last_error,
+        latest_run_id: sync.current_run_id().map_err(|err| err.to_string())?,
+    })
+}
+
+fn stranded_count(data_dir: &Path, host: &str, owner_key: &str) -> Result<usize, String> {
+    if owner_key == ANONYMOUS_OWNER_KEY {
+        return Ok(0);
+    }
+    let stranded = LocalStore::stranded_work(data_dir, host, owner_key)
+        .map_err(|err| format!("Failed to look for unsent changes: {err}"))?;
+    Ok(stranded.iter().map(|work| work.unsent).sum())
+}
+
+fn adopt_stranded_work(data_dir: &Path, host: &str, owner_key: &str) -> Result<usize, String> {
+    if owner_key == ANONYMOUS_OWNER_KEY {
+        return Err("Sign in first, so the changes have an account to go to.".to_owned());
+    }
+    let stranded = LocalStore::stranded_work(data_dir, host, owner_key)
+        .map_err(|err| format!("Failed to look for unsent changes: {err}"))?;
+    let mut store = LocalStore::open_scoped(data_dir, host, owner_key)
+        .map_err(|err| format!("Failed to open local database: {err}"))?;
+    let mut moved = 0;
+    for work in &stranded {
+        moved += store
+            .adopt(&work.path)
+            .map_err(|err| format!("Failed to move the unsent changes: {err}"))?;
+    }
+    Ok(moved)
+}
+
 #[tauri::command]
 async fn desktop_sync_now(
     app: AppHandle,
@@ -639,45 +704,36 @@ async fn desktop_sync_now(
         let store = open_desktop_local_store(&data_dir, &host, &session)?;
         let api = MeetingApiClient::from_session(&session)
             .map_err(|err| format!("Sync authentication failed: {err}"))?;
-        let mut sync = SyncClient::new(store, api);
-        let flush = sync
-            .flush_outbox()
-            .map_err(|err| format!("Sync failed: {err}"))?;
-        let mut last_error = flush.last_error;
-        if flush.parked > 0 && last_error.is_none() {
-            last_error = Some(format!(
-                "{} change(s) were refused by the server and parked.",
-                flush.parked
-            ));
-        }
-        let mut latest_run_id = sync.current_run_id().map_err(|err| err.to_string())?;
-        if flush.online {
-            match sync.pull_library() {
-                Ok(view) => {
-                    if let Some(id) = view.latest_run_id {
-                        latest_run_id = Some(id);
-                    }
-                }
-                Err(err) if !err.is_network() && last_error.is_none() => {
-                    last_error = Some(format!("Library refresh failed: {err}"));
-                }
-                Err(_) => {}
-            }
-            if let Some(target_run_id) = run_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                && let Err(err) = sync.pull_run(target_run_id)
-                && !err.is_network()
-                && last_error.is_none()
-            {
-                last_error = Some(format!("Run refresh failed: {err}"));
-            }
-        }
-        Ok(DesktopSyncReport {
-            flushed: flush.flushed,
-            remaining: flush.remaining + flush.parked,
-            online: flush.online,
-            last_error,
-            latest_run_id,
-        })
+        sync_and_refresh(&mut SyncClient::new(store, api), run_id.as_deref())
+    })
+    .await
+}
+
+/// Unsent changes on this computer that belong to no account: made signed out, or by an older
+/// version. They stay where they are until the person moves them in.
+#[tauri::command]
+async fn desktop_stranded_work(app: AppHandle) -> Result<usize, String> {
+    let host = active_desktop_host(&app)?;
+    let data_dir = app_data_dir_path(&app)?;
+    run_blocking(move || {
+        let owner_key = host_session(&app, &host)?
+            .account_identity()
+            .map_err(|err| err.to_string())?;
+        stranded_count(&data_dir, &host, &owner_key)
+    })
+    .await
+}
+
+/// Moves that work into the signed-in account, whose next sync sends it.
+#[tauri::command]
+async fn desktop_adopt_stranded_work(app: AppHandle) -> Result<usize, String> {
+    let host = active_desktop_host(&app)?;
+    let data_dir = app_data_dir_path(&app)?;
+    run_blocking(move || {
+        let owner_key = host_session(&app, &host)?
+            .account_identity()
+            .map_err(|err| err.to_string())?;
+        adopt_stranded_work(&data_dir, &host, &owner_key)
     })
     .await
 }
@@ -1060,7 +1116,9 @@ pub fn run() {
             desktop_import_workspace,
             desktop_local_library,
             desktop_local_run,
-            desktop_sync_now
+            desktop_sync_now,
+            desktop_stranded_work,
+            desktop_adopt_stranded_work
         ])
         .run(tauri::generate_context!());
 
@@ -1072,10 +1130,77 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
     use super::{
-        ActionExecutionResult, ActionSpec, AppHandle, Url, compute_right_quarter_rect,
-        detect_wayland, is_app_url, run_action,
+        ANONYMOUS_OWNER_KEY, ActionExecutionResult, ActionSpec, AppHandle, LocalStore,
+        MeetingApiClient, SyncClient, Url, adopt_stranded_work, compute_right_quarter_rect,
+        detect_wayland, is_app_url, run_action, stranded_count, sync_and_refresh,
     };
+
+    const HOST: &str = "https://app.example.com";
+
+    /// A server that answers every request with `body`.
+    fn server_answering(body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 8192]);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[test]
+    fn sync_never_names_a_meeting_this_computer_does_not_hold() {
+        let server = server_answering(
+            r#"{"latestRunId":"someone-elses","serverTime":"2026-12-26T09:00:00Z"}"#,
+        );
+        let store = LocalStore::open_in_memory().unwrap();
+        let mut sync = SyncClient::new(store, MeetingApiClient::new(server, None, None));
+        let report = sync_and_refresh(&mut sync, None).unwrap();
+        assert_eq!(report.last_error, None);
+        assert!(report.online);
+        assert_eq!(report.latest_run_id, None);
+    }
+
+    #[test]
+    fn work_without_an_account_moves_only_when_asked_and_only_into_an_account() {
+        let dir = std::env::temp_dir().join(format!("done-when-stranded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let anonymous = LocalStore::open_scoped(&dir, HOST, ANONYMOUS_OWNER_KEY).unwrap();
+        SyncClient::new(
+            anonymous,
+            MeetingApiClient::new("http://127.0.0.1:1", None, None),
+        )
+        .save_meeting_type("t", "Offline", "title: Offline\ndurationMinutes: 30\nsections:\n  - slug: a\n    title: A\n    weight: 1\n")
+        .unwrap();
+
+        assert_eq!(stranded_count(&dir, HOST, ANONYMOUS_OWNER_KEY), Ok(0));
+        assert!(adopt_stranded_work(&dir, HOST, ANONYMOUS_OWNER_KEY).is_err());
+
+        let account = "account:sub:1";
+        assert_eq!(stranded_count(&dir, HOST, account), Ok(1));
+        let unsent = || {
+            LocalStore::open_scoped(&dir, HOST, account)
+                .unwrap()
+                .unsent_outbox_count()
+                .unwrap()
+        };
+        assert_eq!(unsent(), 0);
+        assert_eq!(adopt_stranded_work(&dir, HOST, account), Ok(1));
+        assert_eq!(unsent(), 1);
+        assert_eq!(stranded_count(&dir, HOST, account), Ok(0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_window_never_leaves_the_bundled_app() {
