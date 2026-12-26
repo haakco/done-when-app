@@ -2,12 +2,14 @@ import { accessSync, constants as fsConstants, createReadStream, existsSync, rea
 import http from "node:http";
 import https from "node:https";
 import { extname, resolve, sep } from "node:path";
+import { pipeline } from "node:stream";
 import { pathToFileURL } from "node:url";
 
 export const SSR_DATA_ELEMENT_ID = "__DONE_WHEN_SSR_DATA__";
 export const OWNER_TOKEN_HEADER = "x-donewhen-owner-token";
 export const OWNER_TOKEN_COOKIE = "done_when_owner_token";
 export const DEFAULT_API_TIMEOUT_MS = 2000;
+const DEFAULT_PROXY_IDLE_TIMEOUT_MS = 30_000;
 export const DEFAULT_CANONICAL_ORIGIN = "https://done-when.custd.dev";
 
 const EMPTY_ROOT = '<div id="root"></div>';
@@ -337,7 +339,7 @@ function filterResponseHeaders(headers) {
   return out;
 }
 
-function proxyApiRequest(req, res, apiOriginUrl) {
+function proxyApiRequest(req, res, apiOriginUrl, idleTimeoutMs) {
   const requestUrl = req.url ?? "/";
   const transport = apiOriginUrl.protocol === "https:" ? https : http;
   const upstreamReq = transport.request(
@@ -351,11 +353,19 @@ function proxyApiRequest(req, res, apiOriginUrl) {
     },
     (upstreamRes) => {
       res.writeHead(upstreamRes.statusCode ?? 502, filterResponseHeaders(upstreamRes.headers));
-      upstreamRes.pipe(res);
+      // An answer cut short closes the browser's connection too, so nothing waits for the rest of it.
+      pipeline(upstreamRes, res, () => undefined);
     },
   );
 
+  upstreamReq.setTimeout(idleTimeoutMs, () => {
+    upstreamReq.destroy(new Error("API upstream sent nothing in time"));
+  });
+  res.on("close", () => {
+    upstreamReq.destroy();
+  });
   upstreamReq.on("error", (err) => {
+    if (res.destroyed) return;
     if (res.headersSent) {
       res.destroy(err);
       return;
@@ -404,12 +414,21 @@ function injectSsrDocument(shell, result, canonicalOriginClean, normalizedPath, 
   return html;
 }
 
+async function loadRenderer(entryPath) {
+  const mod = await import(pathToFileURL(entryPath).href);
+  if (typeof mod.renderApp !== "function") {
+    throw new Error(`SSR entry module ${entryPath} does not export renderApp()`);
+  }
+  return mod.renderApp;
+}
+
 export function createSsrServer({
   distDir = resolve("dist"),
   apiOrigin = "http://127.0.0.1:8080",
   entryServerPath,
   renderApp,
   apiTimeoutMs = DEFAULT_API_TIMEOUT_MS,
+  proxyIdleTimeoutMs = DEFAULT_PROXY_IDLE_TIMEOUT_MS,
   canonicalOrigin = process.env.CANONICAL_ORIGIN ?? DEFAULT_CANONICAL_ORIGIN,
 } = {}) {
   const resolvedDistDir = resolve(distDir);
@@ -447,13 +466,7 @@ export function createSsrServer({
   }
 
   async function loadRenderApp() {
-    if (cachedRenderApp) return cachedRenderApp;
-    const targetPath = resolveEntryServerPath();
-    const mod = await import(pathToFileURL(targetPath).href);
-    if (typeof mod.renderApp !== "function") {
-      throw new Error(`SSR entry module ${targetPath} does not export renderApp()`);
-    }
-    cachedRenderApp = mod.renderApp;
+    cachedRenderApp ??= await loadRenderer(resolveEntryServerPath());
     return cachedRenderApp;
   }
 
@@ -477,7 +490,7 @@ export function createSsrServer({
       }
 
       if (parsedUrl.pathname === "/api/v1" || parsedUrl.pathname.startsWith("/api/v1/")) {
-        proxyApiRequest(req, res, apiOriginUrl);
+        proxyApiRequest(req, res, apiOriginUrl, proxyIdleTimeoutMs);
         return;
       }
 
@@ -485,13 +498,22 @@ export function createSsrServer({
 
       if (normalized === "/healthz" && (req.method === "GET" || isHead)) {
         const missing = checkBuildHealth();
-        if (missing.length > 0) {
+        const rendererFailed =
+          missing.length === 0 &&
+          (await loadRenderApp().then(
+            () => false,
+            (err) => {
+              console.error("SSR renderer cannot load:", err);
+              return true;
+            },
+          ));
+        if (missing.length > 0 || rendererFailed) {
           res.writeHead(503, {
             "Content-Type": "application/json; charset=utf-8",
             "Cache-Control": "no-store",
             ...securityHeadersFor(normalized, nonCanonical),
           });
-          res.end(isHead ? undefined : JSON.stringify({ status: "unhealthy", missing }));
+          res.end(isHead ? undefined : JSON.stringify({ status: "unhealthy", missing, rendererFailed }));
           return;
         }
         res.writeHead(200, {
@@ -607,7 +629,9 @@ if (isDirectCliRun()) {
   const distDir = process.env.DIST_DIR ?? "dist";
   const apiOrigin = process.env.DONE_WHEN_API_ORIGIN ?? "http://127.0.0.1:8080";
 
-  const server = createSsrServer({ distDir, apiOrigin });
+  // A renderer that cannot load fails the start, so a bad build never takes over from a good one.
+  const renderApp = await loadRenderer(resolve(distDir, "ssr/entry-server.js"));
+  const server = createSsrServer({ distDir, apiOrigin, renderApp });
   server.listen(port, () => {
     console.log(`SSR server listening on http://127.0.0.1:${port} (apiOrigin=${apiOrigin}, distDir=${distDir})`);
   });
