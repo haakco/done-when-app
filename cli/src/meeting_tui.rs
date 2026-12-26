@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -31,6 +31,9 @@ use crate::context::Context;
 use crate::error::CliResult;
 use crate::meeting::{
     build_finish_summary, load_run_snapshot, materialize_for_run, parse_tz, to_core_events,
+};
+use crate::meeting_live::{
+    LiveMode, LiveUpdate, LiveWatcherConfig, MeetingLiveWatcher, UpdateSource, WatchTarget,
 };
 
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
@@ -214,6 +217,7 @@ pub struct HudApp {
     pub selected: usize,
     pub input_mode: Option<InputMode>,
     pub sync_status: SyncStatus,
+    pub live_mode: Option<LiveMode>,
     pub message: Option<String>,
     pub tz: DisplayTz,
     pub finished: bool,
@@ -256,6 +260,7 @@ impl HudApp {
             selected,
             input_mode: None,
             sync_status: SyncStatus::from_counts(pending_ops, 0, true),
+            live_mode: None,
             message: None,
             tz,
             finished,
@@ -290,6 +295,64 @@ impl HudApp {
                 self.message = Some(format!("Offline — {} pending", update.remaining));
             } else if update.flushed > 0 {
                 self.message = Some(format!("Synced {} op(s)", update.flushed));
+            }
+        }
+    }
+
+    /// Merge a remote snapshot received from the live watcher into the HUD state without
+    /// disrupting any active note/spin-off input buffer or in-memory weight equalisation.
+    pub fn apply_remote_snapshot(&mut self, snap: LocalRunSnapshot) {
+        let template_changed = snap.run.resolved_template_yaml != self.run.resolved_template_yaml
+            || snap.roll_call != self.roll_call
+            || snap.run.duration_minutes != self.run.duration_minutes;
+
+        if template_changed
+            && let Ok(mut template) = materialize_for_run(
+                &snap.run.resolved_template_yaml,
+                snap.roll_call.as_ref().map(|r| &r.data),
+                &snap.run.id,
+                snap.run.duration_minutes,
+            )
+        {
+            self.original_weights = template.sections.iter().map(|s| s.weight).collect();
+            if self.equalised_weights {
+                for section in &mut template.sections {
+                    section.weight = 1.0;
+                }
+            }
+            self.rows = collect_rows(&template);
+            self.template = template;
+            self.selected = self.selected.min(self.rows.len());
+        }
+
+        self.finished = snap.run.completed_at.is_some();
+        self.run = snap.run;
+        self.events = snap.events;
+        self.notes = snap.notes;
+        self.roll_call = snap.roll_call;
+        self.ratings = snap.ratings;
+    }
+
+    /// Drain live updates pushed by [`MeetingLiveWatcher`] without blocking TUI input.
+    pub fn poll_live_updates(&mut self, rx: &mpsc::Receiver<LiveUpdate>) {
+        while let Ok(update) = rx.try_recv() {
+            match update {
+                LiveUpdate::ModeChanged { mode, .. } => {
+                    self.live_mode = Some(mode);
+                }
+                LiveUpdate::Snapshot {
+                    snapshot,
+                    mode,
+                    source,
+                    ..
+                } => {
+                    self.live_mode = Some(mode);
+                    self.apply_remote_snapshot(*snapshot);
+                    if self.input_mode.is_none() && source == UpdateSource::Push {
+                        self.message = Some("Live update received".to_owned());
+                    }
+                }
+                LiveUpdate::Error { .. } => {}
             }
         }
     }
@@ -889,7 +952,10 @@ impl HudApp {
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
-        let sync_label = self.sync_status.label();
+        let sync_label = match self.live_mode {
+            Some(mode) => format!("{} · {}", mode.as_str(), self.sync_status.label()),
+            None => self.sync_status.label(),
+        };
         let text = match &self.input_mode {
             Some(InputMode::Note { path, buffer }) => {
                 let target = path.as_deref().unwrap_or("meeting");
@@ -923,7 +989,7 @@ pub fn run(ctx: &Context, run_id: Option<&str>, tz_raw: Option<&str>) -> CliResu
     let snap = load_run_snapshot(&mut sync, run_id)?;
     let pending = sync.pending_outbox_count()?;
     let parked = sync.parked_outbox_count()?;
-    let mut app = HudApp::from_snapshot(snap, tz, pending)?;
+    let mut app = HudApp::from_snapshot(snap.clone(), tz, pending)?;
     app.sync_status = SyncStatus::from_counts(pending, parked, true);
 
     let worker = SyncWorkerHandle::spawn(ctx.meeting_sync_client()?);
@@ -932,12 +998,39 @@ pub fn run(ctx: &Context, run_id: Option<&str>, tz_raw: Option<&str>) -> CliResu
         worker.trigger_flush();
     }
 
+    let live_watcher = if !app.finished {
+        let watcher_sync = ctx.meeting_sync_client()?;
+        let grant_api = Arc::new(ctx.meeting_api_client()?);
+        let realtime_ws_url = ctx.realtime_ws_url().ok();
+        let cfg = LiveWatcherConfig::new(realtime_ws_url, true);
+        Some(MeetingLiveWatcher::spawn(
+            WatchTarget::OwnerRun {
+                run_id: app.run.id.clone(),
+                sync: watcher_sync,
+            },
+            grant_api,
+            Some(snap),
+            cfg,
+        ))
+    } else {
+        None
+    };
+
     let mut terminal = ratatui::try_init()?;
     let _ = execute!(io::stdout(), EnableBracketedPaste);
-    let result = run_loop(&mut terminal, &mut app, &mut sync, &worker.rx);
+    let result = run_loop(
+        &mut terminal,
+        &mut app,
+        &mut sync,
+        &worker.rx,
+        live_watcher.as_ref().map(|w| &w.rx),
+    );
     let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     worker.shutdown();
+    if let Some(watcher) = live_watcher {
+        watcher.shutdown();
+    }
     result
 }
 
@@ -946,9 +1039,13 @@ fn run_loop(
     app: &mut HudApp,
     sync: &mut SyncClient,
     sync_rx: &mpsc::Receiver<SyncUpdate>,
+    live_rx: Option<&mpsc::Receiver<LiveUpdate>>,
 ) -> CliResult<()> {
     loop {
         app.poll_sync_updates(sync_rx);
+        if let Some(rx) = live_rx {
+            app.poll_live_updates(rx);
+        }
         let now = sync.api().server_now();
         terminal.draw(|frame| app.render(frame, now))?;
         if !event::poll(TICK_INTERVAL)? {

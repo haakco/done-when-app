@@ -26,7 +26,7 @@ import {
 } from "../../lib/meeting-hud-core";
 import { HudView, type HudViewProps } from "./HudView";
 import { ProgressRail } from "./ProgressRail";
-import { DONE_ROW_PATH } from "./hud-helpers";
+import { DONE_ROW_PATH, computeSyncStatus } from "./hud-helpers";
 
 afterEach(() => {
   cleanup();
@@ -622,6 +622,295 @@ describe("MeetingHudPage and MeetingShareHudPage realtime channel", () => {
       const status = document.querySelector(".hud-sync-status");
       expect(status?.getAttribute("data-sync-status")).toBe("live");
       expect(status?.textContent).toBe("Live");
+    });
+  });
+
+  it("maps owner-view channelStatus cleanly so only live reports Live", () => {
+    const base = {
+      readOnly: false,
+      isOffline: false,
+      pendingCount: 0,
+    } as const;
+
+    expect(computeSyncStatus({ ...base, channelStatus: "live" })).toEqual({
+      kind: "live",
+      label: "Live",
+    });
+    expect(computeSyncStatus({ ...base, channelStatus: "checking" })).toEqual({
+      kind: "polling",
+      label: "Checking every few seconds",
+    });
+    expect(computeSyncStatus({ ...base, channelStatus: "loading" })).toEqual({
+      kind: "polling",
+      label: "Checking every few seconds",
+    });
+    expect(computeSyncStatus({ ...base, channelStatus: "idle" })).toEqual({
+      kind: "polling",
+      label: "Checking every few seconds",
+    });
+    expect(computeSyncStatus(base)).toEqual({
+      kind: "polling",
+      label: "Checking every few seconds",
+    });
+    expect(computeSyncStatus({ ...base, channelStatus: "error" })).toEqual({
+      kind: "stale",
+      label: "Stale — retrying",
+    });
+    expect(computeSyncStatus({ ...base, isStale: true, channelStatus: "live" })).toEqual({
+      kind: "stale",
+      label: "Stale — retrying",
+    });
+    expect(
+      computeSyncStatus({ ...base, isCompleted: true, channelStatus: "idle" }),
+    ).toEqual({
+      kind: "finished",
+      label: "Meeting finished",
+    });
+  });
+
+  it("falls back to polling on 503 grant / socket drop and reports stale on load error in owner view", async () => {
+    let completed = false;
+    let failLoads = false;
+    const fakeChannel = createFakeRealtimeChannel({ initialMode: "polling" });
+    const mockFetch = vi.fn((input: RequestInfo | URL) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (url.endsWith("/realtime-grant")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: "realtime_unavailable",
+              message: "Realtime push unavailable.",
+            }),
+            { status: 503, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (failLoads) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ error: "server_error", message: "Temporary failure" }),
+            { status: 500, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(makeRunSnapshot(completed)), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+    const client = new MeetingHudApiClient({ fetchImpl: mockFetch });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/meet/run/run-rt-1"]}>
+          <Routes>
+            <Route
+              path="/meet/run/:runId"
+              element={
+                <MeetingHudPage
+                  client={client}
+                  watchChannel={fakeChannel.watchChannel}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Weekly Sync")).toBeTruthy();
+    });
+    await waitFor(() => {
+      const status = document.querySelector(".hud-sync-status");
+      expect(status?.getAttribute("data-sync-status")).toBe("polling");
+      expect(status?.textContent).toBe("Checking every few seconds");
+    });
+
+    // Polling fallback on socket drop picks up remote updates
+    completed = true;
+    await act(async () => {
+      await fakeChannel.drop("run.run-rt-1");
+    });
+    await waitFor(() => {
+      expect(
+        screen
+          .getByRole("button", { name: "Mark Alice incomplete" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+    });
+
+    // Reconnecting transitions cleanly back to Live
+    await act(async () => {
+      await fakeChannel.reconnect("run.run-rt-1", 3);
+    });
+    await waitFor(() => {
+      const status = document.querySelector(".hud-sync-status");
+      expect(status?.getAttribute("data-sync-status")).toBe("live");
+      expect(status?.textContent).toBe("Live");
+    });
+
+    // Channel load error reports Stale — retrying rather than Live
+    failLoads = true;
+    await act(async () => {
+      await fakeChannel.emitChange("run.run-rt-1", 4).catch(() => undefined);
+    });
+    await waitFor(() => {
+      const status = document.querySelector(".hud-sync-status");
+      expect(status?.getAttribute("data-sync-status")).toBe("stale");
+      expect(status?.textContent).toBe("Stale — retrying");
+    });
+  });
+
+  it("does not watch already-finished owner runs and stops watching when a run finishes", async () => {
+    const finishedAt = "2026-12-21T10:25:00.000Z";
+    const finishedSnap: RunSnapshotDto = {
+      ...makeRunSnapshot(true),
+      run: {
+        ...makeRunSnapshot(true).run,
+        completedAt: finishedAt,
+      },
+    };
+    const fakeChannel1 = createFakeRealtimeChannel({ initialMode: "live" });
+    let grantCalls = 0;
+    const client1 = new MeetingHudApiClient({
+      fetchImpl: vi.fn((input: RequestInfo | URL) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.endsWith("/realtime-grant")) {
+          grantCalls += 1;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                channel: "run.run-rt-1",
+                token: "grant-1",
+                expiresAt: "2026-12-21T12:00:00.000Z",
+                serverTime: STARTED_AT,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(finishedSnap), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }),
+    });
+    const queryClient1 = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const finishedRender = render(
+      <QueryClientProvider client={queryClient1}>
+        <MemoryRouter initialEntries={["/meet/run/run-rt-1"]}>
+          <Routes>
+            <Route
+              path="/meet/run/:runId"
+              element={
+                <MeetingHudPage
+                  client={client1}
+                  watchChannel={fakeChannel1.watchChannel}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      const status = document.querySelector(".hud-sync-status");
+      expect(status?.getAttribute("data-sync-status")).toBe("finished");
+      expect(status?.textContent).toBe("Meeting finished");
+    });
+    expect(fakeChannel1.watchedChannels()).toEqual([]);
+    expect(grantCalls).toBe(0);
+    finishedRender.unmount();
+
+    // Active run starts watching, then stops watching as soon as completedAt arrives
+    let currentSnap: RunSnapshotDto = makeRunSnapshot(false);
+    const fakeChannel2 = createFakeRealtimeChannel({ initialMode: "live" });
+    const client2 = new MeetingHudApiClient({
+      fetchImpl: vi.fn((input: RequestInfo | URL) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.endsWith("/realtime-grant")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                channel: "run.run-rt-1",
+                token: "grant-2",
+                expiresAt: "2026-12-21T12:00:00.000Z",
+                serverTime: STARTED_AT,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(currentSnap), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }),
+    });
+    const queryClient2 = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient2}>
+        <MemoryRouter initialEntries={["/meet/run/run-rt-1"]}>
+          <Routes>
+            <Route
+              path="/meet/run/:runId"
+              element={
+                <MeetingHudPage
+                  client={client2}
+                  watchChannel={fakeChannel2.watchChannel}
+                />
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(fakeChannel2.watchedChannels()).toEqual(["run.run-rt-1"]);
+    });
+
+    currentSnap = finishedSnap;
+    await act(async () => {
+      await fakeChannel2.emitChange("run.run-rt-1", 2);
+    });
+
+    await waitFor(() => {
+      expect(fakeChannel2.watchedChannels()).toEqual([]);
+      const status = document.querySelector(".hud-sync-status");
+      expect(status?.getAttribute("data-sync-status")).toBe("finished");
     });
   });
 });
