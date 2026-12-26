@@ -18,6 +18,7 @@ import {
   DONE_ROW_PATH,
   PACE_STATUS_LABEL,
   formatMachineAction,
+  getOpenCheckableLabels,
   getVisibleLeaves,
   isItemCheckable,
 } from "./hud-helpers";
@@ -32,16 +33,19 @@ export interface HudAgendaProps {
   readonly weightsEqualized: boolean;
   readonly readOnly: boolean;
   readonly isCompleted: boolean;
+  readonly finishPending?: boolean;
   readonly isFinishing?: boolean;
   readonly confirmingFinish?: boolean;
   readonly onSelectPath: (path: string) => void;
   readonly onToggleComplete: (path: string, nextCompleted: boolean) => void;
+  readonly onDoneAndNext?: (() => void) | undefined;
   readonly onToggleEqualizeWeights: () => void;
   readonly onRatingChange: (
     path: string,
     participant: string,
     score: number | null,
   ) => void;
+  readonly onRequestFinish?: (() => void) | undefined;
   readonly onFinish?: (() => void) | undefined;
   readonly onConfirmFinish?: (() => void) | undefined;
   readonly onCancelConfirmFinish?: (() => void) | undefined;
@@ -175,6 +179,7 @@ interface LeafRowProps {
   readonly pathRatings: Readonly<Record<string, number>> | undefined;
   readonly onSelectPath: (path: string) => void;
   readonly onToggleComplete: (path: string, nextCompleted: boolean) => void;
+  readonly onDoneAndNext?: (() => void) | undefined;
   readonly onRatingChange: (
     path: string,
     participant: string,
@@ -194,6 +199,7 @@ function LeafRow({
   pathRatings,
   onSelectPath,
   onToggleComplete,
+  onDoneAndNext,
   onRatingChange,
 }: LeafRowProps) {
   const rowRef = useRef<HTMLLIElement | null>(null);
@@ -279,6 +285,15 @@ function LeafRow({
             </span>
           ) : null}
         </button>
+        {isActive && checkable && !readOnly && !isCompleted && onDoneAndNext ? (
+          <button
+            type="button"
+            className="hud-chip hud-chip--select hud-done-next-btn"
+            onClick={onDoneAndNext}
+          >
+            Done, next
+          </button>
+        ) : null}
       </div>
       {item.kind === "rating" && participants.length > 0 ? (
         <RatingRows
@@ -322,18 +337,23 @@ export function HudAgenda({
   weightsEqualized,
   readOnly,
   isCompleted,
+  finishPending = false,
   isFinishing = false,
   confirmingFinish = false,
   onSelectPath,
   onToggleComplete,
+  onDoneAndNext,
   onToggleEqualizeWeights,
   onRatingChange,
+  onRequestFinish,
   onFinish,
   onConfirmFinish,
   onCancelConfirmFinish,
 }: HudAgendaProps) {
   const doneRef = useRef<HTMLDivElement | null>(null);
   const doneActive = activePath === DONE_ROW_PATH;
+  const openLabels = getOpenCheckableLabels(template, completedPaths);
+  const editingLocked = readOnly || isCompleted || finishPending;
 
   useEffect(() => {
     if (doneActive && doneRef.current && typeof doneRef.current.scrollIntoView === "function") {
@@ -370,6 +390,15 @@ export function HudAgenda({
             : "hud-section-claim hud-section-claim--done"
           : "hud-section-claim";
 
+        const implicitCheckable =
+          visibleLeaves.length === 0 &&
+          implicitLeaf !== undefined &&
+          isItemCheckable(section, implicitLeaf);
+        const implicitDone =
+          implicitLeaf !== undefined && completedPaths.has(implicitLeaf.path);
+        const implicitActive =
+          implicitLeaf !== undefined && activePath === implicitLeaf.path;
+
         return (
           <section
             key={section.slug}
@@ -386,14 +415,27 @@ export function HudAgenda({
                 {PACE_STATUS_LABEL[paceStatus]}
               </span>
 
+              {implicitCheckable ? (
+                <button
+                  type="button"
+                  className={`hud-check-btn${implicitDone ? " hud-check-btn--done" : ""}`}
+                  disabled={editingLocked}
+                  aria-label={`Mark ${section.title} ${implicitDone ? "incomplete" : "complete"}`}
+                  aria-pressed={implicitDone}
+                  onClick={() => {
+                    onToggleComplete(implicitLeaf.path, !implicitDone);
+                  }}
+                >
+                  {implicitDone ? "✓" : ""}
+                </button>
+              ) : null}
+
               <h2 className="hud-section-title">
                 {visibleLeaves.length === 0 && implicitLeaf ? (
                   <button
                     type="button"
                     data-leaf-path={implicitLeaf.path}
-                    aria-current={
-                      activePath === implicitLeaf.path ? "true" : undefined
-                    }
+                    aria-current={implicitActive ? "true" : undefined}
                     className="hud-section-title-btn"
                     onClick={() => {
                       onSelectPath(implicitLeaf.path);
@@ -405,6 +447,16 @@ export function HudAgenda({
                   section.title
                 )}
               </h2>
+
+              {implicitCheckable && implicitActive && !editingLocked && onDoneAndNext ? (
+                <button
+                  type="button"
+                  className="hud-chip hud-chip--select hud-done-next-btn"
+                  onClick={onDoneAndNext}
+                >
+                  Done, next
+                </button>
+              ) : null}
 
               <span className={claimClass}>{claimText}</span>
 
@@ -444,12 +496,13 @@ export function HudAgenda({
                     isActive={activePath === item.path}
                     isDone={completedPaths.has(item.path)}
                     readOnly={readOnly}
-                    isCompleted={isCompleted}
+                    isCompleted={isCompleted || finishPending}
                     pacing={pacing}
                     participants={participants}
                     pathRatings={ratings[item.path]}
                     onSelectPath={onSelectPath}
                     onToggleComplete={onToggleComplete}
+                    onDoneAndNext={onDoneAndNext}
                     onRatingChange={onRatingChange}
                   />
                 ))}
@@ -477,9 +530,22 @@ export function HudAgenda({
                 Saved → View meeting summary
               </Link>
             </>
+          ) : finishPending ? (
+            <div className="hud-done-confirm" role="status">
+              <span>Finish waiting to send. Editing is locked until synced.</span>
+            </div>
           ) : confirmingFinish ? (
-            <div className="hud-done-confirm" role="alert">
-              <span>Finish meeting? Press Space/Enter again or confirm.</span>
+            <div
+              className="hud-done-confirm"
+              role="alertdialog"
+              aria-label="Confirm finish meeting"
+            >
+              <span>
+                {openLabels.length > 0
+                  ? `Still open (${openLabels.length}): ${openLabels.join(", ")}. Finish meeting anyway?`
+                  : "Finish meeting and export summary?"}
+                <span className="hud-kbd-only"> Press Space/Enter again or confirm.</span>
+              </span>
               <div className="hud-done-confirm-actions">
                 <button
                   type="button"
@@ -505,7 +571,7 @@ export function HudAgenda({
               className="hud-done-btn"
               disabled={isFinishing}
               aria-current={doneActive ? "true" : undefined}
-              onClick={onFinish}
+              onClick={onRequestFinish ?? onFinish}
             >
               <span className="hud-done-box" aria-hidden="true" />
               <span>

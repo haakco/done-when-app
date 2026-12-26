@@ -19,6 +19,8 @@ interface CreateSsrServerOptions {
   readonly apiOrigin: string;
   readonly entryServerPath?: string;
   readonly renderApp?: (urlPath: string, opts: SsrRenderOptions) => Promise<SsrRenderResult>;
+  readonly apiTimeoutMs?: number;
+  readonly canonicalOrigin?: string;
 }
 
 interface SsrServerModule {
@@ -178,11 +180,19 @@ describe("hybrid SSR server & entry-server", () => {
 
     distDir = mkdtempSync(join(tmpdir(), "done-when-ssr-"));
     mkdirSync(join(distDir, "assets"), { recursive: true });
+    mkdirSync(join(distDir, "ssr"), { recursive: true });
     writeFileSync(join(distDir, "app.html"), SHELL_HTML);
+    writeFileSync(
+      join(distDir, "ssr/entry-server.js"),
+      "export async function renderApp() { return { html: '<main>ok</main>', dehydratedStateJson: '{}', title: 'Done When', description: 'Done When', status: 200 }; }\n",
+    );
     for (const route of PUBLIC_ROUTES) {
       const target = join(distDir, route.outputFile);
       mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, `<!doctype html><h1>Prerendered ${route.path}</h1>`);
+      writeFileSync(
+        target,
+        `<!doctype html><html><head><title>${route.title}</title></head><body><h1>Prerendered ${route.path}</h1></body></html>`,
+      );
     }
     writeFileSync(join(distDir, "404.html"), "<!doctype html><h1>Custom 404</h1>");
     writeFileSync(join(distDir, "sitemap.xml"), buildSitemapXml(PUBLIC_ROUTES));
@@ -488,5 +498,133 @@ describe("hybrid SSR server & entry-server", () => {
       apiBaseUrl: apiOrigin,
     });
     expect(missingRouteResult.status).toBe(404);
+  });
+
+  it("F53: /healthz returns 503 when SSR bundle or client HTML template is missing", async () => {
+    const emptyDist = mkdtempSync(join(tmpdir(), "done-when-ssr-missing-"));
+    try {
+      const serverMissingAll = ssrServerModule.createSsrServer({
+        distDir: emptyDist,
+        apiOrigin,
+      });
+      const baseMissingAll = await startServer(serverMissingAll);
+      try {
+        const res = await fetch(`${baseMissingAll}/healthz`);
+        expect(res.status).toBe(503);
+        const body = (await res.json()) as { status: string; missing: string[] };
+        expect(body.status).toBe("unhealthy");
+        expect(body.missing).toEqual(
+          expect.arrayContaining(["app.html", "index.html", "ssr/entry-server.js"]),
+        );
+      } finally {
+        await closeServer(serverMissingAll);
+      }
+
+      // Write HTML templates but leave ssr/entry-server.js missing -> still 503
+      writeFileSync(join(emptyDist, "app.html"), SHELL_HTML);
+      writeFileSync(join(emptyDist, "index.html"), "<!doctype html><h1>Index</h1>");
+      const serverMissingBundle = ssrServerModule.createSsrServer({
+        distDir: emptyDist,
+        apiOrigin,
+      });
+      const baseMissingBundle = await startServer(serverMissingBundle);
+      try {
+        const res = await fetch(`${baseMissingBundle}/healthz`);
+        expect(res.status).toBe(503);
+        const body = (await res.json()) as { status: string; missing: string[] };
+        expect(body.missing).toEqual(["ssr/entry-server.js"]);
+      } finally {
+        await closeServer(serverMissingBundle);
+      }
+    } finally {
+      rmSync(emptyDist, { recursive: true, force: true });
+    }
+  });
+
+  it("F53: times out slow internal SSR API fetches and falls back to shell without hanging", async () => {
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const slowApi = http.createServer((_req, res) => {
+      const timer = setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(FAKE_LIBRARY));
+        }
+      }, 5_000);
+      timers.push(timer);
+    });
+    const slowApiOrigin = await startServer(slowApi);
+    const server = ssrServerModule.createSsrServer({
+      distDir,
+      apiOrigin: slowApiOrigin,
+      renderApp,
+      apiTimeoutMs: 120,
+    });
+    const baseUrl = await startServer(server);
+    try {
+      const started = Date.now();
+      const res = await fetch(`${baseUrl}/meet`, {
+        headers: { "X-DoneWhen-Owner-Token": "tok-ok" },
+      });
+      const elapsedMs = Date.now() - started;
+      expect(res.status).toBe(200);
+      expect(elapsedMs).toBeLessThan(2000);
+      const html = await res.text();
+      expect(html).not.toContain('<div id="root"></div>');
+      expect(html).toContain('"queries":[]');
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
+      await closeServer(server);
+      await closeServer(slowApi);
+    }
+  });
+
+  it("F79: sends X-Robots-Tag: noindex and injects canonical link on done-when-ssr.custd.dev while keeping done-when.custd.dev indexable", async () => {
+    const server = ssrServerModule.createSsrServer({
+      distDir,
+      apiOrigin,
+      renderApp,
+    });
+    const baseUrl = await startServer(server);
+    try {
+      // Non-canonical SSR host via X-Forwarded-Host on prerendered public route
+      const nonCanonicalHome = await fetch(`${baseUrl}/`, {
+        headers: { "X-Forwarded-Host": "done-when-ssr.custd.dev" },
+      });
+      expect(nonCanonicalHome.status).toBe(200);
+      expect(nonCanonicalHome.headers.get("x-robots-tag")).toBe("noindex");
+      const homeHtml = await nonCanonicalHome.text();
+      expect(homeHtml).toContain(
+        '<link rel="canonical" href="https://done-when.custd.dev/" />',
+      );
+
+      // Non-canonical SSR host on /examples/plan
+      const nonCanonicalExample = await fetch(`${baseUrl}/examples/plan`, {
+        headers: { "X-Forwarded-Host": "done-when-ssr.custd.dev" },
+      });
+      expect(nonCanonicalExample.status).toBe(200);
+      expect(nonCanonicalExample.headers.get("x-robots-tag")).toBe("noindex");
+      expect(await nonCanonicalExample.text()).toContain(
+        '<link rel="canonical" href="https://done-when.custd.dev/examples/plan" />',
+      );
+
+      // Non-canonical SSR host on dynamic share route (/c/tok-1 is normally indexable)
+      const nonCanonicalShare = await fetch(`${baseUrl}/c/tok-1`, {
+        headers: { "X-Forwarded-Host": "done-when-ssr.custd.dev" },
+      });
+      expect(nonCanonicalShare.status).toBe(200);
+      expect(nonCanonicalShare.headers.get("x-robots-tag")).toBe("noindex");
+      expect(await nonCanonicalShare.text()).toContain(
+        '<link rel="canonical" href="https://done-when.custd.dev/c/tok-1" />',
+      );
+
+      // Canonical host via X-Forwarded-Host keeps public pages indexable
+      const canonicalHome = await fetch(`${baseUrl}/`, {
+        headers: { "X-Forwarded-Host": "done-when.custd.dev" },
+      });
+      expect(canonicalHome.status).toBe(200);
+      expect(canonicalHome.headers.get("x-robots-tag")).toBeNull();
+    } finally {
+      await closeServer(server);
+    }
   });
 });

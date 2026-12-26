@@ -50,7 +50,7 @@ func (s *Store) loadPlanRow(ctx context.Context, itemID int64) (planRow, error) 
 	return p, nil
 }
 
-func (s *Store) readPlanDTO(ctx context.Context, itemID int64) (*PlanDTO, error) {
+func (s *Store) readPlanDTO(ctx context.Context, itemID int64, now time.Time) (*PlanDTO, error) {
 	p, err := s.loadPlanRow(ctx, itemID)
 	if err != nil {
 		return nil, err
@@ -61,10 +61,12 @@ func (s *Store) readPlanDTO(ctx context.Context, itemID int64) (*PlanDTO, error)
 	}
 	parts := make([]PlanPartDTO, 0, len(recs))
 	for _, r := range recs {
+		_, getErr := s.GetItemByUUID(ctx, r.ItemUUID, now)
 		parts = append(parts, PlanPartDTO{
 			ItemUUID:      r.ItemUUID,
 			Required:      r.Required,
 			Prerequisites: r.Prerequisites,
+			Missing:       getErr != nil,
 		})
 	}
 	return &PlanDTO{Name: p.Name, Revision: p.Revision, Deadline: formatTimePtr(p.Deadline), Parts: parts}, nil
@@ -344,7 +346,7 @@ func (s *Store) ComputeAndStorePlanForecast(ctx context.Context, access AccessCo
 	if p.Deadline != nil && p.Deadline.After(horizon) {
 		horizon = p.Deadline.UTC()
 	}
-	res, err := forecast.RunPlanForecast(forecast.PlanInput{
+	res, err := forecast.RunPlanForecastContext(ctx, forecast.PlanInput{
 		AsOf:        now.UTC(),
 		Horizon:     horizon,
 		Deadline:    p.Deadline,
@@ -384,9 +386,31 @@ func (s *Store) buildForecastPlanParts(
 	for _, rec := range records {
 		target, err := s.GetItemByUUID(ctx, rec.ItemUUID, now)
 		if err != nil {
+			var prob *ProblemError
+			if errors.As(err, &prob) && prob.Status == 404 {
+				// Expired or deleted plan part: report as missing instead of failing the whole plan with 404.
+				parts = append(parts, forecast.PlanPart{
+					UUID:          rec.ItemUUID,
+					Required:      rec.Required,
+					Prerequisites: rec.Prerequisites,
+				})
+				_, _ = fmt.Fprintf(h, "part=%s|req=%t|prereqs=%v|missing=expired|", rec.ItemUUID, rec.Required, rec.Prerequisites)
+				continue
+			}
 			return nil, nil, err
 		}
 		if err := s.verifyLinkedItemAccess(ctx, access, target, rec.LinkID); err != nil {
+			var prob *ProblemError
+			if errors.As(err, &prob) && prob.Status == 403 {
+				// Revoked/rotated link on a plan part: report as missing rather than breaking the whole plan.
+				parts = append(parts, forecast.PlanPart{
+					UUID:          rec.ItemUUID,
+					Required:      rec.Required,
+					Prerequisites: rec.Prerequisites,
+				})
+				_, _ = fmt.Fprintf(h, "part=%s|req=%t|prereqs=%v|missing=revoked|", rec.ItemUUID, rec.Required, rec.Prerequisites)
+				continue
+			}
 			return nil, nil, err
 		}
 		part, sig, err := s.resolvePlanPartInput(ctx, rec, target, now)
@@ -434,17 +458,16 @@ func (s *Store) resolveMeasurementPlanPart(ctx context.Context, part forecast.Pl
 	}
 
 	if run, err := s.GetLatestForecastRun(ctx, itemID); err == nil {
-		if run.Status == forecast.StatusCompleted {
-			doneAt := now.UTC()
-			if t, perr := parseTimeRFC3339(run.GeneratedAt); perr == nil && !t.After(now.UTC()) {
-				doneAt = t
-			}
-			part.CompletedAt = &doneAt
-			return part, "fcDone=" + run.ForecastRunUUID, nil
-		}
-		if dur, ok := durationRangeFromForecastRun(run, now); ok {
+		// Never treat an active/reopened project as completed solely from an older forecast run.
+		neverFrac := extractNeverFraction(run)
+		dur, hasDur := durationRangeFromForecastRun(run, now)
+		if hasDur {
 			part.DurationDays = &dur
-			return part, fmt.Sprintf("fc=%s:%.4f:%.4f:%.4f", run.ForecastRunUUID, dur.Min, dur.Mode, dur.Max), nil
+		}
+		part.NeverFraction = neverFrac
+		if hasDur || neverFrac >= 1.0 {
+			overdue := isForecastRunOverdue(run, now)
+			return part, fmt.Sprintf("fc=%s:%s:st=%s:nf=%.4f:od=%t", run.ForecastRunUUID, run.GeneratedAt, proj.Status, neverFrac, overdue), nil
 		}
 		return part, "fcEmpty=" + run.ForecastRunUUID, nil
 	}
@@ -458,47 +481,146 @@ func (s *Store) resolveMeasurementPlanPart(ctx context.Context, part forecast.Pl
 		ORDER BY estimated_at DESC, id DESC LIMIT 1
 	`, proj.ID).Scan(&estUUID, &lowDate, &highDate)
 	if err == nil {
-		minDays := max(0.0, lowDate.UTC().Sub(now.UTC()).Hours()/24)
-		maxDays := max(minDays, highDate.UTC().Sub(now.UTC()).Hours()/24)
-		part.DurationDays = &forecast.DurationRange{Min: minDays, Mode: (minDays + maxDays) / 2, Max: maxDays}
-		return part, fmt.Sprintf("est=%s:%.4f:%.4f", estUUID, minDays, maxDays), nil
+		dur := remainingDurationForUnfinishedWindow(lowDate, lowDate.Add(highDate.Sub(lowDate)/2), highDate, now)
+		part.DurationDays = &dur
+		overdue := !highDate.UTC().After(now.UTC())
+		return part, fmt.Sprintf("est=%s:%s:%s:od=%t", estUUID, lowDate.UTC().Format(time.RFC3339Nano), highDate.UTC().Format(time.RFC3339Nano), overdue), nil
 	}
 	return part, "none", nil
 }
 
-func durationRangeFromForecastRun(run ForecastRunDTO, now time.Time) (forecast.DurationRange, bool) {
-	p50Raw := run.Percentiles["p50"]
-	if p50Raw == "" {
-		return forecast.DurationRange{}, false
+// remainingDurationForUnfinishedWindow converts a predicted [low, mode, high] completion window
+// for an UNFINISHED part into remaining days from now. Overdue unfinished parts (high <= now)
+// are re-projected forward from now with positive remaining duration rather than clamped to 0.
+func remainingDurationForUnfinishedWindow(low, mode, high, now time.Time) forecast.DurationRange {
+	nowUTC := now.UTC()
+	lowUTC := low.UTC()
+	modeUTC := mode.UTC()
+	highUTC := high.UTC()
+	if highUTC.Before(lowUTC) {
+		highUTC = lowUTC
 	}
-	p50, err := parseTimeRFC3339(p50Raw)
-	if err != nil {
-		return forecast.DurationRange{}, false
+	if modeUTC.Before(lowUTC) {
+		modeUTC = lowUTC
 	}
-	low, high := p50, p50
+	if modeUTC.After(highUTC) {
+		modeUTC = highUTC
+	}
+
+	// Completely overdue unfinished part: re-forecast forward from now using at least its uncertainty span.
+	if !highUTC.After(nowUTC) {
+		origSpan := max(1.0, highUTC.Sub(lowUTC).Hours()/24)
+		overdueDays := max(0.0, nowUTC.Sub(highUTC).Hours()/24)
+		minDays := max(0.5, origSpan*0.25)
+		modeDays := max(minDays, max(1.0, origSpan))
+		maxDays := max(modeDays, origSpan*2.0+min(overdueDays, origSpan))
+		return forecast.DurationRange{Min: minDays, Mode: modeDays, Max: maxDays}
+	}
+
+	minDays := max(0.0, lowUTC.Sub(nowUTC).Hours()/24)
+	maxDays := max(minDays, highUTC.Sub(nowUTC).Hours()/24)
+	var modeDays float64
+	if modeUTC.After(nowUTC) {
+		modeDays = modeUTC.Sub(nowUTC).Hours() / 24
+	} else {
+		// Already past median while still unfinished: remaining time is skewed toward the remaining tail.
+		modeDays = maxDays * 0.5
+	}
+	modeDays = min(max(modeDays, minDays), maxDays)
+	if maxDays <= 0 {
+		return forecast.DurationRange{Min: 0.5, Mode: 1.0, Max: 2.0}
+	}
+	return forecast.DurationRange{Min: minDays, Mode: modeDays, Max: maxDays}
+}
+
+func extractNeverFraction(run ForecastRunDTO) float64 {
+	if len(run.Counter) > 0 {
+		var counter ForecastCounterDTO
+		if json.Unmarshal(run.Counter, &counter) == nil {
+			hist := counter.Detail.ArrivalHistogram
+			total := hist.NeverCount
+			for _, b := range hist.Bins {
+				total += b.Count
+			}
+			if total == 0 {
+				total = run.SampleCount
+			}
+			if total > 0 && hist.NeverCount > 0 {
+				return min(1.0, max(0.0, float64(hist.NeverCount)/float64(total)))
+			}
+		}
+	}
+	if run.Status == forecast.StatusStalled {
+		return 1.0
+	}
+	return 0
+}
+
+func isForecastRunOverdue(run ForecastRunDTO, now time.Time) bool {
 	if len(run.Counter) > 0 {
 		var counter ForecastCounterDTO
 		if json.Unmarshal(run.Counter, &counter) == nil && counter.CompletionInterval != nil {
-			low = counter.CompletionInterval.Lower.UTC()
-			high = counter.CompletionInterval.Upper.UTC()
+			return !counter.CompletionInterval.Upper.UTC().After(now.UTC())
 		}
 	}
-	if low.Equal(p50) {
-		if p10, err := parseTimeRFC3339(run.Percentiles["p10"]); err == nil {
-			low = p10
+	if p90, err := parseTimeRFC3339(run.Percentiles["p90"]); err == nil {
+		return !p90.After(now.UTC())
+	}
+	if p50, err := parseTimeRFC3339(run.Percentiles["p50"]); err == nil {
+		return !p50.After(now.UTC())
+	}
+	return false
+}
+
+func durationRangeFromForecastRun(run ForecastRunDTO, now time.Time) (forecast.DurationRange, bool) {
+	if p50Raw := run.Percentiles["p50"]; p50Raw != "" {
+		if p50, err := parseTimeRFC3339(p50Raw); err == nil {
+			low, high := p50, p50
+			if len(run.Counter) > 0 {
+				var counter ForecastCounterDTO
+				if json.Unmarshal(run.Counter, &counter) == nil && counter.CompletionInterval != nil {
+					low = counter.CompletionInterval.Lower.UTC()
+					high = counter.CompletionInterval.Upper.UTC()
+				}
+			}
+			if low.Equal(p50) {
+				if p10, err := parseTimeRFC3339(run.Percentiles["p10"]); err == nil {
+					low = p10
+				}
+			}
+			if high.Equal(p50) {
+				if p90, err := parseTimeRFC3339(run.Percentiles["p90"]); err == nil {
+					high = p90
+				} else if p95, err := parseTimeRFC3339(run.Percentiles["p95"]); err == nil {
+					high = p95
+				}
+			}
+			return remainingDurationForUnfinishedWindow(low, p50, high, now), true
 		}
 	}
-	if high.Equal(p50) {
-		if p90, err := parseTimeRFC3339(run.Percentiles["p90"]); err == nil {
-			high = p90
-		} else if p95, err := parseTimeRFC3339(run.Percentiles["p95"]); err == nil {
-			high = p95
+	// If p50 is missing (e.g. >50% never finish), extract finite range from arrival histogram bins if any exist.
+	if len(run.Counter) > 0 {
+		var counter ForecastCounterDTO
+		if json.Unmarshal(run.Counter, &counter) == nil {
+			bins := counter.Detail.ArrivalHistogram.Bins
+			var firstStart, lastEnd time.Time
+			totalFinite := 0
+			for _, b := range bins {
+				if b.Count > 0 {
+					if firstStart.IsZero() {
+						firstStart = b.Start.UTC()
+					}
+					lastEnd = b.End.UTC()
+					totalFinite += b.Count
+				}
+			}
+			if totalFinite > 0 && !firstStart.IsZero() && !lastEnd.IsZero() {
+				mid := firstStart.Add(lastEnd.Sub(firstStart) / 2)
+				return remainingDurationForUnfinishedWindow(firstStart, mid, lastEnd, now), true
+			}
 		}
 	}
-	minDays := max(0.0, low.Sub(now.UTC()).Hours()/24)
-	modeDays := max(minDays, p50.Sub(now.UTC()).Hours()/24)
-	maxDays := max(modeDays, high.Sub(now.UTC()).Hours()/24)
-	return forecast.DurationRange{Min: minDays, Mode: modeDays, Max: maxDays}, true
+	return forecast.DurationRange{}, false
 }
 
 func (s *Store) resolveSubPlanPart(ctx context.Context, part forecast.PlanPart, itemID int64, now time.Time) (forecast.PlanPart, string, error) {
@@ -511,7 +633,16 @@ func (s *Store) resolveSubPlanPart(ctx context.Context, part forecast.PlanPart, 
 		return part, "subplan=none", nil
 	}
 	var dto PlanForecastDTO
-	if json.Unmarshal(raw, &dto) != nil || dto.Median == "" {
+	if json.Unmarshal(raw, &dto) != nil {
+		return part, "subplan=empty", nil
+	}
+	if dto.HorizonMissFraction != nil {
+		part.NeverFraction = min(1.0, max(0.0, *dto.HorizonMissFraction))
+	}
+	if dto.Median == "" {
+		if part.NeverFraction >= 1.0 {
+			return part, fmt.Sprintf("subplan=%d:nf=1", dto.Revision), nil
+		}
 		return part, "subplan=empty", nil
 	}
 	p50, err := parseTimeRFC3339(dto.Median)
@@ -525,11 +656,10 @@ func (s *Store) resolveSubPlanPart(ctx context.Context, part forecast.PlanPart, 
 	if u, err := parseTimeRFC3339(dto.Upper); err == nil {
 		high = u
 	}
-	minDays := max(0.0, low.Sub(now.UTC()).Hours()/24)
-	modeDays := max(minDays, p50.Sub(now.UTC()).Hours()/24)
-	maxDays := max(modeDays, high.Sub(now.UTC()).Hours()/24)
-	part.DurationDays = &forecast.DurationRange{Min: minDays, Mode: modeDays, Max: maxDays}
-	return part, fmt.Sprintf("subplan=%d:%.4f:%.4f:%.4f", dto.Revision, minDays, modeDays, maxDays), nil
+	dur := remainingDurationForUnfinishedWindow(low, p50, high, now)
+	part.DurationDays = &dur
+	overdue := !high.After(now.UTC())
+	return part, fmt.Sprintf("subplan=%d:%s:%s:%s:nf=%.4f:od=%t", dto.Revision, dto.Lower, dto.Median, dto.Upper, part.NeverFraction, overdue), nil
 }
 
 func buildPlanForecastDTO(revision int64, res forecast.PlanForecastResult, prevMedian string) PlanForecastDTO {

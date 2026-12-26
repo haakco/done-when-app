@@ -27,6 +27,7 @@ const counter: Counter = {
   measurementsTruncated: false,
   startValue: 10,
   latestValue: 30,
+  progressPercent: null,
   forecast: null,
   method: "bayesian_linear_regression",
   runSimilar: true,

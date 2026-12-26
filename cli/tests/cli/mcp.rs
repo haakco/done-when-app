@@ -119,3 +119,36 @@ fn malformed_date_returns_clean_error_without_panicking() {
     assert_eq!(replies[0]["error"]["code"], -32602);
     assert_eq!(replies[1]["result"]["isError"], true);
 }
+
+#[test]
+fn f93_mcp_survives_invalid_utf8_line_and_keeps_serving() {
+    let api = FakeApi::start();
+    let dir = temp_config_dir();
+    let ctx = done_when::context::Context::new(&api.base_url, dir.to_path_buf());
+
+    let mut raw_input: Vec<u8> = Vec::new();
+    raw_input.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+    raw_input.push(b'\n');
+    // Invalid UTF-8 byte sequence followed by newline.
+    raw_input.extend_from_slice(&[0xff, 0xfe, 0x80, b'\n']);
+    // Subsequent valid JSON-RPC request must still be answered!
+    raw_input.extend_from_slice(br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#);
+    raw_input.push(b'\n');
+
+    let mut out = Vec::new();
+    done_when::mcp::serve(&ctx, &mut Cursor::new(raw_input), &mut out)
+        .expect("MCP server must not crash on invalid UTF-8");
+
+    let replies: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 3, "expected 3 replies: {replies:?}");
+    assert_eq!(replies[0]["id"], 1);
+    assert_eq!(replies[0]["result"], json!({}));
+    assert_eq!(replies[1]["id"], Value::Null);
+    assert_eq!(replies[1]["error"]["code"], -32700);
+    assert_eq!(replies[2]["id"], 2);
+    assert_eq!(replies[2]["result"], json!({}));
+}

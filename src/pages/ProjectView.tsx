@@ -8,7 +8,7 @@ import { Field } from "../components/Field";
 import { ReadOnlyNotice, WriteError } from "../components/ItemStates";
 import { LiveLine } from "../components/LiveLine";
 import { StaleEstimateNudge } from "../components/Moments";
-import { KeepInMyItems, LinksAndExpiry } from "../components/OwnerSettings";
+import { DeleteItemSection, KeepInMyItems, LinksAndExpiry } from "../components/OwnerSettings";
 import { ItemHeader } from "../components/ItemHeader";
 import { StatusBadge } from "../components/StatusBadge";
 import type { DoneWhenData, EstimateDraft, ItemAccess, Project, ProjectEstimate } from "../data";
@@ -243,6 +243,7 @@ function ProjectOwnerTools({ data, access, project }: { data: DoneWhenData; acce
         <div className="more__body">
           <KeepInMyItems data={data} access={access} kind="project" meta={project} />
           <LinksAndExpiry data={data} access={access} kind="project" meta={project} />
+          <DeleteItemSection data={data} access={access} kind="project" itemUuid={project.itemUuid} itemName={project.name} />
         </div>
       </details>
     </section>

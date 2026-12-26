@@ -160,7 +160,14 @@ Share links give viewers read-only access. Keep owner links and sign-in credenti
 
 ## Deployment (`scripts/deploy.sh`)
 
-Deploy both the Go backend server (Custd Hosting) and the web app (`./dist`) in one step and read back both live versions:
+Production runs two Custd Hosting apps bound to `haakco/done-when-app` (`main`):
+
+- **`done-when-ssr`** (Node 26) — serves all web pages, SSR routes, and `/assets/*`
+- **`done-when`** (Go 1.27) — serves `/api/v1/*` and proxies all non-API routes to `done-when-ssr`
+
+Pushing to `main` automatically queues push deploys for **both** apps via Custd's GitHub webhook (`app-delivery`), in arbitrary order.
+
+Use `scripts/deploy.sh` as the deterministic ordered deploy and convergence verifier. It refuses to run on a dirty working tree or when `HEAD` does not match `origin/main`, deploys `done-when-ssr` first and waits until `state == "ready"`, `running == true`, and `sourceCommitSha == origin/main`, then deploys `done-when` and verifies the same convergence (exiting non-zero on `failed` or timeout), and prints both live apps' verified `appliedRevision` and `sourceCommitSha`:
 
 ```sh
 ./scripts/deploy.sh --dry-run
@@ -168,10 +175,11 @@ Deploy both the Go backend server (Custd Hosting) and the web app (`./dist`) in 
 ```
 
 Options:
-- `--dry-run` — print the exact commands without building or deploying
+- `--dry-run` — print the exact commands without deploying
 - `--profile <name>` — `custdctl` profile override (or set `CUSTD_PROFILE`)
 - `--custdctl <path>` — path to `custdctl` binary (default: `custdctl` on `PATH`)
-- `--app`, `--company`, `--environment` — override `done-when` / `done-when` / `prod`
+- `--ssr-app`, `--app`, `--company`, `--environment` — override `done-when-ssr` / `done-when` / `done-when` / `prod`
+- `--wait-seconds <n>` — max seconds to wait per app for convergence (default: `300`)
 
 ### Verify hosted sign-in after deployment
 

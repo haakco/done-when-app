@@ -77,6 +77,56 @@ describe("Done When data over the Custd SDK", () => {
     expect((await counterRead(items, created.ownerToken)).status).toBe("active");
   });
 
+  it("F57: preserves explicit startValue and startedAt when initial history is provided", async () => {
+    const { data, items } = setUp();
+    const history = [20, 30, 40].map((value, day) => ({
+      measuredAt: `2026-11-0${day + 2}T00:00:00Z`,
+      value,
+    }));
+    const created = await data.createCounter(
+      {
+        ...DRAFT,
+        startValue: 5,
+        startedAt: "2026-11-01T00:00:00Z",
+        history,
+      },
+      FORECAST,
+    );
+    const counter = await counterRead(items, created.ownerToken);
+    expect(counter.measurements.map((m) => [m.measuredAt, m.value])).toEqual([
+      ["2026-11-01T00:00:00Z", 5],
+      ["2026-11-02T00:00:00Z", 20],
+      ["2026-11-03T00:00:00Z", 30],
+      ["2026-11-04T00:00:00Z", 40],
+    ]);
+    expect(counter.startValue).toBe(5);
+    expect(counter.latestValue).toBe(40);
+  });
+
+  it("F61 & F69: deletes a single measurement and deletes an item with local cleanup", async () => {
+    window.localStorage.clear();
+    const { data, items } = setUp();
+    const history = [10, 20, 30].map((value, day) => ({
+      measuredAt: `2026-11-0${day + 1}T00:00:00Z`,
+      value,
+    }));
+    const created = await data.createCounter({ ...DRAFT, history }, FORECAST);
+    const listed = await data.listMeasurements(created.ownerToken);
+    expect(listed.rows).toHaveLength(3);
+    const middleUuid = listed.rows[1]?.observationUuid;
+    if (!middleUuid) throw new Error("expected observationUuid");
+
+    await data.deleteMeasurement(created.ownerToken, middleUuid, FORECAST, 2);
+    const afterDelete = await data.listMeasurements(created.ownerToken);
+    expect(afterDelete.rows).toHaveLength(2);
+    expect(afterDelete.rows.map((r) => r.value)).toEqual([10, 30]);
+
+    expect(recentItems().some((entry) => entry.itemUuid === created.itemUuid)).toBe(true);
+    await data.deleteItem(created.ownerToken, created.itemUuid);
+    expect(recentItems().some((entry) => entry.itemUuid === created.itemUuid)).toBe(false);
+    await expect(items.readItem(created.ownerToken)).rejects.toThrow();
+  });
+
   it("reports the batches that landed when a later batch is refused", async () => {
     const { data } = setUp({ maxMeasurements: 1500 });
     const created = await data.createCounter(DRAFT, FORECAST);
@@ -84,7 +134,7 @@ describe("Done When data over the Custd SDK", () => {
     const added = await data.addMeasurements(created.ownerToken, rows, FORECAST, 2001);
     expect(added.accepted).toBe(1000);
     expect(explainError(added.failure)).toMatch(/counter is full/);
-    expect((await data.createCounter({ ...DRAFT, history: rows }, FORECAST)).rejected).toBe(1000);
+    expect((await data.createCounter({ ...DRAFT, history: rows }, FORECAST)).rejected).toBe(1001);
   });
 
   it("imports dated estimates in order and reads a dashboard for its download", async () => {

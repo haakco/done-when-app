@@ -12,13 +12,20 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/haakco/done-when-app/server/internal/forecast"
 	"github.com/haakco/done-when-app/server/internal/modelcalc"
 )
+
+var groupedNumberPattern = regexp.MustCompile(`^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$`)
 
 const (
 	defaultModelCalcGlobalMax = 4
@@ -35,7 +42,9 @@ type Service struct {
 	now              func() time.Time
 	limiter          *modelCalcLimiter
 	modelCalcTimeout time.Duration
+	alertMu          sync.RWMutex
 	alertDispatcher  AlertDispatcher
+	alertWorker      *alertWorker
 	logger           *slog.Logger
 }
 
@@ -44,7 +53,7 @@ func NewService(store *Store, forecaster Forecaster, modelCalc ModelCalculator, 
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	return &Service{
+	svc := &Service{
 		store:            store,
 		forecaster:       forecaster,
 		modelCalc:        modelCalc,
@@ -53,6 +62,8 @@ func NewService(store *Store, forecaster Forecaster, modelCalc ModelCalculator, 
 		modelCalcTimeout: defaultModelCalcTimeout,
 		logger:           slog.Default(),
 	}
+	svc.alertWorker = newAlertWorker(svc)
+	return svc
 }
 
 // SetModelCalcLimits configures the global and per-link/item concurrency caps and per-request timeout.
@@ -65,7 +76,32 @@ func (s *Service) SetModelCalcLimits(globalMax, perKeyMax int, timeout time.Dura
 
 // SetAlertDispatcher configures the transport dispatcher used for alert deliveries.
 func (s *Service) SetAlertDispatcher(d AlertDispatcher) {
+	s.alertMu.Lock()
 	s.alertDispatcher = d
+	s.alertMu.Unlock()
+}
+
+func (s *Service) getAlertDispatcher() AlertDispatcher {
+	s.alertMu.RLock()
+	d := s.alertDispatcher
+	s.alertMu.RUnlock()
+	return d
+}
+
+// DrainAlerts waits until all currently queued asynchronous alert deliveries finish or ctx expires.
+func (s *Service) DrainAlerts(ctx context.Context) error {
+	if s.alertWorker == nil {
+		return nil
+	}
+	return s.alertWorker.drain(ctx)
+}
+
+// CloseAlertWorker drains remaining alert deliveries and stops background worker goroutines.
+func (s *Service) CloseAlertWorker(ctx context.Context) error {
+	if s.alertWorker == nil {
+		return nil
+	}
+	return s.alertWorker.close(ctx)
 }
 
 // SetLogger configures the structured logger used for operational alert/service diagnostics.
@@ -277,7 +313,7 @@ func (s *Service) populateKindRead(ctx context.Context, rec ItemRecord, dto *Ite
 		}
 		dto.LinkCollection = &LinkCollectionDTO{Name: derefString(rec.Name), Entries: entries}
 	case KindPlan:
-		plan, err := s.store.readPlanDTO(ctx, rec.ID)
+		plan, err := s.store.readPlanDTO(ctx, rec.ID, now)
 		if err != nil {
 			return err
 		}
@@ -379,6 +415,54 @@ func (s *Service) recomputeLatestForecastIfPresent(ctx context.Context, access A
 	}
 }
 
+// DeleteItem deletes an item of any kind.
+func (s *Service) DeleteItem(ctx context.Context, access AccessContext) error {
+	return s.store.DeleteItem(ctx, access.ItemID)
+}
+
+// DeleteMeasurement removes a measurement observation and refreshes or invalidates the latest forecast.
+func (s *Service) DeleteMeasurement(ctx context.Context, access AccessContext, obsUUID string) error {
+	now := s.Now()
+	if err := s.store.DeleteMeasurement(ctx, access.ItemID, obsUUID, now); err != nil {
+		return err
+	}
+	if s.forecaster != nil {
+		s.recomputeLatestForecastIfPresent(ctx, access)
+	} else {
+		_ = s.store.DeleteCurrentRunForecasts(ctx, access.ItemID)
+	}
+	return nil
+}
+
+// CompleteProject marks a measurement project completed and evaluates target_reached alerts.
+func (s *Service) CompleteProject(ctx context.Context, access AccessContext, completedAt time.Time) (ItemReadDTO, error) {
+	now := s.Now()
+	if err := s.store.SetProjectStatus(ctx, access.ItemID, "completed", &completedAt, now); err != nil {
+		return ItemReadDTO{}, err
+	}
+	s.evaluateAndDispatchAlerts(ctx, access.ItemID, AlertEvent{TargetReached: true}, now)
+	read, _, err := s.ReadItem(ctx, access)
+	return read, err
+}
+
+// CancelProject marks a measurement project canceled.
+func (s *Service) CancelProject(ctx context.Context, access AccessContext) (ItemReadDTO, error) {
+	if err := s.store.SetProjectStatus(ctx, access.ItemID, "canceled", nil, s.Now()); err != nil {
+		return ItemReadDTO{}, err
+	}
+	read, _, err := s.ReadItem(ctx, access)
+	return read, err
+}
+
+// ReopenProject reopens a measurement project and resets target_reached alert trigger state.
+func (s *Service) ReopenProject(ctx context.Context, access AccessContext) (ItemReadDTO, error) {
+	if err := s.store.SetProjectStatus(ctx, access.ItemID, "active", nil, s.Now()); err != nil {
+		return ItemReadDTO{}, err
+	}
+	read, _, err := s.ReadItem(ctx, access)
+	return read, err
+}
+
 // CreateEstimate stores a delivery estimate and resets any estimate_stale alert rules.
 func (s *Service) CreateEstimate(ctx context.Context, access AccessContext, req CreateEstimateRequest) (ProjectEstimateDTO, error) {
 	now := s.Now()
@@ -402,7 +486,14 @@ func (s *Service) UpdatePlan(ctx context.Context, access AccessContext, req Plan
 
 // PlanForecast computes (or returns cached) real Monte Carlo forecast for a plan.
 func (s *Service) PlanForecast(ctx context.Context, access AccessContext) (PlanForecastDTO, error) {
-	return s.store.ComputeAndStorePlanForecast(ctx, access, s.Now())
+	release, err := s.acquireModelCalcSlot(access)
+	if err != nil {
+		return PlanForecastDTO{}, err
+	}
+	defer release()
+	calcCtx, cancel := context.WithTimeout(ctx, s.modelCalcTimeout)
+	defer cancel()
+	return s.store.ComputeAndStorePlanForecast(calcCtx, access, s.Now())
 }
 
 // AddCollectionEntry resolves the pasted token and appends it to a link_collection item.
@@ -437,10 +528,18 @@ func (s *Service) AddMeasurements(ctx context.Context, access AccessContext, row
 	return resp, nil
 }
 
-// AddMeasurementsCSV parses a simple two-column CSV (observedAt,value) and inserts rows.
+// AddMeasurementsCSV parses a two-column CSV (observedAt,value), supports formatted numbers
+// like "1,200", inserts valid rows, and explicitly reports every rejected row with its index and reason.
 func (s *Service) AddMeasurementsCSV(ctx context.Context, access AccessContext, rawCSV string) (MeasurementBulkResponseDTO, error) {
 	reader := csv.NewReader(strings.NewReader(rawCSV))
-	var rows []MeasurementRowRequest
+	reader.FieldsPerRecord = -1
+
+	var validRows []MeasurementRowRequest
+	var validIndices []int
+	var rejectedResults []MeasurementResultDTO
+	dataIdx := 0
+	sawAnyRow := false
+
 	for {
 		rec, err := reader.Read()
 		if err == io.EOF {
@@ -449,29 +548,163 @@ func (s *Service) AddMeasurementsCSV(ctx context.Context, access AccessContext, 
 		if err != nil {
 			return MeasurementBulkResponseDTO{}, newProblem(400, CodeInvalid, "Invalid CSV", err.Error())
 		}
+		if isEmptyCSVRecord(rec) {
+			continue
+		}
+		if !sawAnyRow {
+			sawAnyRow = true
+			if isCSVHeaderRow(rec) {
+				continue
+			}
+		}
+		rowIdx := dataIdx
+		dataIdx++
 		if len(rec) < 2 {
+			rejectedResults = append(rejectedResults, MeasurementResultDTO{
+				RowIndex: rowIdx,
+				Success:  false,
+				Status:   400,
+				Title:    "Invalid CSV row",
+				Detail:   fmt.Sprintf("row %d: expected at least 2 columns (observedAt,value)", rowIdx),
+			})
 			continue
 		}
-		val, err := strconv.ParseFloat(strings.TrimSpace(rec[1]), 64)
-		if err != nil {
+		rawDate := strings.TrimSpace(rec[0])
+		rawVal := strings.TrimSpace(rec[1])
+		obsAt, dateErr := parseTimeRFC3339(rawDate)
+		if dateErr != nil {
+			rejectedResults = append(rejectedResults, MeasurementResultDTO{
+				RowIndex: rowIdx,
+				Success:  false,
+				Status:   400,
+				Title:    "Invalid observedAt",
+				Detail:   fmt.Sprintf("row %d: %s", rowIdx, dateErr.Error()),
+			})
 			continue
 		}
-		rows = append(rows, MeasurementRowRequest{ObservedAt: strings.TrimSpace(rec[0]), Value: val})
+		if err := validateMeasurementTime(obsAt, "observedAt"); err != nil {
+			rejectedResults = append(rejectedResults, MeasurementResultDTO{
+				RowIndex: rowIdx,
+				Success:  false,
+				Status:   400,
+				Title:    "Invalid observedAt",
+				Detail:   fmt.Sprintf("row %d: %s", rowIdx, err.Error()),
+			})
+			continue
+		}
+		val, valErr := parseCSVNumber(rawVal)
+		if valErr != nil {
+			rejectedResults = append(rejectedResults, MeasurementResultDTO{
+				RowIndex: rowIdx,
+				Success:  false,
+				Status:   400,
+				Title:    "Invalid value",
+				Detail:   fmt.Sprintf("row %d: could not parse number %q", rowIdx, rawVal),
+			})
+			continue
+		}
+		if err := validateMeasurementNumber(val, "value"); err != nil {
+			rejectedResults = append(rejectedResults, MeasurementResultDTO{
+				RowIndex: rowIdx,
+				Success:  false,
+				Status:   400,
+				Title:    "Invalid value",
+				Detail:   fmt.Sprintf("row %d: %s", rowIdx, err.Error()),
+			})
+			continue
+		}
+		validRows = append(validRows, MeasurementRowRequest{ObservedAt: rawDate, Value: val})
+		validIndices = append(validIndices, rowIdx)
 	}
-	return s.AddMeasurements(ctx, access, rows)
+
+	if len(validRows)+len(rejectedResults) > MaxMeasurementsPerBatch {
+		return MeasurementBulkResponseDTO{}, newProblem(400, CodeMeasurementLimit, "Too many measurements", "At most 1000 rows per request.")
+	}
+
+	out := MeasurementBulkResponseDTO{
+		ImportID: uuid.NewString(),
+		Rejected: len(rejectedResults),
+		Results:  make([]MeasurementResultDTO, 0, len(validRows)+len(rejectedResults)),
+	}
+	if len(validRows) > 0 {
+		added, err := s.AddMeasurements(ctx, access, validRows)
+		if err != nil {
+			return MeasurementBulkResponseDTO{}, err
+		}
+		out.ImportID = added.ImportID
+		out.Accepted = added.Accepted
+		out.Rejected += added.Rejected
+		out.CompletedTargetUUID = added.CompletedTargetUUID
+		for i, r := range added.Results {
+			if i < len(validIndices) {
+				r.RowIndex = validIndices[i]
+			}
+			out.Results = append(out.Results, r)
+		}
+	}
+	out.Results = append(out.Results, rejectedResults...)
+	sort.Slice(out.Results, func(i, j int) bool {
+		return out.Results[i].RowIndex < out.Results[j].RowIndex
+	})
+	return out, nil
 }
 
-// RunForecast invokes the configured Forecaster, stores the result, and evaluates alert rules.
+func isEmptyCSVRecord(rec []string) bool {
+	for _, field := range rec {
+		if strings.TrimSpace(field) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func isCSVHeaderRow(rec []string) bool {
+	if len(rec) < 2 {
+		return false
+	}
+	c0 := strings.TrimSpace(rec[0])
+	c1 := strings.TrimSpace(rec[1])
+	if _, err := parseTimeRFC3339(c0); err == nil {
+		return false
+	}
+	if _, err := parseCSVNumber(c1); err == nil {
+		return false
+	}
+	// Treat first row as header when both columns contain letters (e.g. "observedAt,value" or "date,count").
+	return strings.ContainsAny(c0, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") &&
+		strings.ContainsAny(c1, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+}
+
+func parseCSVNumber(raw string) (float64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if v, err := strconv.ParseFloat(trimmed, 64); err == nil {
+		return v, nil
+	}
+	if groupedNumberPattern.MatchString(trimmed) {
+		return strconv.ParseFloat(strings.ReplaceAll(trimmed, ",", ""), 64)
+	}
+	return 0, fmt.Errorf("invalid number %q", raw)
+}
+
+// RunForecast invokes the configured Forecaster under the shared concurrency limiter, stores the result, and evaluates alert rules.
 func (s *Service) RunForecast(ctx context.Context, access AccessContext, req RunForecastRequest) (ForecastRunDTO, error) {
 	if s.forecaster == nil {
 		return ForecastRunDTO{}, newProblem(503, "forecast_unavailable", "Forecaster unavailable", "No forecaster is configured.")
 	}
-	now := s.Now()
-	in, projID, err := s.store.LoadForecastInput(ctx, access.ItemID, req, now)
+	release, err := s.acquireModelCalcSlot(access)
 	if err != nil {
 		return ForecastRunDTO{}, err
 	}
-	run, err := s.forecaster.RunForecast(ctx, in)
+	now := s.Now()
+	in, projID, err := s.store.LoadForecastInput(ctx, access.ItemID, req, now)
+	if err != nil {
+		release()
+		return ForecastRunDTO{}, err
+	}
+	calcCtx, cancel := context.WithTimeout(ctx, s.modelCalcTimeout)
+	run, err := s.forecaster.RunForecast(calcCtx, in)
+	cancel()
+	release()
 	if err != nil {
 		return ForecastRunDTO{}, translateForecastErr(err)
 	}
@@ -503,7 +736,8 @@ func (s *Service) evaluateForecastAlerts(ctx context.Context, itemID int64, run 
 	s.evaluateAndDispatchAlerts(ctx, itemID, ev, now)
 }
 
-// CopyModel copies a model version into a brand-new uncertainty_model item.
+// CopyModel copies a model version into a brand-new uncertainty_model item,
+// preserving live link-based bindings and reporting any bindings that require relinking.
 func (s *Service) CopyModel(ctx context.Context, access AccessContext, req ModelCopyRequest) (ItemCreatedDTO, error) {
 	src, err := s.store.loadModelRow(ctx, access.ItemID)
 	if err != nil {
@@ -515,19 +749,21 @@ func (s *Service) CopyModel(ctx context.Context, access AccessContext, req Model
 	}
 	var quantities json.RawMessage
 	var note string
+	var srcVersionID int64
 	if verNum > 0 {
-		ver, err := s.store.loadModelVersion(ctx, src.ID, verNum)
+		ver, vid, err := s.store.loadModelVersionWithID(ctx, src.ID, verNum)
 		if err != nil {
 			return ItemCreatedDTO{}, err
 		}
 		quantities = ver.Quantities
 		note = ver.Note
+		srcVersionID = vid
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		name = "Copy of " + src.Name
 	}
-	return s.CreateItem(ctx, CreateItemRequest{
+	created, err := s.CreateItem(ctx, CreateItemRequest{
 		Kind: KindUncertaintyModel,
 		UncertaintyModel: &CreateModelRequest{
 			Name:        name,
@@ -536,6 +772,21 @@ func (s *Service) CopyModel(ctx context.Context, access AccessContext, req Model
 			Note:        note,
 		},
 	}, access.Account)
+	if err != nil {
+		return ItemCreatedDTO{}, err
+	}
+	if srcVersionID > 0 {
+		now := s.Now()
+		dstItem, err := s.store.GetItemByUUID(ctx, created.Item.Item.ItemUUID, now)
+		if err == nil {
+			relink, err := s.store.copyModelBindingLinks(ctx, srcVersionID, dstItem.ID, access.Account, now)
+			if err != nil {
+				return ItemCreatedDTO{}, err
+			}
+			created.RelinkRequired = relink
+		}
+	}
+	return created, nil
 }
 
 // RunModel runs the uncertainty model calculator, persists the run, and evaluates model alert rules.
@@ -547,16 +798,17 @@ func (s *Service) RunModel(ctx context.Context, access AccessContext, req ModelR
 	if err != nil {
 		return ModelRunDTO{}, err
 	}
-	defer release()
 
 	now := s.Now()
 	in, modelID, err := s.store.LoadModelCalcInput(ctx, access, req.VersionNumber, req.Seed, req.SampleCount, nil, nil, req.SensitivityOutput, req.Decision, now)
 	if err != nil {
+		release()
 		return ModelRunDTO{}, err
 	}
 	calcCtx, cancel := context.WithTimeout(ctx, s.modelCalcTimeout)
-	defer cancel()
 	out, err := s.modelCalc.RunModel(calcCtx, in)
+	cancel()
+	release()
 	if err != nil {
 		return ModelRunDTO{}, translateModelCalcErr(err)
 	}
@@ -647,7 +899,8 @@ func (s *Service) GetAlertSettings(ctx context.Context, access AccessContext) (A
 	if access.Account != nil {
 		principalID = access.Account.PrincipalID
 	}
-	available := s.alertDispatcher != nil && (s.alertDispatcher.ChannelEnabled(AlertChannelWebhook) || s.alertDispatcher.ChannelEnabled(AlertChannelEmail))
+	d := s.getAlertDispatcher()
+	available := d != nil && (d.ChannelEnabled(AlertChannelWebhook) || d.ChannelEnabled(AlertChannelEmail))
 	return s.store.GetAlertSettings(ctx, access.ItemID, principalID, available)
 }
 
@@ -657,7 +910,8 @@ func (s *Service) AddAlertWebhook(ctx context.Context, access AccessContext, kin
 	if kind == AlertDestSlack {
 		channel = AlertChannelSlack
 	}
-	if s.alertDispatcher != nil && !s.alertDispatcher.ChannelEnabled(channel) {
+	d := s.getAlertDispatcher()
+	if d != nil && !d.ChannelEnabled(channel) {
 		return AlertWebhookCreatedDTO{}, newProblem(http.StatusServiceUnavailable, CodeAlertChannelUnavail, "Alert channel unavailable", fmt.Sprintf("%s alert delivery is not configured on this server.", channel))
 	}
 	return s.store.AddAlertWebhook(ctx, access.ItemID, kind, endpoint, s.Now())
@@ -668,7 +922,8 @@ func (s *Service) SubscribeAlertEmail(ctx context.Context, access AccessContext)
 	if access.Account == nil || access.Account.PrincipalID == "" {
 		return AlertSubscriptionDTO{}, newProblem(401, CodeSignInRequired, "Sign in required", "Sign in to subscribe to email alerts.")
 	}
-	if s.alertDispatcher == nil || !s.alertDispatcher.ChannelEnabled(AlertChannelEmail) {
+	d := s.getAlertDispatcher()
+	if d == nil || !d.ChannelEnabled(AlertChannelEmail) {
 		return AlertSubscriptionDTO{}, newProblem(http.StatusServiceUnavailable, CodeAlertChannelUnavail, "Email alerts unavailable", "Email alert delivery is not configured on this server.")
 	}
 	return s.store.UpsertAlertSubscription(ctx, access.ItemID, *access.Account, s.Now())
@@ -684,6 +939,7 @@ func (s *Service) EvaluateStaleEstimateAlerts(ctx context.Context, now time.Time
 		return 0, err
 	}
 	triggered := 0
+	var sweepWG sync.WaitGroup
 	for _, c := range candidates {
 		age := c.AgeDays
 		jobs, err := s.store.EvaluateAlerts(ctx, c.ItemID, AlertEvent{EstimateAgeDays: &age}, now.UTC())
@@ -692,8 +948,11 @@ func (s *Service) EvaluateStaleEstimateAlerts(ctx context.Context, now time.Time
 			continue
 		}
 		triggered += len(jobs)
-		s.dispatchAlertJobs(ctx, jobs, now.UTC())
+		if len(jobs) > 0 && s.getAlertDispatcher() != nil {
+			s.alertWorker.enqueue(jobs, now.UTC(), &sweepWG)
+		}
 	}
+	sweepWG.Wait()
 	return triggered, nil
 }
 
@@ -703,32 +962,10 @@ func (s *Service) evaluateAndDispatchAlerts(ctx context.Context, itemID int64, e
 		s.logger.Error("evaluate_alerts_failed", "item_id", itemID, "err", err)
 		return
 	}
-	s.dispatchAlertJobs(ctx, jobs, now)
-}
-
-func (s *Service) dispatchAlertJobs(ctx context.Context, jobs []AlertDeliveryJob, now time.Time) {
-	if len(jobs) == 0 || s.alertDispatcher == nil {
+	if len(jobs) == 0 || s.getAlertDispatcher() == nil {
 		return
 	}
-	for _, job := range jobs {
-		res := s.alertDispatcher.Dispatch(ctx, job)
-		outcome := AlertOutcomeSent
-		if res.Err != nil {
-			outcome = AlertOutcomeFailed
-			s.logger.Error("alert_delivery_failed",
-				"delivery_uuid", job.DeliveryUUID,
-				"item_uuid", job.ItemUUID,
-				"rule_type", job.RuleType,
-				"channel", job.Channel,
-				"status_code", res.StatusCode,
-				"error_class", res.ErrorClass,
-				"err", res.Err,
-			)
-		}
-		if err := s.store.UpdateAlertDeliveryOutcome(ctx, job.DeliveryUUID, outcome, res.StatusCode, res.ErrorClass, now); err != nil {
-			s.logger.Error("alert_delivery_status_update_failed", "delivery_uuid", job.DeliveryUUID, "err", err)
-		}
-	}
+	s.alertWorker.enqueue(jobs, now, nil)
 }
 
 // ExpireIdle deletes expired items and returns the count removed.
@@ -778,6 +1015,8 @@ func translateForecastErr(err error) error {
 		errors.Is(err, forecast.ErrInvalidDirection) ||
 		errors.Is(err, forecast.ErrInvalidSimulations) ||
 		errors.Is(err, forecast.ErrNonFiniteValue) ||
+		errors.Is(err, forecast.ErrValueOutOfRange) ||
+		errors.Is(err, forecast.ErrInvalidDateRange) ||
 		errors.Is(err, forecast.ErrInvalidPlanInput) ||
 		errors.Is(err, forecast.ErrEmptyPartUUID) ||
 		errors.Is(err, forecast.ErrDuplicatePart) ||

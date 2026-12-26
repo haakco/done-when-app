@@ -245,6 +245,7 @@ export interface DesktopSyncReport {
 
 export interface DesktopBridge {
   getDesktopSession(): Promise<DesktopSessionInfo>;
+  readonly setDesktopHost?: (host: string) => Promise<DesktopSessionInfo>;
   desktopSignIn(): Promise<DesktopSessionInfo>;
   desktopSignOut(): Promise<DesktopSessionInfo>;
   desktopApiRequest(request: DesktopApiRequest): Promise<DesktopApiResponse>;
@@ -280,9 +281,42 @@ export interface DesktopBridge {
 }
 
 export interface DesktopBridgeWithLocalSync extends DesktopBridge {
+  setDesktopHost(host: string): Promise<DesktopSessionInfo>;
   getLocalLibrary(): Promise<DesktopLocalLibrary>;
   getLocalRun(runId: string): Promise<DesktopLocalRunSnapshot | null>;
   syncLocalNow(runId?: string): Promise<DesktopSyncReport>;
+}
+
+/** Normalizes Tauri string rejections and unknown throwables into real Error instances in one place (F92). */
+export function normalizeDesktopError(
+  err: unknown,
+  fallback = "Desktop operation failed.",
+): Error {
+  if (err instanceof Error) return err;
+  if (typeof err === "string") {
+    const trimmed = err.trim();
+    return new Error(trimmed.length > 0 ? trimmed : fallback);
+  }
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string"
+  ) {
+    const trimmed = (err as { message: string }).message.trim();
+    return new Error(trimmed.length > 0 ? trimmed : fallback);
+  }
+  return new Error(fallback);
+}
+
+function invokeNormalized<T>(
+  transport: DesktopTransport,
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  return transport.invoke<T>(cmd, args).catch((err: unknown) => {
+    throw normalizeDesktopError(err);
+  });
 }
 
 function createWindowTransport(): DesktopTransport {
@@ -294,7 +328,9 @@ function createWindowTransport(): DesktopTransport {
           new Error("Tauri desktop runtime is not available."),
         );
       }
-      return internals.invoke<T>(cmd, args);
+      return internals.invoke<T>(cmd, args).catch((err: unknown) => {
+        throw normalizeDesktopError(err);
+      });
     },
   };
 }
@@ -304,7 +340,7 @@ async function invokeVoid(
   cmd: string,
   args?: Record<string, unknown>,
 ): Promise<void> {
-  await transport.invoke<unknown>(cmd, args);
+  await invokeNormalized<unknown>(transport, cmd, args);
 }
 
 export function createDesktopBridge(
@@ -312,48 +348,68 @@ export function createDesktopBridge(
 ): DesktopBridgeWithLocalSync {
   return {
     getDesktopSession: () =>
-      transport.invoke<DesktopSessionInfo>("desktop_get_session"),
+      invokeNormalized<DesktopSessionInfo>(transport, "desktop_get_session"),
+    setDesktopHost: (host) =>
+      invokeNormalized<DesktopSessionInfo>(transport, "set_desktop_host", {
+        host,
+      }),
     desktopSignIn: () =>
-      transport.invoke<DesktopSessionInfo>("desktop_sign_in"),
+      invokeNormalized<DesktopSessionInfo>(transport, "desktop_sign_in"),
     desktopSignOut: () =>
-      transport.invoke<DesktopSessionInfo>("desktop_sign_out"),
+      invokeNormalized<DesktopSessionInfo>(transport, "desktop_sign_out"),
     desktopApiRequest: (request) =>
-      transport.invoke<DesktopApiResponse>("desktop_api_request", { request }),
+      invokeNormalized<DesktopApiResponse>(transport, "desktop_api_request", {
+        request,
+      }),
     getDefaultSummaryPath: (suggestedFilename) =>
-      transport.invoke<string>("desktop_default_summary_path", {
+      invokeNormalized<string>(transport, "desktop_default_summary_path", {
         suggestedFilename,
       }),
     importMeetingHudFolder: (folderPath) =>
-      transport.invoke<DesktopImportReport>("desktop_import_workspace", {
-        folderPath,
-      }),
+      invokeNormalized<DesktopImportReport>(
+        transport,
+        "desktop_import_workspace",
+        {
+          folderPath,
+        },
+      ),
     getPlatformCapabilities: () =>
-      transport.invoke<PlatformCapabilities>("get_platform_capabilities"),
+      invokeNormalized<PlatformCapabilities>(
+        transport,
+        "get_platform_capabilities",
+      ),
     setAlwaysOnTop: (enabled) =>
       invokeVoid(transport, "set_always_on_top", { enabled }),
     snapRightQuarter: () => invokeVoid(transport, "snap_right_quarter"),
     setClickThrough: (enabled) =>
       invokeVoid(transport, "set_click_through", { enabled }),
     getOverlaySettings: () =>
-      transport.invoke<OverlaySettings>("get_overlay_settings"),
+      invokeNormalized<OverlaySettings>(transport, "get_overlay_settings"),
     saveOverlaySettings: (settings) =>
-      transport.invoke<OverlaySettings>("save_overlay_settings", { settings }),
+      invokeNormalized<OverlaySettings>(transport, "save_overlay_settings", {
+        settings,
+      }),
     resetOverlaySettings: () =>
-      transport.invoke<OverlaySettings>("reset_overlay_settings"),
-    getActionStore: () => transport.invoke<ActionRuleStore>("get_action_store"),
+      invokeNormalized<OverlaySettings>(transport, "reset_overlay_settings"),
+    getActionStore: () =>
+      invokeNormalized<ActionRuleStore>(transport, "get_action_store"),
     saveActionRule: (rule) =>
-      transport.invoke<ActionRuleStore>("save_action_rule", { rule }),
+      invokeNormalized<ActionRuleStore>(transport, "save_action_rule", {
+        rule,
+      }),
     deleteActionRule: (ruleId) =>
-      transport.invoke<ActionRuleStore>("delete_action_rule", { ruleId }),
+      invokeNormalized<ActionRuleStore>(transport, "delete_action_rule", {
+        ruleId,
+      }),
     setAllowEverything: (enabled, confirmed = enabled) =>
-      transport.invoke<ActionRuleStore>("set_allow_everything", {
+      invokeNormalized<ActionRuleStore>(transport, "set_allow_everything", {
         enabled,
         confirmed,
       }),
     evaluateAction: (spec) =>
-      transport.invoke<ActionDecision>("evaluate_action", { spec }),
+      invokeNormalized<ActionDecision>(transport, "evaluate_action", { spec }),
     runAction: (spec, allowOnce, confirmed = allowOnce) =>
-      transport.invoke<ActionExecutionResult>("run_action", {
+      invokeNormalized<ActionExecutionResult>(transport, "run_action", {
         spec,
         allowOnce,
         confirmed,
@@ -363,13 +419,18 @@ export function createDesktopBridge(
     revealInFileManager: (path) =>
       invokeVoid(transport, "reveal_in_file_manager", { path }),
     getLocalLibrary: () =>
-      transport.invoke<DesktopLocalLibrary>("desktop_local_library"),
+      invokeNormalized<DesktopLocalLibrary>(transport, "desktop_local_library"),
     getLocalRun: (runId) =>
-      transport.invoke<DesktopLocalRunSnapshot | null>("desktop_local_run", {
-        runId,
-      }),
+      invokeNormalized<DesktopLocalRunSnapshot | null>(
+        transport,
+        "desktop_local_run",
+        {
+          runId,
+        },
+      ),
     syncLocalNow: (runId) =>
-      transport.invoke<DesktopSyncReport>(
+      invokeNormalized<DesktopSyncReport>(
+        transport,
         "desktop_sync_now",
         runId !== undefined ? { runId } : {},
       ),
@@ -472,7 +533,8 @@ export function createTauriFetch(
       body,
       headers,
     };
-    const res = await transport.invoke<DesktopApiResponse>(
+    const res = await invokeNormalized<DesktopApiResponse>(
+      transport,
       "desktop_api_request",
       { request },
     );

@@ -1,9 +1,20 @@
-type ProgressProps = { label: string; current: number; start: number; target: number; unit: string };
+type ProgressProps = {
+  label: string;
+  current: number;
+  start: number;
+  target: number;
+  unit: string;
+  /** Canonical server-computed percentage (0–100) when available. */
+  percent?: number | null | undefined;
+};
 
-export function Progress({ label, current, start, target, unit }: ProgressProps) {
+export function Progress({ label, current, start, target, unit, percent: serverPercent }: ProgressProps) {
   const span = target - start;
   const fraction = span === 0 ? 1 : Math.min(Math.max((current - start) / span, 0), 1);
-  const percent = Math.round(fraction * 100);
+  const percent =
+    typeof serverPercent === "number" && Number.isFinite(serverPercent)
+      ? Math.round(Math.min(Math.max(serverPercent, 0), 100))
+      : Math.round(fraction * 100);
   const valueText = `${percent}% — ${current} of ${target}${unit ? ` ${unit}` : ""}`;
   return (
     <div className="progress">

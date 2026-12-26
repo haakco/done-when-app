@@ -10,12 +10,15 @@ import {
   useSharedMeetingRun,
   type RunSnapshotDto,
 } from "../data/meeting-hud-api";
+import { exportFileName } from "../lib/exports";
 import {
   applyingRollCall,
   parseMeetingYaml,
+  renderMarkdown,
   type RollCallData,
   type RunNote,
 } from "../lib/meeting-hud-core";
+import { saveFile } from "../lib/xlsx";
 import { HudView } from "../components/hud/HudView";
 import {
   computeSyncStatus,
@@ -39,7 +42,9 @@ export function MeetingShareHudPage({
     [providedClient],
   );
   const query = useSharedMeetingRun(client, token, undefined, false);
-  const channelName = token && query.data ? `run.${query.data.run.id}` : null;
+  const isFinished = Boolean(query.data?.run.completedAt);
+  const channelName =
+    token && query.data && !isFinished ? `run.${query.data.run.id}` : null;
   const channel = useChannel<RunSnapshotDto>(channelName, {
     load: async () => {
       const snapshot = await client.getSharedRun(token ?? "");
@@ -57,6 +62,7 @@ export function MeetingShareHudPage({
   const [isOffline, setIsOffline] = useState(() =>
     typeof navigator !== "undefined" ? !navigator.onLine : false,
   );
+  const [showSummary, setShowSummary] = useState(false);
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -91,6 +97,37 @@ export function MeetingShareHudPage({
       : null;
     return applyingRollCall(parsed.template, rollCall, query.data.run.id);
   }, [query.data]);
+
+  const finishedMarkdown = useMemo(() => {
+    const completedAt = query.data?.run.completedAt;
+    if (!query.data || !template || !completedAt) return null;
+    const snap = query.data;
+    const notes: readonly RunNote[] = snap.notes.map((n) => ({
+      id: n.id,
+      runId: n.runId,
+      path: n.path ?? null,
+      kind: n.kind,
+      body: n.body,
+      revision: n.revision,
+      createdAt: n.createdAt,
+      updatedAt: n.updatedAt,
+    }));
+    return renderMarkdown({
+      run: {
+        id: snap.run.id,
+        templateId: snap.run.templateId,
+        templateHash: snap.run.templateHash,
+        startedAt: snap.run.startedAt,
+        durationMinutes: snap.run.durationMinutes,
+        completedAt,
+      },
+      template,
+      events: snap.events,
+      notes,
+      ratings: deriveRatingsByPath(snap.ratings),
+      finishedAt: completedAt,
+    });
+  }, [query.data, template]);
 
   if (!token) {
     return (
@@ -166,28 +203,73 @@ export function MeetingShareHudPage({
   const syncStatus = computeSyncStatus({
     readOnly: true,
     isShareView: true,
+    isCompleted: Boolean(snapshot.run.completedAt),
     isOffline,
     isStale: query.isRefetchError,
     pendingCount: 0,
     channelStatus: channel.status,
   });
 
+  function handleDownloadSummary(): void {
+    if (!finishedMarkdown || !template) return;
+    const finishedDate = new Date(snapshot.run.completedAt ?? snapshot.serverTime);
+    const fileName = exportFileName(template.title, finishedDate, "csv").replace(/\.csv$/, ".md");
+    saveFile(new Blob([finishedMarkdown], { type: "text/markdown;charset=utf-8" }), fileName);
+  }
+
   return (
-    <HudView
-      runId={snapshot.run.id}
-      template={template}
-      startedAt={snapshot.run.startedAt}
-      durationMinutes={snapshot.run.durationMinutes}
-      nowMs={nowMs}
-      completedAt={snapshot.run.completedAt}
-      events={snapshot.events}
-      notes={notes}
-      rollCall={rollCall}
-      ratings={ratings}
-      readOnly
-      isShareView
-      syncStatus={syncStatus}
-    />
+    <>
+      {snapshot.run.completedAt ? (
+        <div className="hud-finished-banner" role="status">
+          <div className="hud-finished-banner-inner">
+            <span className="hud-finished-label">✓ Meeting finished</span>
+            <div className="hud-finished-actions">
+              <a
+                href="#shared-meeting-summary"
+                className="hud-chip hud-chip--select"
+                onClick={(event) => {
+                  event.preventDefault();
+                  setShowSummary((prev) => !prev);
+                }}
+              >
+                {showSummary ? "Hide summary" : "View summary"}
+              </a>
+              <button
+                type="button"
+                className="hud-chip"
+                onClick={handleDownloadSummary}
+              >
+                Download summary (.md)
+              </button>
+            </div>
+          </div>
+          {showSummary && finishedMarkdown ? (
+            <section
+              id="shared-meeting-summary"
+              className="hud-finished-summary"
+              aria-label="Meeting summary"
+            >
+              <pre className="hud-finished-markdown">{finishedMarkdown}</pre>
+            </section>
+          ) : null}
+        </div>
+      ) : null}
+      <HudView
+        runId={snapshot.run.id}
+        template={template}
+        startedAt={snapshot.run.startedAt}
+        durationMinutes={snapshot.run.durationMinutes}
+        nowMs={nowMs}
+        completedAt={snapshot.run.completedAt}
+        events={snapshot.events}
+        notes={notes}
+        rollCall={rollCall}
+        ratings={ratings}
+        readOnly
+        isShareView
+        syncStatus={syncStatus}
+      />
+    </>
   );
 }
 

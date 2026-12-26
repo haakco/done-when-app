@@ -24,10 +24,21 @@ const (
 
 type forecastAdapter struct{}
 
-func (forecastAdapter) RunForecast(_ context.Context, in items.ForecastInput) (items.ForecastRunDTO, error) {
+func (forecastAdapter) RunForecast(ctx context.Context, in items.ForecastInput) (items.ForecastRunDTO, error) {
 	obs := make([]forecast.Observation, 0, len(in.Observations))
 	for _, o := range in.Observations {
 		obs = append(obs, forecast.Observation{ObservedAt: o.ObservedAt, Value: o.Value})
+	}
+	var priorRuns [][]forecast.Observation
+	if len(in.PriorRuns) > 0 {
+		priorRuns = make([][]forecast.Observation, 0, len(in.PriorRuns))
+		for _, runObs := range in.PriorRuns {
+			converted := make([]forecast.Observation, 0, len(runObs))
+			for _, o := range runObs {
+				converted = append(converted, forecast.Observation{ObservedAt: o.ObservedAt, Value: o.Value})
+			}
+			priorRuns = append(priorRuns, converted)
+		}
 	}
 	direction := in.CompletionDirection
 	if direction == "" && in.ProjectKind == forecast.KindRunwayForecast {
@@ -41,12 +52,13 @@ func (forecastAdapter) RunForecast(_ context.Context, in items.ForecastInput) (i
 	if sims > forecast.MaxSimulations {
 		sims = forecast.MaxSimulations
 	}
-	res, err := forecast.Run(forecast.ProjectInput{
+	res, err := forecast.RunContext(ctx, forecast.ProjectInput{
 		Kind:           in.ProjectKind,
 		Method:         method,
 		ForecastFrom:   in.ForecastFrom,
 		DeliveryTarget: in.TargetDate,
 		Observations:   obs,
+		PriorRuns:      priorRuns,
 		Target: forecast.Target{
 			Value:     in.TargetValue,
 			Direction: direction,

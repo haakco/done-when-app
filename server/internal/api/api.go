@@ -13,6 +13,7 @@ import (
 	"github.com/haakco/done-when-app/server/internal/auth"
 	"github.com/haakco/done-when-app/server/internal/model"
 	"github.com/haakco/done-when-app/server/internal/service"
+	"github.com/haakco/done-when-app/server/internal/store"
 )
 
 const maxJSONBodyBytes = 2 << 20
@@ -174,7 +175,36 @@ func ownerOrFail(w http.ResponseWriter, r *http.Request) (model.Owner, bool) {
 }
 
 func (s *Server) writeDomainError(w http.ResponseWriter, err error) {
+	var noteConflict *store.NoteConflictError
+	var rollCallConflict *store.RollCallConflictError
+	var typeConflict *store.MeetingTypeConflictError
+
 	switch {
+	case errors.Is(err, store.ErrOwnerLinkClaimed):
+		writeError(w, http.StatusUnauthorized, "owner_link_claimed", err.Error())
+	case errors.As(err, &noteConflict):
+		writeJSON(w, http.StatusConflict, NoteConflictResponse{
+			Error:      "conflict",
+			Message:    noteConflict.Error(),
+			Note:       noteConflict.Current,
+			ChangeSeq:  noteConflict.ChangeSeq,
+			ServerTime: s.svc.ServerTime(),
+		})
+	case errors.As(err, &rollCallConflict):
+		writeJSON(w, http.StatusConflict, RollCallConflictResponse{
+			Error:      "conflict",
+			Message:    rollCallConflict.Error(),
+			RollCall:   rollCallConflict.Current,
+			ChangeSeq:  rollCallConflict.ChangeSeq,
+			ServerTime: s.svc.ServerTime(),
+		})
+	case errors.As(err, &typeConflict):
+		writeJSON(w, http.StatusConflict, MeetingTypeConflictResponse{
+			Error:      "conflict",
+			Message:    typeConflict.Error(),
+			Type:       typeConflict.Current,
+			ServerTime: s.svc.ServerTime(),
+		})
 	case errors.Is(err, model.ErrInvalidInput):
 		writeError(w, http.StatusBadRequest, "invalid_input", err.Error())
 	case errors.Is(err, model.ErrForbidden):

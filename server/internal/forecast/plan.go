@@ -1,6 +1,7 @@
 package forecast
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -38,6 +39,7 @@ type PlanPart struct {
 	CompletedAt    *time.Time       `json:"completedAt,omitempty"`
 	RemainingDraws []*time.Duration `json:"-"`
 	DurationDays   *DurationRange   `json:"durationDays,omitempty"`
+	NeverFraction  float64          `json:"neverFraction,omitempty"`
 }
 
 // PlanInput is the typed input to RunPlanForecast.
@@ -100,6 +102,14 @@ const (
 // RunPlanForecast validates the dependency graph, orders parts topologically,
 // runs a seeded Monte Carlo simulation, and computes per-part critical-path fractions.
 func RunPlanForecast(input PlanInput) (PlanForecastResult, error) {
+	return RunPlanForecastContext(context.Background(), input)
+}
+
+// RunPlanForecastContext validates and simulates a plan forecast, stopping promptly if ctx is canceled.
+func RunPlanForecastContext(ctx context.Context, input PlanInput) (PlanForecastResult, error) {
+	if err := ctx.Err(); err != nil {
+		return PlanForecastResult{}, err
+	}
 	norm, err := normalizePlanInput(input)
 	if err != nil {
 		return PlanForecastResult{}, err
@@ -115,7 +125,9 @@ func RunPlanForecast(input PlanInput) (PlanForecastResult, error) {
 		return result, nil
 	}
 	draws := resolvePlanDraws(norm, order, needed)
-	simulatePlan(&norm, order, needed, draws, &result)
+	if err := simulatePlan(ctx, &norm, order, needed, draws, &result); err != nil {
+		return PlanForecastResult{}, err
+	}
 	return result, nil
 }
 
@@ -170,6 +182,9 @@ func validateSinglePart(part PlanPart, input PlanInput) error {
 		if isInvalidFloat(r.Min) || isInvalidFloat(r.Mode) || isInvalidFloat(r.Max) || r.Min < 0 || r.Min > r.Mode || r.Mode > r.Max {
 			return fmt.Errorf("%w: part %q has invalid durationDays", ErrInvalidPlanInput, part.UUID)
 		}
+	}
+	if isInvalidFloat(part.NeverFraction) || part.NeverFraction < 0 || part.NeverFraction > 1 {
+		return fmt.Errorf("%w: part %q has invalid neverFraction", ErrInvalidPlanInput, part.UUID)
 	}
 	return nil
 }
@@ -261,7 +276,7 @@ func collectNeededParts(order []PlanPart, result *PlanForecastResult) map[string
 		if (!part.Required && !needed[part.UUID]) || part.CompletedAt != nil {
 			continue
 		}
-		if len(part.RemainingDraws) == 0 && part.DurationDays == nil {
+		if len(part.RemainingDraws) == 0 && part.DurationDays == nil && part.NeverFraction < 1.0 {
 			result.MissingParts = append(result.MissingParts, part.UUID)
 		}
 		for _, pre := range part.Prerequisites {
@@ -282,14 +297,21 @@ func resolvePlanDraws(input PlanInput, order []PlanPart, needed map[string]bool)
 			resolved[part.UUID] = part.RemainingDraws
 			continue
 		}
-		resolved[part.UUID] = sampleDurationDraws(*part.DurationDays, input.Simulations, rng)
+		if part.NeverFraction >= 1.0 || part.DurationDays == nil {
+			resolved[part.UUID] = make([]*time.Duration, input.Simulations)
+			continue
+		}
+		resolved[part.UUID] = sampleDurationDraws(*part.DurationDays, part.NeverFraction, input.Simulations, rng)
 	}
 	return resolved
 }
 
-func sampleDurationDraws(r DurationRange, count int, rng *rand.Rand) []*time.Duration {
+func sampleDurationDraws(r DurationRange, neverFraction float64, count int, rng *rand.Rand) []*time.Duration {
 	draws := make([]*time.Duration, count)
 	for i := range count {
+		if neverFraction > 0 && rng.Float64() < neverFraction {
+			continue
+		}
 		days := sampleTriangular(r.Min, r.Mode, r.Max, rng)
 		d := time.Duration(math.Round(days * float64(24*time.Hour)))
 		draws[i] = &d
@@ -310,12 +332,13 @@ func sampleTriangular(low, mode, high float64, rng *rand.Rand) float64 {
 }
 
 func simulatePlan(
+	ctx context.Context,
 	input *PlanInput,
 	order []PlanPart,
 	needed map[string]bool,
 	draws map[string][]*time.Duration,
 	result *PlanForecastResult,
-) {
+) error {
 	finishes := make(map[string]time.Time, len(order))
 	drivers := make(map[string]string, len(order))
 	criticalCounts := make(map[string]int, len(order))
@@ -323,6 +346,11 @@ func simulatePlan(
 	progress := newProgressTracker(input, result.RequiredParts)
 
 	for trial := range input.Simulations {
+		if trial%ctxCheckInterval == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		clear(finishes)
 		clear(drivers)
 		for _, part := range order {
@@ -342,6 +370,7 @@ func simulatePlan(
 	}
 
 	finishPlanResult(input, order, arrivals, progress, criticalCounts, result)
+	return nil
 }
 
 func evaluatePart(

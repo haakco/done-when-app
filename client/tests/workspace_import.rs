@@ -437,3 +437,68 @@ fn workspace_import_reports_failures_continues_and_resumes_half_finished_runs() 
     assert!(pass3.failed_runs.is_empty());
     assert_eq!(server.write_requests(), 0);
 }
+
+#[test]
+fn f88_workspace_import_skips_newer_server_edits_unless_forced() {
+    let dir = TempDir::new("import-f88");
+    let meetings = dir.path().join("meetings");
+    fs::create_dir_all(&meetings).expect("create meetings dir");
+    fs::write(meetings.join("standup.yaml"), STANDUP_YAML).expect("write standup.yaml");
+
+    let server = MockServer::start();
+    let api = MeetingApiClient::new(
+        server.base_url(),
+        None,
+        Some("owner-token-f88-123456".into()),
+    );
+
+    // Initial import succeeds.
+    let first = import_workspace(dir.path(), &api, UTC).expect("first import");
+    assert_eq!(first.types_imported, 1);
+
+    // Someone edits `standup` on the server (v2).
+    let server_updated_yaml = r#"title: Standup Edited On Server
+durationMinutes: 25
+sections:
+  - slug: updates
+    title: Server Updates
+    weight: 1
+"#;
+    api.save_meeting_type(
+        "standup",
+        &done_when_client::SaveMeetingTypeRequest {
+            title: "Standup Edited On Server".into(),
+            yaml_content: server_updated_yaml.into(),
+        },
+    )
+    .expect("edit on server");
+
+    // Re-running import WITHOUT --force must skip `standup` and preserve the server's newer edit!
+    server.reset_write_requests();
+    let second = import_workspace(dir.path(), &api, UTC).expect("second import");
+    assert_eq!(second.types_imported, 0);
+    assert_eq!(second.types_skipped, 1);
+    assert_eq!(second.skipped_conflicts.len(), 1);
+    assert_eq!(second.skipped_conflicts[0].item, "standup");
+    assert_eq!(server.write_requests(), 0);
+
+    let on_server = api.get_meeting_type("standup").expect("get standup");
+    assert_eq!(on_server.meeting_type.title, "Standup Edited On Server");
+
+    // Re-running import WITH force: true must overwrite the server copy.
+    let forced = done_when_client::import::import_workspace_with_options(
+        dir.path(),
+        &api,
+        UTC,
+        &done_when_client::import::ImportOptions {
+            force: true,
+            state_path: None,
+        },
+    )
+    .expect("forced import");
+    assert_eq!(forced.types_imported, 1);
+    assert!(forced.skipped_conflicts.is_empty());
+
+    let after_force = api.get_meeting_type("standup").expect("get after force");
+    assert_eq!(after_force.meeting_type.title, "Standup (YAML Wins)");
+}

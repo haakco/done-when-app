@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/haakco/done-when-app/server/internal/service"
+	"github.com/haakco/done-when-app/server/internal/store"
 )
 
 func (s *Server) handleGetLibrary(w http.ResponseWriter, r *http.Request) {
@@ -74,7 +75,22 @@ func (s *Server) handleSaveMeetingType(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	mt, err := s.svc.SaveMeetingType(r.Context(), owner, service.SaveMeetingTypeInput{
+	if req.ExpectedVersion != nil && *req.ExpectedVersion < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_input", "expectedVersion must be non-negative")
+		return
+	}
+	if req.ExpectedUpdatedAt != nil && req.ExpectedUpdatedAt.IsZero() {
+		writeError(w, http.StatusBadRequest, "invalid_input", "expectedUpdatedAt must be a valid RFC3339 timestamp")
+		return
+	}
+	ctx := r.Context()
+	if req.ExpectedVersion != nil || req.ExpectedUpdatedAt != nil {
+		ctx = store.WithSaveMeetingTypeCondition(ctx, store.SaveMeetingTypeCondition{
+			ExpectedVersion:   req.ExpectedVersion,
+			ExpectedUpdatedAt: req.ExpectedUpdatedAt,
+		})
+	}
+	mt, err := s.svc.SaveMeetingType(ctx, owner, service.SaveMeetingTypeInput{
 		ID:          r.PathValue("id"),
 		Title:       req.Title,
 		YAMLContent: req.YAMLContent,

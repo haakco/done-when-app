@@ -273,6 +273,20 @@ impl DoneWhenItemLink<'_> {
         self.write("POST", "/claim", NO_BODY)
     }
 
+    /// Permanently deletes this item (any item kind) via `DELETE /api/v1/app/item`.
+    pub fn delete(&self) -> ClientResult<()> {
+        let path = self.target(ITEM_PATH, None);
+        let mut resp = self
+            .client
+            .send("DELETE", &path, self.token(), NO_BODY, None)?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let bytes = read_body(&mut resp)?;
+        Err(map_problem_error(status, &bytes))
+    }
+
     pub fn plan_forecast(&self) -> ClientResult<AppPlanForecast> {
         let path = self.target(&format!("{ITEM_PATH}/plan/forecast"), None);
         let mut resp = self

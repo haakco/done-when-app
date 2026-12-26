@@ -3,6 +3,7 @@ import { NewPlanPage } from "./pages/NewPlanPage";
 import { Navigate, Outlet, Route, Routes, useLocation } from "react-router";
 import { isTauriDesktop } from "./components/desktop/desktop-bridge";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { MeetingOutboxSync } from "./components/hud/MeetingOutboxSync";
 import { Layout } from "./components/Layout";
 import { DEFAULT_DESCRIPTION, DEFAULT_TITLE, publicRouteFor } from "./public-routes";
 import { ApiPage } from "./pages/ApiPage";
@@ -46,6 +47,7 @@ export function App() {
   usePublicRouteMeta();
   return (
     <ErrorBoundary>
+    <MeetingOutboxSync />
     <Routes>
       <Route path="embed/model/:token" element={<ModelEmbedPage />} />
       <Route path="meet/run/:runId" element={<Suspense fallback={<p role="status">Loading HUD…</p>}><MeetingHudPage /></Suspense>} />

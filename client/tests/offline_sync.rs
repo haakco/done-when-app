@@ -723,3 +723,239 @@ fn local_store_migrates_legacy_outbox_and_runs_schema() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn f86_open_scoped_migrates_legacy_meetings_db_with_wal_and_0600_mode() {
+    let base = std::env::temp_dir().join(format!("done-when-f86-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&base).expect("create temp dir");
+    let legacy_path = base.join("meetings.db");
+
+    // Seed an offline meeting type + pending outbox op in the legacy `<data_dir>/meetings.db` path.
+    {
+        let legacy_store = LocalStore::open(&legacy_path).expect("open legacy store");
+        let api = MeetingApiClient::with_timeout(
+            "http://127.0.0.1:1",
+            None,
+            None,
+            std::time::Duration::from_millis(50),
+        );
+        let mut sync = SyncClient::new(legacy_store, api);
+        sync.save_meeting_type("legacy-type", "Legacy Offline Type", SAMPLE_YAML)
+            .expect("save offline type in legacy db");
+        assert_eq!(sync.pending_outbox_count().expect("pending"), 1);
+    }
+    assert!(legacy_path.is_file());
+
+    // First open of the new host/account-scoped DB must migrate legacy `meetings.db`!
+    let scoped_path = LocalStore::scoped_db_path(&base, "https://app.example.com", "account:sub:u1");
+    assert!(!scoped_path.exists());
+    let migrated = LocalStore::open_scoped(&base, "https://app.example.com", "account:sub:u1")
+        .expect("open scoped with migration");
+    assert!(scoped_path.is_file(), "scoped DB must exist after migration");
+    assert!(
+        !legacy_path.exists(),
+        "legacy meetings.db must be moved, not left stranded"
+    );
+    let types = migrated.list_meeting_types().expect("list migrated types");
+    assert_eq!(types.len(), 1);
+    assert_eq!(types[0].id, "legacy-type");
+    assert_eq!(migrated.pending_outbox_count().expect("pending preserved"), 1);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let db_mode = std::fs::metadata(&scoped_path)
+            .expect("stat migrated db")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(db_mode, 0o600, "migrated db must keep 0600 permissions");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn f87_partial_sync_and_pull_never_overwrite_pending_finish_notes_or_deleted_types() {
+    let server = MockServer::start();
+    let owner_token = "owner-token-f87-123456";
+    let start: DateTime<Utc> = DateTime::parse_from_rfc3339("2026-12-20T15:00:00Z")
+        .expect("parse start")
+        .with_timezone(&Utc);
+
+    let api = MeetingApiClient::new(server.base_url(), None, Some(owner_token.into()));
+    let store = LocalStore::open_in_memory().expect("open store");
+    let mut sync = SyncClient::new(store, api);
+
+    // Seed a meeting type online first.
+    sync.save_meeting_type("weekly", "Weekly Sync", SAMPLE_YAML)
+        .expect("save weekly online");
+
+    // Go offline: create a run, add a note, finish the run, and soft-delete the meeting type.
+    server.set_online(false);
+    sync.start_run(CreateRunRequest {
+        id: "run-f87".into(),
+        template_id: "weekly".into(),
+        template_hash: String::new(),
+        resolved_template_yaml: SAMPLE_YAML.into(),
+        started_at: start,
+        duration_minutes: 30,
+        initial_event_id: "ev-f87-1".into(),
+        initial_path: "updates/section".into(),
+        initial_timestamp: Some(start),
+    })
+    .expect("start offline");
+    sync.save_note(
+        "run-f87",
+        "note-f87",
+        Some("updates/alex".into()),
+        "item",
+        "local unsent note",
+    )
+    .expect("save local note");
+    let finished_at = start + Duration::seconds(600);
+    let finish_summary = FinishSummary {
+        actual_duration_seconds: 600,
+        section_elapsed_seconds: BTreeMap::from([("updates".into(), 600)]),
+        leaf_elapsed_seconds: BTreeMap::from([("updates/alex".into(), 600)]),
+    };
+    sync.finish_run("run-f87", Some(finished_at), finish_summary.clone())
+        .expect("finish offline");
+    sync.delete_meeting_type("weekly")
+        .expect("soft-delete meeting type offline");
+
+    // Partial sync failure: CreateRun succeeds, but note upsert (500), finish (422 parked), and delete type (500) fail!
+    server.fail_route(
+        "PUT",
+        "/api/v1/meeting-runs/run-f87/notes/note-f87",
+        500,
+        "temp",
+        "note fail",
+    );
+    server.fail_route(
+        "POST",
+        "/api/v1/meeting-runs/run-f87/finish",
+        422,
+        "invalid_finish",
+        "finish refused",
+    );
+    server.fail_route(
+        "DELETE",
+        "/api/v1/meeting-types/weekly",
+        500,
+        "temp",
+        "delete fail",
+    );
+    server.set_online(true);
+
+    // Flush partially succeeds (CreateRun succeeds, note fails and stops before finish/delete).
+    let report = sync.flush_outbox().expect("partial flush");
+    assert_eq!(report.flushed, 1, "CreateRun flushed");
+
+    // Local finish time & summary MUST NOT have been wiped by CreateRun's server response!
+    let local_after_partial = sync
+        .load_local_run("run-f87")
+        .expect("load local")
+        .expect("exists");
+    assert_eq!(
+        local_after_partial.run.completed_at,
+        Some(finished_at),
+        "partial sync must preserve local completed_at"
+    );
+    assert_eq!(
+        local_after_partial.run.finish_summary,
+        Some(finish_summary.clone()),
+        "partial sync must preserve local finish_summary"
+    );
+
+    // Now simulate another client writing note-f87 rev 1 on the server while our note-f87 is still unsent.
+    let other = MeetingApiClient::new(server.base_url(), None, Some(owner_token.into()));
+    server.clear_fail_route("PUT", "/api/v1/meeting-runs/run-f87/notes/note-f87");
+    other
+        .upsert_note(
+            "run-f87",
+            "note-f87",
+            &done_when_client::UpsertNoteRequest {
+                path: Some("updates/alex".into()),
+                kind: "item".into(),
+                body: "server note rev 1".into(),
+                revision: 1,
+            },
+        )
+        .expect("other device writes note rev 1");
+
+    // Pull server snapshot while our local note and finish are still pending!
+    let pulled = sync.pull_run("run-f87").expect("pull run");
+    assert_eq!(
+        pulled.run.completed_at,
+        Some(finished_at),
+        "pull_run must not overwrite pending local completed_at"
+    );
+    assert_eq!(
+        pulled.run.finish_summary,
+        Some(finish_summary.clone()),
+        "pull_run must not overwrite pending local finish_summary"
+    );
+    let note = pulled
+        .notes
+        .iter()
+        .find(|n| n.id == "note-f87")
+        .expect("note exists");
+    assert_eq!(
+        note.body, "local unsent note",
+        "pull_run must not overwrite note with pending outbox entry"
+    );
+
+    // Now let note flush so FinishRun hits 422 and gets PARKED; pulling again must STILL protect parked finish!
+    let report2 = sync.flush_outbox().expect("flush to park finish");
+    assert_eq!(report2.parked, 1, "finish op must park");
+    let pulled_parked = sync.pull_run("run-f87").expect("pull after park");
+    assert_eq!(
+        pulled_parked.run.completed_at,
+        Some(finished_at),
+        "pull_run must not overwrite parked local completed_at"
+    );
+    assert_eq!(
+        pulled_parked.run.finish_summary,
+        Some(finish_summary),
+        "pull_run must not overwrite parked local finish_summary"
+    );
+
+    // Pulling meeting type while DeleteMeetingType is unsent must NOT resurrect the soft-deleted row!
+    let server_mt = other
+        .get_meeting_type("weekly")
+        .expect("weekly still on server")
+        .meeting_type;
+    sync.store()
+        .upsert_meeting_type_if_clean(&server_mt)
+        .expect("guarded upsert");
+    let local_mt = sync
+        .store()
+        .get_meeting_type("weekly")
+        .expect("get local mt")
+        .expect("row present");
+    assert!(
+        local_mt.deleted_at.is_some(),
+        "soft-deleted meeting type with pending delete must not be resurrected"
+    );
+}
+
+#[test]
+fn f83_owner_token_is_not_overridden_by_bearer_session() {
+    let server = MockServer::start();
+    let owner_token = "owner-token-explicit-123456";
+    let api = MeetingApiClient::new(
+        server.base_url(),
+        Some("signed-in-bearer-token".into()),
+        Some(owner_token.into()),
+    );
+    let _ = api.get_library().expect("get library with owner token");
+    let headers = server.last_auth_headers();
+    let (auth, owner) = headers.last().expect("recorded request");
+    assert_eq!(
+        auth.as_deref(),
+        None,
+        "explicit owner token must NOT send Authorization Bearer"
+    );
+    assert_eq!(owner.as_deref(), Some(owner_token));
+}

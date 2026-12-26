@@ -2,16 +2,28 @@
 //! for Done When's own `/api/v1/*` server, the Custd discovery file (`/.well-known/custd.json`
 //! for native sign-in), and the signed-in session, if any.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use custd_sdk::{HostedAppDiscovery, KeyringTokenStore, NativeSignIn, TokenStore};
 use done_when_client::{
     ClientSession, DoneWhenItemsClient, LocalStore, MeetingApiClient, SyncClient,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::error::{CliError, CliResult};
 use crate::store::Store;
+
+const SESSION_IDENTITIES_FILE: &str = "session-identities.json";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SessionIdentityCache {
+    /// Maps normalized host origin -> native sign-in `client_id` (never stores tokens).
+    #[serde(default)]
+    client_ids: BTreeMap<String, String>,
+}
 
 /// The production environment of the Done When app.
 pub use done_when_client::DEFAULT_HOST;
@@ -130,26 +142,64 @@ impl Context {
         self.session.items_client().map_err(Into::into)
     }
 
-    /// Isolated local SQLite database path scoped by `(api_base_url, owner_key)`.
-    /// Computed strictly locally without making any network or discovery calls.
+    /// Stable local DB owner identity key for this context (`owner:<hash>`, `account:sub:<sub>`,
+    /// `account:tok:<hash>`, or `anonymous`). Uses cached non-secret `client_id` metadata so
+    /// offline commands still open the right signed-in account's database.
+    pub fn meeting_owner_key(&self) -> String {
+        let cached_cid = load_cached_client_id(&self.config_dir, &self.host);
+        let (owner_key, discovered_cid) = self
+            .session
+            .owner_identity_with_client_id(cached_cid.as_deref());
+        if let Some(cid) = discovered_cid
+            && cached_cid.as_deref() != Some(cid.as_str())
+        {
+            save_cached_client_id(&self.config_dir, &self.host, &cid);
+        }
+        owner_key
+    }
+
+    /// Record the discovered native `client_id` for `self.host` so offline commands and
+    /// sign-out can inspect/clear the credential store without network access.
+    pub fn record_session_client_id(&self, client_id: &str) {
+        if !client_id.trim().is_empty() {
+            save_cached_client_id(&self.config_dir, &self.host, client_id);
+        }
+    }
+
+    /// Cached native `client_id` for `self.host`, if previously discovered.
+    pub fn cached_client_id(&self) -> Option<String> {
+        load_cached_client_id(&self.config_dir, &self.host)
+    }
+
+    /// Clear the stored sign-in credential for `self.host` (works online or offline).
+    pub fn clear_sign_in_credentials(&self) -> CliResult<()> {
+        let cached_cid = self.cached_client_id();
+        self.session
+            .sign_out_with_client_id(cached_cid.as_deref())?;
+        Ok(())
+    }
+
+    /// Isolated local SQLite database path scoped by `(api_base_url, owner_identity)`.
     pub fn meeting_db_path(&self) -> PathBuf {
-        let owner_key = match &self.owner_token {
-            Some(tok) => format!("owner:{tok}"),
-            None => "account".to_owned(),
-        };
+        let owner_key = self.meeting_owner_key();
         LocalStore::scoped_db_path(&self.config_dir, self.session.api_base_url(), &owner_key)
     }
 
-    /// Open the scoped local SQLite store immediately without any network or discovery call.
+    /// Open the scoped local SQLite store, migrating a legacy `meetings.db` on first open.
     pub fn meeting_local_store(&self) -> CliResult<LocalStore> {
-        Ok(LocalStore::open(self.meeting_db_path())?)
+        let owner_key = self.meeting_owner_key();
+        Ok(LocalStore::open_scoped(
+            &self.config_dir,
+            self.session.api_base_url(),
+            &owner_key,
+        )?)
     }
 
-    /// HTTP client for the Meeting HUD `/api/v1/*` API.
-    /// Does not perform discovery or token refresh until a network call is actually made,
-    /// and refreshes bearer tokens automatically on each request during long meetings.
+    /// HTTP client for the Meeting HUD `/api/v1/*` API, enforcing a single identity per
+    /// command: when `--owner-token` / `DONE_WHEN_OWNER_TOKEN` is set, ONLY that owner token
+    /// is used and any signed-in Bearer session is ignored.
     pub fn meeting_api_client(&self) -> CliResult<MeetingApiClient> {
-        if self.api_url.is_some() && self.owner_token.is_some() {
+        if self.owner_token.is_some() {
             return Ok(MeetingApiClient::new(
                 self.session.api_base_url(),
                 None,
@@ -162,12 +212,50 @@ impl Context {
     }
 
     /// Offline-first sync client opening the scoped local SQLite store first with zero
-    /// network or discovery calls.
+    /// network or discovery calls when cached or using an owner token.
     pub fn meeting_sync_client(&self) -> CliResult<SyncClient> {
         let store = self.meeting_local_store()?;
         let api = self.meeting_api_client()?;
         Ok(SyncClient::new(store, api))
     }
+}
+
+fn load_cached_client_id(config_dir: &Path, host: &str) -> Option<String> {
+    let raw = fs::read_to_string(config_dir.join(SESSION_IDENTITIES_FILE)).ok()?;
+    let cache: SessionIdentityCache = serde_json::from_str(&raw).ok()?;
+    cache.client_ids.get(host).cloned()
+}
+
+fn save_cached_client_id(config_dir: &Path, host: &str, client_id: &str) {
+    let path = config_dir.join(SESSION_IDENTITIES_FILE);
+    let mut cache: SessionIdentityCache = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    cache.client_ids.insert(host.to_owned(), client_id.to_owned());
+    let _ = fs::create_dir_all(config_dir);
+    if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
+        let _ = write_private_metadata(&path, &bytes);
+    }
+}
+
+#[cfg(unix)]
+fn write_private_metadata(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)
+}
+
+#[cfg(not(unix))]
+fn write_private_metadata(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    fs::write(path, bytes)
 }
 
 /// One GET of a share-card PNG the app's host serves.

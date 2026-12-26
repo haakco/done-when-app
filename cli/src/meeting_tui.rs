@@ -2,6 +2,9 @@
 //! spin-offs, in-memory weight equalisation, and offline-first sync.
 
 use std::collections::HashSet;
+use std::io;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
@@ -13,7 +16,11 @@ use done_when_core::{
     compute_rail_layout, format_duration, get_completed_paths, get_pace_status,
 };
 use ratatui::Frame;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
+use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -27,7 +34,7 @@ use crate::meeting::{
 };
 
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
-const MAX_INPUT_LEN: usize = 512;
+const MAX_INPUT_LEN: usize = 4096;
 
 /// Display timezone for HUD wall-clock times (system local by default, or explicit IANA zone).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,11 +72,14 @@ pub enum SyncStatus {
     Synced,
     Pending(usize),
     Offline(usize),
+    Parked(usize),
 }
 
 impl SyncStatus {
-    fn from_counts(pending: usize, online: bool) -> Self {
-        if pending == 0 {
+    fn from_counts(pending: usize, parked: usize, online: bool) -> Self {
+        if parked > 0 {
+            Self::Parked(parked)
+        } else if pending == 0 {
             Self::Synced
         } else if online {
             Self::Pending(pending)
@@ -83,7 +93,89 @@ impl SyncStatus {
             Self::Synced => "synced".to_owned(),
             Self::Pending(n) => format!("pending: {n}"),
             Self::Offline(n) => format!("offline (pending: {n})"),
+            Self::Parked(n) => format!("refused/parked: {n}"),
         }
+    }
+}
+
+/// Command sent from the UI thread to the background HTTP sync worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncCommand {
+    Flush,
+    Shutdown,
+}
+
+/// Status update emitted by the background HTTP sync worker back to the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncUpdate {
+    pub flushed: usize,
+    pub remaining: usize,
+    pub parked: usize,
+    pub online: bool,
+    pub last_error: Option<String>,
+}
+
+/// Handle to a background sync worker thread that drains the SQLite outbox over HTTP
+/// without blocking TUI input when the server stalls.
+pub struct SyncWorkerHandle {
+    pub tx: mpsc::Sender<SyncCommand>,
+    pub rx: mpsc::Receiver<SyncUpdate>,
+}
+
+impl SyncWorkerHandle {
+    /// Spawn a background worker owning its own `SyncClient` over the same WAL SQLite DB.
+    pub fn spawn(mut worker_sync: SyncClient) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SyncCommand>();
+        let (upd_tx, upd_rx) = mpsc::channel::<SyncUpdate>();
+        let _ = thread::Builder::new()
+            .name("done-when-tui-sync".to_owned())
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    if cmd == SyncCommand::Shutdown {
+                        break;
+                    }
+                    // Coalesce bursty flush triggers while a flush is about to start.
+                    let mut shutdown_after = false;
+                    while let Ok(next) = cmd_rx.try_recv() {
+                        if next == SyncCommand::Shutdown {
+                            shutdown_after = true;
+                        }
+                    }
+                    let update = match worker_sync.flush_outbox() {
+                        Ok(report) => SyncUpdate {
+                            flushed: report.flushed,
+                            remaining: report.remaining,
+                            parked: report.parked,
+                            online: report.online,
+                            last_error: report.last_error,
+                        },
+                        Err(err) => SyncUpdate {
+                            flushed: 0,
+                            remaining: worker_sync.pending_outbox_count().unwrap_or(0),
+                            parked: worker_sync.parked_outbox_count().unwrap_or(0),
+                            online: !err.is_network(),
+                            last_error: Some(err.to_string()),
+                        },
+                    };
+                    if upd_tx.send(update).is_err() || shutdown_after {
+                        break;
+                    }
+                }
+            });
+        Self {
+            tx: cmd_tx,
+            rx: upd_rx,
+        }
+    }
+
+    /// Trigger an asynchronous flush without blocking.
+    pub fn trigger_flush(&self) {
+        let _ = self.tx.send(SyncCommand::Flush);
+    }
+
+    /// Ask the worker thread to exit cleanly once idle (does not block UI exit).
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(SyncCommand::Shutdown);
     }
 }
 
@@ -128,6 +220,7 @@ pub struct HudApp {
     rows: Vec<LeafRow>,
     roll_call: Option<done_when_client::dto::RunRollCall>,
     ratings: Vec<done_when_client::dto::RunRating>,
+    sync_tx: Option<mpsc::Sender<SyncCommand>>,
 }
 
 impl HudApp {
@@ -162,14 +255,83 @@ impl HudApp {
             notes: snap.notes,
             selected,
             input_mode: None,
-            sync_status: SyncStatus::from_counts(pending_ops, true),
+            sync_status: SyncStatus::from_counts(pending_ops, 0, true),
             message: None,
             tz,
             finished,
             rows,
             roll_call: snap.roll_call,
             ratings: snap.ratings,
+            sync_tx: None,
         })
+    }
+
+    /// Attach a background sync worker channel so HTTP flushes never block TUI input.
+    pub fn set_sync_channel(&mut self, tx: mpsc::Sender<SyncCommand>) {
+        self.sync_tx = Some(tx);
+    }
+
+    /// Apply any completed background sync updates without blocking.
+    pub fn poll_sync_updates(&mut self, rx: &mpsc::Receiver<SyncUpdate>) {
+        while let Ok(update) = rx.try_recv() {
+            self.sync_status =
+                SyncStatus::from_counts(update.remaining, update.parked, update.online);
+            if update.parked > 0 {
+                self.message = Some(format!(
+                    "{} change(s) refused/parked{}",
+                    update.parked,
+                    update
+                        .last_error
+                        .as_deref()
+                        .map(|e| format!(": {e}"))
+                        .unwrap_or_default()
+                ));
+            } else if !update.online {
+                self.message = Some(format!("Offline — {} pending", update.remaining));
+            } else if update.flushed > 0 {
+                self.message = Some(format!("Synced {} op(s)", update.flushed));
+            }
+        }
+    }
+
+    /// Handle one crossterm terminal event (key press or bracketed paste).
+    /// Returns `true` when the HUD should exit.
+    pub fn handle_event(&mut self, ev: Event, now: DateTime<Utc>, sync: &mut SyncClient) -> bool {
+        match ev {
+            Event::Key(key) => self.handle_key(key, now, sync),
+            Event::Paste(text) => {
+                self.handle_paste(&text);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Insert pasted text into the active note/spin-off buffer without firing shortcuts.
+    /// When not editing text, pasted text is ignored so shortcuts are never triggered.
+    pub fn handle_paste(&mut self, text: &str) {
+        let Some(InputMode::Note { buffer, .. } | InputMode::SpinOff { buffer, .. }) =
+            &mut self.input_mode
+        else {
+            return;
+        };
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut count = buffer.chars().count();
+        for ch in normalized.chars() {
+            if count >= MAX_INPUT_LEN {
+                break;
+            }
+            if ch == '\n' {
+                buffer.push('\n');
+                count += 1;
+            } else if ch == '\t' {
+                buffer.push(' ');
+                count += 1;
+            } else if !ch.is_control() {
+                buffer.push(ch);
+                count += 1;
+            }
+        }
     }
 
     pub fn rows(&self) -> &[LeafRow] {
@@ -192,6 +354,10 @@ impl HudApp {
             return false;
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            // F89: Save any in-progress note/spin-off durably to local storage/outbox before exit.
+            if let Some(mode) = self.input_mode.take() {
+                self.commit_input(mode, sync);
+            }
             return true;
         }
 
@@ -305,7 +471,7 @@ impl HudApp {
         };
 
         let note_id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        match sync.save_note(&self.run.id, &note_id, path, kind, &body) {
+        match sync.save_note_local(&self.run.id, &note_id, path, kind, &body) {
             Ok(saved) => {
                 if let Some(slot) = self.notes.iter_mut().find(|n| n.id == saved.id) {
                     *slot = saved;
@@ -318,7 +484,7 @@ impl HudApp {
                     "Note saved"
                 };
                 self.message = Some(label.to_owned());
-                self.refresh_sync_status(sync, true);
+                self.trigger_background_sync(sync);
             }
             Err(err) => {
                 self.message = Some(format!("Save failed: {err}"));
@@ -377,7 +543,7 @@ impl HudApp {
             return;
         }
 
-        match sync.record_events(&self.run.id, to_record) {
+        match sync.record_events_local(&self.run.id, to_record) {
             Ok(updated_events) => {
                 self.events = updated_events;
                 if let Some(run) = sync.store().get_run(&self.run.id).ok().flatten() {
@@ -389,7 +555,7 @@ impl HudApp {
                     self.run = run;
                 }
                 self.message = Some(format!("Completed {}", row.title));
-                self.refresh_sync_status(sync, true);
+                self.trigger_background_sync(sync);
             }
             Err(err) => {
                 self.message = Some(format!("Could not record event: {err}"));
@@ -417,12 +583,12 @@ impl HudApp {
                 return;
             }
         };
-        match sync.finish_run(&self.run.id, Some(now), summary) {
+        match sync.finish_run_local(&self.run.id, Some(now), summary) {
             Ok(finished) => {
                 self.run = finished;
                 self.finished = true;
                 self.message = Some("Meeting finished".to_owned());
-                self.refresh_sync_status(sync, true);
+                self.trigger_background_sync(sync);
             }
             Err(err) => {
                 self.message = Some(format!("Finish failed: {err}"));
@@ -448,12 +614,27 @@ impl HudApp {
         });
     }
 
+    fn trigger_background_sync(&mut self, sync: &SyncClient) {
+        self.refresh_sync_status(sync, true);
+        if let Some(tx) = &self.sync_tx {
+            let _ = tx.send(SyncCommand::Flush);
+        }
+    }
+
     fn flush_sync(&mut self, sync: &mut SyncClient) {
+        if let Some(tx) = &self.sync_tx {
+            let _ = tx.send(SyncCommand::Flush);
+            self.message = Some("Syncing…".to_owned());
+            return;
+        }
         match sync.flush_outbox() {
             Ok(report) => {
-                self.sync_status = SyncStatus::from_counts(report.remaining, report.online);
+                self.sync_status =
+                    SyncStatus::from_counts(report.remaining, report.parked, report.online);
                 self.message = Some(if !report.online {
                     format!("Offline — {} pending", report.remaining)
+                } else if report.parked > 0 {
+                    format!("{} change(s) refused/parked", report.parked)
                 } else if report.flushed > 0 {
                     format!("Synced {} op(s)", report.flushed)
                 } else {
@@ -468,7 +649,8 @@ impl HudApp {
 
     fn refresh_sync_status(&mut self, sync: &SyncClient, online: bool) {
         let pending = sync.pending_outbox_count().unwrap_or(0);
-        self.sync_status = SyncStatus::from_counts(pending, online);
+        let parked = sync.parked_outbox_count().unwrap_or(0);
+        self.sync_status = SyncStatus::from_counts(pending, parked, online);
     }
 
     fn completed_paths(&self) -> HashSet<String> {
@@ -740,11 +922,22 @@ pub fn run(ctx: &Context, run_id: Option<&str>, tz_raw: Option<&str>) -> CliResu
     let mut sync = ctx.meeting_sync_client()?;
     let snap = load_run_snapshot(&mut sync, run_id)?;
     let pending = sync.pending_outbox_count()?;
+    let parked = sync.parked_outbox_count()?;
     let mut app = HudApp::from_snapshot(snap, tz, pending)?;
+    app.sync_status = SyncStatus::from_counts(pending, parked, true);
+
+    let worker = SyncWorkerHandle::spawn(ctx.meeting_sync_client()?);
+    app.set_sync_channel(worker.tx.clone());
+    if pending > 0 {
+        worker.trigger_flush();
+    }
 
     let mut terminal = ratatui::try_init()?;
-    let result = run_loop(&mut terminal, &mut app, &mut sync);
+    let _ = execute!(io::stdout(), EnableBracketedPaste);
+    let result = run_loop(&mut terminal, &mut app, &mut sync, &worker.rx);
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
+    worker.shutdown();
     result
 }
 
@@ -752,17 +945,17 @@ fn run_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut HudApp,
     sync: &mut SyncClient,
+    sync_rx: &mpsc::Receiver<SyncUpdate>,
 ) -> CliResult<()> {
     loop {
+        app.poll_sync_updates(sync_rx);
         let now = sync.api().server_now();
         terminal.draw(|frame| app.render(frame, now))?;
         if !event::poll(TICK_INTERVAL)? {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        if app.handle_key(key, sync.api().server_now(), sync) {
+        let ev = event::read()?;
+        if app.handle_event(ev, sync.api().server_now(), sync) {
             return Ok(());
         }
     }
@@ -1101,6 +1294,143 @@ sections:
         let screen = render_to_string(&app, now)?;
         assert!(screen.contains("09:05:00 UTC"), "{screen}");
         assert!(screen.contains("Ends 09:30"), "{screen}");
+        Ok(())
+    }
+
+    #[test]
+    fn f89_bracketed_paste_inserts_multiline_note_without_firing_shortcuts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, mut sync, started) = setup()?;
+        let initial_selected = app.selected;
+
+        // Pasting outside note mode must NOT trigger shortcuts like `q`, `j`, `r`, or ` `.
+        assert!(!app.handle_event(
+            Event::Paste("qjr ".to_owned()),
+            started,
+            &mut sync
+        ));
+        assert_eq!(app.selected, initial_selected);
+        assert!(!app.equalised_weights);
+        assert!(!app.finished);
+
+        // Open note editor and paste multi-line text containing shortcut chars (`q`, `j`, `r`, ` `).
+        assert!(!app.handle_key(press(KeyCode::Char('n')), started, &mut sync));
+        assert!(!app.handle_event(
+            Event::Paste("line 1 with q j k\r\nline 2 with r s  space".to_owned()),
+            started,
+            &mut sync
+        ));
+        assert_eq!(app.selected, initial_selected);
+        assert!(!app.equalised_weights);
+        match &app.input_mode {
+            Some(InputMode::Note { buffer, .. }) => {
+                assert_eq!(buffer, "line 1 with q j k\nline 2 with r s  space");
+            }
+            _ => return Err("expected note input mode".into()),
+        }
+        assert!(!app.handle_key(press(KeyCode::Enter), started, &mut sync));
+        assert_eq!(app.notes.len(), 1);
+        assert_eq!(
+            app.notes[0].body,
+            "line 1 with q j k\nline 2 with r s  space"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn f89_ctrl_c_flushes_in_progress_note_to_local_store_before_exiting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, mut sync, started) = setup()?;
+        assert!(!app.handle_key(press(KeyCode::Char('n')), started, &mut sync));
+        for ch in "urgent draft note".chars() {
+            assert!(!app.handle_key(press(KeyCode::Char(ch)), started, &mut sync));
+        }
+
+        // Pressing Ctrl+C must exit AND persist the note locally in SQLite + outbox!
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.handle_key(ctrl_c, started, &mut sync));
+
+        let stored_notes = sync.store().list_notes(&app.run.id)?;
+        assert_eq!(stored_notes.len(), 1);
+        assert_eq!(stored_notes[0].body, "urgent draft note");
+        assert!(
+            sync.pending_outbox_count()? >= 2,
+            "note must be durably enqueued in outbox"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn f89_background_sync_worker_keeps_tui_responsive_against_stalled_server()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        // Bind a TCP listener that accepts connections and stalls without responding.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let _stalled = thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                thread::sleep(Duration::from_secs(5));
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("done-when-f89-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let db_path = dir.join("meetings.db");
+
+        let started = Utc
+            .with_ymd_and_hms(2026, 12, 1, 9, 0, 0)
+            .single()
+            .ok_or("invalid date")?;
+        let base_url = format!("http://{addr}");
+
+        let ui_store = LocalStore::open(&db_path)?;
+        let ui_api = MeetingApiClient::with_timeout(&base_url, None, None, Duration::from_secs(20));
+        let mut ui_sync = SyncClient::new(ui_store, ui_api);
+
+        // Seed run directly into SQLite so setup doesn't wait on the stalled server.
+        ui_sync.store().upsert_run(&MeetingRun {
+            id: "run-stalled".to_owned(),
+            template_id: "weekly".to_owned(),
+            template_hash: "hash-1".to_owned(),
+            resolved_template_yaml: SAMPLE_YAML.to_owned(),
+            started_at: started,
+            duration_minutes: 30,
+            active_path: Some("check-in/wins".to_owned()),
+            completed_at: None,
+            change_seq: 1,
+            finish_summary: None,
+            created_at: started,
+            updated_at: started,
+        })?;
+        let snap = ui_sync
+            .load_local_run("run-stalled")?
+            .ok_or("missing seeded run")?;
+        let mut app = HudApp::from_snapshot(snap, DisplayTz::Named(chrono_tz::UTC), 0)?;
+
+        let worker_store = LocalStore::open(&db_path)?;
+        let worker_api =
+            MeetingApiClient::with_timeout(&base_url, None, None, Duration::from_secs(3));
+        let worker = SyncWorkerHandle::spawn(SyncClient::new(worker_store, worker_api));
+        app.set_sync_channel(worker.tx.clone());
+
+        // Trigger a Space completion + note save while the server is stalled: UI must stay instant!
+        let t0 = Instant::now();
+        assert!(!app.handle_key(press(KeyCode::Char(' ')), started, &mut ui_sync));
+        assert!(!app.handle_key(press(KeyCode::Char('n')), started, &mut ui_sync));
+        for ch in "fast note".chars() {
+            assert!(!app.handle_key(press(KeyCode::Char(ch)), started, &mut ui_sync));
+        }
+        assert!(!app.handle_key(press(KeyCode::Enter), started, &mut ui_sync));
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "TUI input must never freeze on a stalled server (took {elapsed:?})"
+        );
+        assert_eq!(ui_sync.store().list_notes("run-stalled")?.len(), 1);
+        worker.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

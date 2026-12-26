@@ -366,6 +366,7 @@ func (s *Store) resolveModelBoundInputs(
 	if err != nil {
 		return nil, err
 	}
+	cycleState := map[int64]uint8{modelItemID: 1}
 	bound := make([]BoundInputDTO, 0)
 	for _, q := range quantities {
 		if q.Kind != modelcalc.KindInput || q.Input == nil || q.Input.Shape != modelcalc.ShapeBound || q.Input.Source == nil {
@@ -374,13 +375,82 @@ func (s *Store) resolveModelBoundInputs(
 		if overriddenNonBound[q.Name] {
 			continue
 		}
-		resolved, err := s.resolveSingleBoundInput(ctx, access, modelItemID, q.Name, *q.Input.Source, storedLinks[q.Name], now)
+		resolved, err := s.resolveSingleBoundInput(ctx, access, modelItemID, q.Name, *q.Input.Source, storedLinks[q.Name], cycleState, now)
 		if err != nil {
 			return nil, err
 		}
 		bound = append(bound, resolved)
 	}
 	return bound, nil
+}
+
+// copyModelBindingLinks copies live link-based bindings from srcVersionID onto the newly created model's version 1,
+// returning any bound quantity names that still require relinking by the new owner.
+func (s *Store) copyModelBindingLinks(ctx context.Context, srcVersionID, dstItemID int64, dstOwner *AccountIdentity, now time.Time) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT b.quantity_name, b.source_project_uuid::text, b.source_link_id,
+		       CASE WHEN l.id IS NOT NULL AND i.expires_at > $2 THEN TRUE ELSE FALSE END AS link_live
+		FROM dw_uncertainty_model_input_bindings b
+		LEFT JOIN dw_item_links l ON l.id = b.source_link_id
+		LEFT JOIN dw_items i ON i.id = l.item_id
+		WHERE b.version_id = $1
+		ORDER BY b.id ASC
+	`, srcVersionID, now)
+	if err != nil {
+		return nil, fmt.Errorf("load source model bindings for copy: %w", err)
+	}
+	type bindingCopy struct {
+		quantity   string
+		sourceUUID string
+		linkID     *int64
+		linkLive   bool
+	}
+	var bindings []bindingCopy
+	for rows.Next() {
+		var b bindingCopy
+		if err := rows.Scan(&b.quantity, &b.sourceUUID, &b.linkID, &b.linkLive); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		bindings = append(bindings, b)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(bindings) == 0 {
+		return nil, nil
+	}
+
+	var dstVersionID int64
+	if err := s.pool.QueryRow(ctx, `
+		SELECT v.id
+		FROM dw_uncertainty_model_versions v
+		JOIN dw_uncertainty_models m ON m.id = v.model_id
+		WHERE m.item_id = $1 AND v.version_number = 1
+	`, dstItemID).Scan(&dstVersionID); err != nil {
+		return nil, fmt.Errorf("lookup copied model version: %w", err)
+	}
+
+	var relinkRequired []string
+	for _, b := range bindings {
+		if b.linkID != nil && b.linkLive {
+			if _, err := s.pool.Exec(ctx, `
+				UPDATE dw_uncertainty_model_input_bindings
+				SET source_link_id = $3
+				WHERE version_id = $1 AND quantity_name = $2
+			`, dstVersionID, b.quantity, *b.linkID); err != nil {
+				return nil, fmt.Errorf("preserve copied binding link: %w", err)
+			}
+			continue
+		}
+		// Without a live link, access only works if the copier owns the target item.
+		target, err := s.lookupBoundTargetItem(ctx, b.sourceUUID, now)
+		if err != nil || dstOwner == nil || target.OwnerPrincipalID == nil || *target.OwnerPrincipalID != dstOwner.PrincipalID {
+			relinkRequired = append(relinkRequired, b.quantity)
+		}
+	}
+	return relinkRequired, nil
 }
 
 func collectOverriddenNonBound(overrides []ModelInputOverrideDTO) (map[string]bool, error) {
@@ -426,6 +496,7 @@ func (s *Store) resolveSingleBoundInput(
 	quantityName string,
 	src modelcalc.InputSource,
 	storedLinkID *int64,
+	cycleState map[int64]uint8,
 	now time.Time,
 ) (BoundInputDTO, error) {
 	if err := validateUUID(src.ProjectUUID, "source.projectUuid"); err != nil {
@@ -447,7 +518,7 @@ func (s *Store) resolveSingleBoundInput(
 	case modelcalc.SourceCounterForecast:
 		return s.resolveCounterForecastBound(ctx, quantityName, dtoSrc, src.Field, target, now)
 	case modelcalc.SourceModelOutput:
-		if err := s.detectLinkedModelCycle(ctx, modelItemID, target.ID, map[int64]bool{modelItemID: true}, now); err != nil {
+		if err := s.detectLinkedModelCycle(ctx, modelItemID, target.ID, cycleState, now); err != nil {
 			return BoundInputDTO{}, err
 		}
 		return s.resolveModelOutputBound(ctx, quantityName, dtoSrc, string(src.Field), target)
@@ -480,11 +551,16 @@ func (s *Store) lookupBoundTargetItem(ctx context.Context, targetUUID string, no
 	return rec, nil
 }
 
-func (s *Store) detectLinkedModelCycle(ctx context.Context, rootItemID, currentItemID int64, visited map[int64]bool, now time.Time) error {
-	if currentItemID == rootItemID || visited[currentItemID] {
+// detectLinkedModelCycle uses 3-color DFS (0=unvisited, 1=visiting/in-stack, 2=visited/acyclic)
+// so diamond DAGs (shared dependencies or multiple outputs from the same model) succeed.
+func (s *Store) detectLinkedModelCycle(ctx context.Context, rootItemID, currentItemID int64, state map[int64]uint8, now time.Time) error {
+	if currentItemID == rootItemID || state[currentItemID] == 1 {
 		return newProblem(400, CodeInvalid, "Cyclic linked model", "Linked model inputs contain a cycle.")
 	}
-	visited[currentItemID] = true
+	if state[currentItemID] == 2 {
+		return nil
+	}
+	state[currentItemID] = 1
 	rows, err := s.pool.Query(ctx, `
 		SELECT b.source_project_uuid::text
 		FROM dw_uncertainty_models um
@@ -510,10 +586,11 @@ func (s *Store) detectLinkedModelCycle(ctx context.Context, rootItemID, currentI
 		if err != nil {
 			continue
 		}
-		if err := s.detectLinkedModelCycle(ctx, rootItemID, next.ID, visited, now); err != nil {
+		if err := s.detectLinkedModelCycle(ctx, rootItemID, next.ID, state, now); err != nil {
 			return err
 		}
 	}
+	state[currentItemID] = 2
 	return nil
 }
 

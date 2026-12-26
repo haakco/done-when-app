@@ -6,7 +6,7 @@ import { DownloadMenu } from "../components/DownloadMenu";
 import { Field } from "../components/Field";
 import { ReadOnlyNotice, WriteError } from "../components/ItemStates";
 import { LiveLine } from "../components/LiveLine";
-import { KeepInMyItems, LinksAndExpiry } from "../components/OwnerSettings";
+import { DeleteItemSection, KeepInMyItems, LinksAndExpiry } from "../components/OwnerSettings";
 import { Progress } from "../components/Progress";
 import { ItemHeader } from "../components/ItemHeader";
 import { StatusBadge } from "../components/StatusBadge";
@@ -67,6 +67,7 @@ export function DashboardView({ data, access, read, live, showOwnerTools, ownerR
           <div className="more__body">
             <KeepInMyItems data={data} access={access} kind="dashboard" meta={dashboard} />
             <LinksAndExpiry data={data} access={access} kind="dashboard" meta={dashboard} />
+            <DeleteItemSection data={data} access={access} kind="dashboard" itemUuid={dashboard.itemUuid} itemName="Dashboard" />
           </div>
         </details>
       ) : null}
@@ -162,7 +163,14 @@ function CounterEntry({ access, read, item }: { access: ItemAccess; read: AppIte
     <>
       {counter.status === "completed" ? <StatusBadge status="completed" /> : null}
       <p className="entry__headline">{summary.headline}</p>
-      <Progress label={`${counter.name} progress`} current={counter.latestValue} start={counter.startValue} target={counter.targetValue} unit={counter.unit} />
+      <Progress
+        label={`${counter.name} progress`}
+        current={counter.latestValue}
+        start={counter.startValue}
+        target={counter.targetValue}
+        unit={counter.unit}
+        percent={counter.progressPercent}
+      />
       {live.freshness !== "fresh" ? <p className="small muted">Showing the last forecast.</p> : null}
     </>
   );

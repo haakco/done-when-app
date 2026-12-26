@@ -228,7 +228,9 @@ impl SyncClient {
         Ok(self.store.get_run(run_id)?.unwrap_or(updated))
     }
 
-    pub fn record_events(
+    /// Record timing events locally in SQLite and enqueue them in the outbox without
+    /// performing any synchronous network I/O (ideal for responsive TUIs).
+    pub fn record_events_local(
         &mut self,
         run_id: &str,
         events: Vec<AppendEventItem>,
@@ -265,11 +267,21 @@ impl SyncClient {
             enqueue_op_conn(tx, Some(run_id), OutboxOpKind::AppendEvents, &payload, now)?;
             Ok(inserted)
         })?;
+        Ok(self.store.list_events(run_id).unwrap_or(local_events))
+    }
+
+    pub fn record_events(
+        &mut self,
+        run_id: &str,
+        events: Vec<AppendEventItem>,
+    ) -> ClientResult<Vec<TimingEvent>> {
+        let local_events = self.record_events_local(run_id, events)?;
         let _ = self.flush_outbox();
         Ok(self.store.list_events(run_id).unwrap_or(local_events))
     }
 
-    pub fn save_note(
+    /// Persist a note locally in SQLite and enqueue it in the outbox without network I/O.
+    pub fn save_note_local(
         &mut self,
         run_id: &str,
         note_id: &str,
@@ -305,6 +317,18 @@ impl SyncClient {
             enqueue_op_conn(tx, Some(run_id), OutboxOpKind::UpsertNote, &payload, now)?;
             Ok(note)
         })?;
+        Ok(note)
+    }
+
+    pub fn save_note(
+        &mut self,
+        run_id: &str,
+        note_id: &str,
+        path: Option<String>,
+        kind: &str,
+        body: &str,
+    ) -> ClientResult<RunNote> {
+        let note = self.save_note_local(run_id, note_id, path, kind, body)?;
         let _ = self.flush_outbox();
         Ok(self
             .store
@@ -391,7 +415,8 @@ impl SyncClient {
         self.store.list_ratings(run_id)
     }
 
-    pub fn finish_run(
+    /// Finish a run locally in SQLite and enqueue `FinishRun` in the outbox without network I/O.
+    pub fn finish_run_local(
         &mut self,
         run_id: &str,
         completed_at: Option<DateTime<Utc>>,
@@ -418,6 +443,16 @@ impl SyncClient {
             enqueue_op_conn(tx, Some(run_id), OutboxOpKind::FinishRun, &payload, now)?;
             Ok(run)
         })?;
+        Ok(updated)
+    }
+
+    pub fn finish_run(
+        &mut self,
+        run_id: &str,
+        completed_at: Option<DateTime<Utc>>,
+        summary: FinishSummary,
+    ) -> ClientResult<MeetingRun> {
+        let updated = self.finish_run_local(run_id, completed_at, summary)?;
         let _ = self.flush_outbox();
         Ok(self.store.get_run(run_id)?.unwrap_or(updated))
     }
@@ -508,7 +543,12 @@ impl SyncClient {
             OutboxOpKind::SaveMeetingType => {
                 let payload: SaveMeetingTypePayload = from_json(&op.payload_json)?;
                 let resp = self.api.save_meeting_type(&payload.id, &payload.req)?;
-                self.store.upsert_meeting_type(&resp.meeting_type)?;
+                if !self
+                    .store
+                    .has_unsent_meeting_type_op_after(&payload.id, Some(op.seq))?
+                {
+                    self.store.upsert_meeting_type(&resp.meeting_type)?;
+                }
                 Ok(())
             }
             OutboxOpKind::DeleteMeetingType => {
@@ -522,7 +562,7 @@ impl SyncClient {
                 let req: CreateRunRequest = from_json(&op.payload_json)?;
                 match self.api.create_run(&req) {
                     Ok(resp) => {
-                        self.store.upsert_run(&resp.run)?;
+                        self.merge_server_run_preserving_unsent(&resp.run, Some(op.seq))?;
                         for ev in &resp.events {
                             self.store.upsert_event(ev)?;
                         }
@@ -539,7 +579,7 @@ impl SyncClient {
             OutboxOpKind::UpdateBounds => {
                 let payload: UpdateBoundsPayload = from_json(&op.payload_json)?;
                 let resp = self.api.update_bounds(&payload.run_id, &payload.req)?;
-                self.store.upsert_run(&resp.run)?;
+                self.merge_server_run_preserving_unsent(&resp.run, Some(op.seq))?;
                 Ok(())
             }
             OutboxOpKind::AppendEvents => {
@@ -560,7 +600,12 @@ impl SyncClient {
                 let resp = self
                     .api
                     .upsert_note(&payload.run_id, &payload.note_id, &payload.req)?;
-                self.store.upsert_note_if_newer(&resp.note)?;
+                if !self
+                    .store
+                    .has_unsent_note_op(&payload.run_id, &payload.note_id, Some(op.seq))?
+                {
+                    self.store.upsert_note_if_newer(&resp.note)?;
+                }
                 self.store.set_run_change_seq(
                     &payload.run_id,
                     resp.change_seq,
@@ -571,7 +616,13 @@ impl SyncClient {
             OutboxOpKind::UpsertRollCall => {
                 let payload: UpsertRollCallPayload = from_json(&op.payload_json)?;
                 let resp = self.api.upsert_roll_call(&payload.run_id, &payload.req)?;
-                self.store.upsert_roll_call_if_newer(&resp.roll_call)?;
+                if !self.store.has_unsent_op_after(
+                    &payload.run_id,
+                    OutboxOpKind::UpsertRollCall,
+                    op.seq,
+                )? {
+                    self.store.upsert_roll_call_if_newer(&resp.roll_call)?;
+                }
                 self.store.set_run_change_seq(
                     &payload.run_id,
                     resp.change_seq,
@@ -587,7 +638,11 @@ impl SyncClient {
                     resp.change_seq,
                     resp.server_time,
                 )?;
-                if !self.has_later_op(&payload.run_id, OutboxOpKind::UpdateRatings, op.seq)? {
+                if !self.store.has_unsent_op_after(
+                    &payload.run_id,
+                    OutboxOpKind::UpdateRatings,
+                    op.seq,
+                )? {
                     self.store.replace_ratings(&payload.run_id, &resp.ratings)?;
                 }
                 Ok(())
@@ -595,7 +650,7 @@ impl SyncClient {
             OutboxOpKind::FinishRun => {
                 let payload: FinishRunPayload = from_json(&op.payload_json)?;
                 let resp = self.api.finish_run(&payload.run_id, &payload.req)?;
-                self.store.upsert_run(&resp.run)?;
+                self.merge_server_run_preserving_unsent(&resp.run, Some(op.seq))?;
                 Ok(())
             }
             OutboxOpKind::DeleteRun => {
@@ -608,11 +663,63 @@ impl SyncClient {
         }
     }
 
-    fn has_later_op(&self, run_id: &str, kind: OutboxOpKind, after_seq: i64) -> ClientResult<bool> {
-        let ops = self.store.list_outbox_ops()?;
-        Ok(ops.iter().any(|op| {
-            op.seq > after_seq && op.op_kind == kind && op.run_id.as_deref() == Some(run_id)
-        }))
+    /// Merge a server `MeetingRun` into local SQLite without overwriting fields owned by
+    /// still-unsent (pending or parked) local outbox entries.
+    fn merge_server_run_preserving_unsent(
+        &self,
+        server_run: &MeetingRun,
+        after_seq: Option<i64>,
+    ) -> ClientResult<()> {
+        let run_id = &server_run.id;
+        let has_delete = match after_seq {
+            Some(seq) => self
+                .store
+                .has_unsent_op_after(run_id, OutboxOpKind::DeleteRun, seq)?,
+            None => self.store.has_unsent_op(run_id, OutboxOpKind::DeleteRun)?,
+        };
+        if has_delete {
+            return Ok(());
+        }
+        let has_bounds = match after_seq {
+            Some(seq) => {
+                self.store
+                    .has_unsent_op_after(run_id, OutboxOpKind::UpdateBounds, seq)?
+            }
+            None => self
+                .store
+                .has_unsent_op(run_id, OutboxOpKind::UpdateBounds)?,
+        };
+        let has_finish = match after_seq {
+            Some(seq) => self
+                .store
+                .has_unsent_op_after(run_id, OutboxOpKind::FinishRun, seq)?,
+            None => self.store.has_unsent_op(run_id, OutboxOpKind::FinishRun)?,
+        };
+        let has_events = match after_seq {
+            Some(seq) => {
+                self.store
+                    .has_unsent_op_after(run_id, OutboxOpKind::AppendEvents, seq)?
+            }
+            None => self
+                .store
+                .has_unsent_op(run_id, OutboxOpKind::AppendEvents)?,
+        };
+
+        let mut merged = server_run.clone();
+        if let Some(local) = self.store.get_run(run_id)? {
+            if has_bounds {
+                merged.started_at = local.started_at;
+                merged.duration_minutes = local.duration_minutes;
+            }
+            if has_finish && local.completed_at.is_some() {
+                merged.completed_at = local.completed_at;
+                merged.finish_summary = local.finish_summary;
+            }
+            if has_events {
+                merged.active_path = local.active_path;
+            }
+        }
+        self.store.upsert_run(&merged)
     }
 
     /// Fetch the library overview from the server and update the cached latest run ID.
@@ -624,6 +731,22 @@ impl SyncClient {
             self.store.set_latest_run_id(Some(latest))?;
         }
         Ok(view)
+    }
+
+    /// Fetch the latest meeting type from the server without overwriting unsent local mutations.
+    pub fn pull_meeting_type(&mut self, id: &str) -> ClientResult<MeetingType> {
+        if self.store.has_unsent_meeting_type_op(id)? {
+            return self
+                .store
+                .get_meeting_type(id)?
+                .filter(|mt| mt.deleted_at.is_none())
+                .ok_or_else(|| {
+                    ClientError::NotFound(format!("meeting type {id} is deleted locally"))
+                });
+        }
+        let resp = self.api.get_meeting_type(id)?;
+        self.store.upsert_meeting_type_if_clean(&resp.meeting_type)?;
+        Ok(resp.meeting_type)
     }
 
     /// Fetch a run snapshot incrementally using the server-confirmed `last_pulled_seq`.
@@ -646,24 +769,57 @@ impl SyncClient {
 
     fn apply_snapshot(&mut self, snap: &RunSnapshot, pulled_seq: Option<i64>) -> ClientResult<()> {
         let run_id = &snap.run.id;
-        let has_pending_ratings = self
+        if self.store.has_unsent_op(run_id, OutboxOpKind::DeleteRun)? {
+            return Ok(());
+        }
+        let has_unsent_ratings = self
             .store
-            .has_pending_op(run_id, OutboxOpKind::UpdateRatings)?;
-        let has_pending_bounds = self
+            .has_unsent_op(run_id, OutboxOpKind::UpdateRatings)?;
+        let has_unsent_bounds = self
             .store
-            .has_pending_op(run_id, OutboxOpKind::UpdateBounds)?;
-        let has_pending_finish = self.store.has_pending_op(run_id, OutboxOpKind::FinishRun)?;
-        self.store.transaction(|tx| {
-            if (!has_pending_bounds && !has_pending_finish) || get_run_conn(tx, run_id)?.is_none() {
-                upsert_run_conn(tx, &snap.run)?;
+            .has_unsent_op(run_id, OutboxOpKind::UpdateBounds)?;
+        let has_unsent_finish = self.store.has_unsent_op(run_id, OutboxOpKind::FinishRun)?;
+        let has_unsent_events = self
+            .store
+            .has_unsent_op(run_id, OutboxOpKind::AppendEvents)?;
+        let has_unsent_roll_call = self
+            .store
+            .has_unsent_op(run_id, OutboxOpKind::UpsertRollCall)?;
+
+        let mut protected_notes = HashSet::new();
+        for note in &snap.notes {
+            if self.store.has_unsent_note_op(run_id, &note.id, None)? {
+                protected_notes.insert(note.id.clone());
             }
+        }
+
+        self.store.transaction(|tx| {
+            let mut merged_run = snap.run.clone();
+            if let Some(local) = get_run_conn(tx, run_id)? {
+                if has_unsent_bounds {
+                    merged_run.started_at = local.started_at;
+                    merged_run.duration_minutes = local.duration_minutes;
+                }
+                if has_unsent_finish && local.completed_at.is_some() {
+                    merged_run.completed_at = local.completed_at;
+                    merged_run.finish_summary = local.finish_summary;
+                }
+                if has_unsent_events {
+                    merged_run.active_path = local.active_path;
+                }
+            }
+            upsert_run_conn(tx, &merged_run)?;
             for ev in &snap.events {
                 upsert_event_conn(tx, ev)?;
             }
             for note in &snap.notes {
-                upsert_note_if_newer_conn(tx, note)?;
+                if !protected_notes.contains(&note.id) {
+                    upsert_note_if_newer_conn(tx, note)?;
+                }
             }
-            if let Some(rc) = &snap.roll_call {
+            if !has_unsent_roll_call
+                && let Some(rc) = &snap.roll_call
+            {
                 upsert_roll_call_if_newer_conn(tx, rc)?;
             }
             if let Some(seq) = pulled_seq
@@ -673,7 +829,7 @@ impl SyncClient {
             }
             Ok(())
         })?;
-        if !has_pending_ratings {
+        if !has_unsent_ratings {
             self.store.replace_ratings(run_id, &snap.ratings)?;
         }
         Ok(())

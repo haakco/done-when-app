@@ -264,7 +264,7 @@ func importObservationsTx(ctx context.Context, tx pgx.Tx, list []ExportObservati
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO dw_measurement_observations (uuid, item_id, project_id, series_id, run_id, idempotency_key, observed_at, value, created_at)
 			VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9)
-			ON CONFLICT (uuid) DO NOTHING
+			ON CONFLICT (project_id, uuid) DO NOTHING
 		`, o.UUID, itemID, projID, seriesID, runID, o.IdempotencyKey, o.ObservedAt, o.Value, o.CreatedAt); err != nil {
 			return fmt.Errorf("import observation %s: %w", o.UUID, err)
 		}

@@ -76,15 +76,54 @@ function unitOf(project: AppMeasurementProject): string {
 
 export function toCounter(
   read: AppItemRead,
-  observations: readonly { observedAt: string; value: number }[],
+  observations: readonly { observedAt: string; value: number; observationUuid?: string }[],
   run: AppForecastRun | null,
   storyTruncated = false,
 ): Counter {
   const project = projectOf(read);
   const measurements = observations
-    .map((row): Measurement => ({ measuredAt: row.observedAt, value: row.value }))
+    .map((row): Measurement => ({
+      measuredAt: row.observedAt,
+      value: row.value,
+      ...(row.observationUuid ? { observationUuid: row.observationUuid } : {}),
+    }))
     .sort((a, b) => Date.parse(a.measuredAt) - Date.parse(b.measuredAt));
   const method = project.run.forecastMethod === APP_FORECAST_METHODS.seasonal7Day ? APP_FORECAST_METHODS.seasonal7Day : DEFAULT_FORECAST_METHOD;
+  const projectExt = project as AppMeasurementProject & {
+    startValue?: number;
+    progressPercent?: number;
+    progress?: { percent?: number };
+    target?: AppMeasurementProject["target"] & { startValue?: number };
+  };
+  const explicitStartValue =
+    typeof projectExt.startValue === "number" && Number.isFinite(projectExt.startValue)
+      ? projectExt.startValue
+      : typeof projectExt.target?.startValue === "number" && Number.isFinite(projectExt.target.startValue)
+        ? projectExt.target.startValue
+        : null;
+  const counterProgressExt = read.counterProgress as
+    | (NonNullable<AppItemRead["counterProgress"]> & { progressPercent?: number })
+    | undefined;
+  const serverPercentRaw =
+    counterProgressExt?.progressPercent ??
+    counterProgressExt?.percent ??
+    projectExt.progressPercent ??
+    projectExt.progress?.percent;
+  const progressPercent =
+    typeof serverPercentRaw === "number" && Number.isFinite(serverPercentRaw)
+      ? serverPercentRaw
+      : null;
+  const startValue =
+    explicitStartValue !== null
+      ? explicitStartValue
+      : storyTruncated
+        ? 0
+        : (measurements[0]?.value ?? 0);
+  const latestValue =
+    measurements.at(-1)?.value ??
+    (typeof read.counterProgress?.current === "number" && Number.isFinite(read.counterProgress.current)
+      ? read.counterProgress.current
+      : 0);
   return {
     ...metaOf(read),
     name: project.name,
@@ -95,8 +134,9 @@ export function toCounter(
     completedAt: project.target?.completedAt ?? project.delivery.completedAt ?? null,
     measurements,
     measurementsTruncated: storyTruncated && measurements.length >= STORY_MEASUREMENT_LIMIT,
-    startValue: measurements[0]?.value ?? 0,
-    latestValue: measurements.at(-1)?.value ?? 0,
+    startValue,
+    latestValue,
+    progressPercent,
     forecast: run ? toForecast(run) : null,
     method,
     runSimilar: project.run.similar,
@@ -217,6 +257,8 @@ export function counterCreateRequest(draft: CounterDraft): AppItemCreateRequest 
     measurementProject: {
       kind: APP_MEASUREMENT_PROJECT_KINDS.deadlineForecast,
       name: draft.name,
+      startValue: draft.startValue,
+      startedAt: draft.startedAt,
       series: [
         {
           seriesCode: COUNTER_SERIES_CODE,
@@ -234,7 +276,7 @@ export function counterCreateRequest(draft: CounterDraft): AppItemCreateRequest 
         state: "active",
       },
     },
-  };
+  } as unknown as AppItemCreateRequest;
 }
 
 export function projectCreateRequest(draft: ProjectDraft): AppItemCreateRequest {

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -11,7 +12,9 @@ import (
 
 // Store implements service.Repository backed by PostgreSQL via pgxpool.
 type Store struct {
-	pool *pgxpool.Pool
+	pool              *pgxpool.Pool
+	claimedLinksMu    sync.Mutex
+	claimedLinksReady bool
 }
 
 // New constructs a Store over an initialized pgxpool.Pool.

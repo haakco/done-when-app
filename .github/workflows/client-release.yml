@@ -1,19 +1,19 @@
 # Unified client release pipeline for Done When.
 #
 # Custd app-delivery serves ONE latest verified app_client_releases manifest per host
-# (max 64 files, 512 MiB total). Publishing desktop installers separately from the CLI
-# would hide the CLI from https://done-when.custd.dev/downloads, so CLI, Tauri desktop,
-# and (when present) the Swift macOS app all ship from this single workflow.
+# (max 64 files, 512 MiB total). Publishing CLI or desktop installers separately would
+# hide the omitted artifacts from https://done-when.custd.dev/downloads, so CLI and
+# Tauri desktop installers always ship together from this single workflow.
 #
-# - Tag push (`v*`, `client-v*`, `cli-v*`): fail-closed signing gate, signed builds,
-#   and publish to Custd /downloads.
+# - Tag push (`v*`, `client-v*`): fail-closed signing gate, signed CLI + Tauri desktop
+#   builds, and publish to Custd /downloads in one manifest.
 # - `workflow_dispatch`: builds all artifacts UNSIGNED and uploads them as GitHub
 #   Actions artifacts only; never publishes to /downloads.
 name: client-release
 
 on:
   push:
-    tags: ["v*", "client-v*", "cli-v*"]
+    tags: ["v*", "client-v*"]
   workflow_dispatch:
     inputs:
       version:
@@ -21,11 +21,6 @@ on:
         type: string
         required: false
         default: "0.0.0-test"
-      include_macos_swift:
-        description: "Also build the Swift macOS app (apps/macos)"
-        type: boolean
-        required: false
-        default: true
 
 permissions:
   contents: read
@@ -36,32 +31,19 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       publish: ${{ steps.meta.outputs.publish }}
-      is_cli_only: ${{ steps.meta.outputs.is_cli_only }}
-      build_macos_swift: ${{ steps.meta.outputs.build_macos_swift }}
-      has_apple_signing: ${{ steps.secrets_check.outputs.has_apple_signing }}
-      has_windows_signing: ${{ steps.secrets_check.outputs.has_windows_signing }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          sparse-checkout: apps/macos
       - name: Compute release metadata
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
-          INPUT_INCLUDE_MACOS_SWIFT: ${{ inputs.include_macos_swift }}
         run: |
           set -euo pipefail
           publish=false
-          is_cli_only=false
           if [[ "$EVENT_NAME" == "push" ]]; then
             publish=true
             case "$REF_NAME" in
-              cli-v*)
-                is_cli_only=true
-                version="${REF_NAME#cli-v}"
-                ;;
               client-v*)
                 version="${REF_NAME#client-v}"
                 ;;
@@ -75,7 +57,6 @@ jobs:
             esac
           else
             version="${INPUT_VERSION:-0.0.0-test}"
-            version="${version#cli-v}"
             version="${version#client-v}"
             version="${version#v}"
           fi
@@ -85,26 +66,15 @@ jobs:
             exit 1
           fi
 
-          build_macos_swift=false
-          if [[ "$is_cli_only" == "false" && -d apps/macos ]]; then
-            if [[ "$EVENT_NAME" == "push" || "$INPUT_INCLUDE_MACOS_SWIFT" == "true" ]]; then
-              build_macos_swift=true
-            fi
-          fi
-
           {
             echo "version=$version"
             echo "publish=$publish"
-            echo "is_cli_only=$is_cli_only"
-            echo "build_macos_swift=$build_macos_swift"
           } >> "$GITHUB_OUTPUT"
-          echo "version=$version publish=$publish is_cli_only=$is_cli_only build_macos_swift=$build_macos_swift"
+          echo "version=$version publish=$publish"
 
       - name: Verify required signing and publish secrets (fail-closed)
-        id: secrets_check
         if: steps.meta.outputs.publish == 'true'
         env:
-          IS_CLI_ONLY: ${{ steps.meta.outputs.is_cli_only }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -117,19 +87,18 @@ jobs:
           CUSTD_DEPLOY_CLIENT_SECRET: ${{ secrets.CUSTD_DEPLOY_CLIENT_SECRET }}
         run: |
           set -euo pipefail
-          required=(CUSTD_DEPLOY_CLIENT_ID CUSTD_DEPLOY_CLIENT_SECRET)
-          if [[ "$IS_CLI_ONLY" != "true" ]]; then
-            required+=(
-              APPLE_CERTIFICATE
-              APPLE_CERTIFICATE_PASSWORD
-              APPLE_SIGNING_IDENTITY
-              APPLE_API_KEY
-              APPLE_API_ISSUER
-              APPLE_API_KEY_ID
-              WINDOWS_CERTIFICATE
-              WINDOWS_CERTIFICATE_PASSWORD
-            )
-          fi
+          required=(
+            CUSTD_DEPLOY_CLIENT_ID
+            CUSTD_DEPLOY_CLIENT_SECRET
+            APPLE_CERTIFICATE
+            APPLE_CERTIFICATE_PASSWORD
+            APPLE_SIGNING_IDENTITY
+            APPLE_API_KEY
+            APPLE_API_ISSUER
+            APPLE_API_KEY_ID
+            WINDOWS_CERTIFICATE
+            WINDOWS_CERTIFICATE_PASSWORD
+          )
           missing=()
           for name in "${required[@]}"; do
             if [[ -z "${!name:-}" ]]; then
@@ -141,20 +110,6 @@ jobs:
             echo "See docs/RELEASE-SIGNING.md for setup. Use workflow_dispatch for unsigned test builds." >&2
             exit 1
           fi
-
-          has_apple_signing=false
-          if [[ -n "${APPLE_CERTIFICATE:-}" && -n "${APPLE_CERTIFICATE_PASSWORD:-}" && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-            has_apple_signing=true
-          fi
-          has_windows_signing=false
-          if [[ -n "${WINDOWS_CERTIFICATE:-}" && -n "${WINDOWS_CERTIFICATE_PASSWORD:-}" ]]; then
-            has_windows_signing=true
-          fi
-          {
-            echo "has_apple_signing=$has_apple_signing"
-            echo "has_windows_signing=$has_windows_signing"
-          } >> "$GITHUB_OUTPUT"
-          echo "has_apple_signing=$has_apple_signing has_windows_signing=$has_windows_signing"
 
   cli:
     needs: prepare
@@ -180,7 +135,6 @@ jobs:
       - name: Sign macOS CLI binary
         if: >-
           needs.prepare.outputs.publish == 'true' &&
-          needs.prepare.outputs.has_apple_signing == 'true' &&
           startsWith(matrix.os, 'macos-')
         env:
           TARGET: ${{ matrix.target }}
@@ -212,7 +166,6 @@ jobs:
       - name: Sign Windows CLI binary
         if: >-
           needs.prepare.outputs.publish == 'true' &&
-          needs.prepare.outputs.has_windows_signing == 'true' &&
           matrix.os == 'windows-latest'
         shell: pwsh
         env:
@@ -299,7 +252,6 @@ jobs:
 
   desktop:
     needs: prepare
-    if: needs.prepare.outputs.is_cli_only != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -475,123 +427,9 @@ jobs:
           path: bundle-out/*
           if-no-files-found: error
 
-  macos-swift:
-    needs: prepare
-    if: needs.prepare.outputs.build_macos_swift == 'true'
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Select Xcode 16+ / Swift 6 toolchain
-        run: |
-          best_dir=""
-          best_major=0
-          best_minor=0
-          for app in /Applications/Xcode*.app; do
-            [ -d "$app/Contents/Developer" ] || continue
-            ver=$(DEVELOPER_DIR="$app/Contents/Developer" xcodebuild -version 2>/dev/null | sed -n 's/^Xcode \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p' | head -n 1)
-            [ -n "$ver" ] || continue
-            major=${ver%% *}
-            minor=${ver#* }
-            if [ "$major" -ge 16 ]; then
-              if [ "$major" -gt "$best_major" ] || { [ "$major" -eq "$best_major" ] && [ "$minor" -gt "$best_minor" ]; }; then
-                best_major=$major
-                best_minor=$minor
-                best_dir="$app/Contents/Developer"
-              fi
-            fi
-          done
-          if [ -n "$best_dir" ]; then
-            echo "DEVELOPER_DIR=$best_dir" >> "$GITHUB_ENV"
-            export DEVELOPER_DIR="$best_dir"
-          fi
-          xcodebuild -version
-          swift --version
-          swift_major=$(swift --version | sed -n 's/.*Swift version \([0-9][0-9]*\)\..*/\1/p' | head -n 1)
-          if [ -z "$swift_major" ] || [ "$swift_major" -lt 6 ]; then
-            echo "Swift 6+ is required to build apps/macos" >&2
-            exit 1
-          fi
-
-      - name: Configure macOS signing and notarization
-        if: needs.prepare.outputs.publish == 'true'
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_KEY_SECRET: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-        run: |
-          set -euo pipefail
-          cert_path="$RUNNER_TEMP/swift-apple-cert.p12"
-          keychain="$RUNNER_TEMP/swift-build.keychain-db"
-          key_path="$RUNNER_TEMP/swift-AuthKey_${APPLE_API_KEY_ID}.p8"
-          keychain_password="$(openssl rand -hex 24)"
-          echo "::add-mask::$keychain_password"
-
-          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$cert_path"
-          security create-keychain -p "$keychain_password" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$cert_path" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
-          security list-keychains -d user -s "$keychain" login.keychain-db
-
-          if [[ "$APPLE_API_KEY_SECRET" == *"BEGIN PRIVATE KEY"* ]]; then
-            printf '%s\n' "$APPLE_API_KEY_SECRET" > "$key_path"
-          else
-            printf '%s' "$APPLE_API_KEY_SECRET" | base64 --decode > "$key_path"
-          fi
-          chmod 600 "$key_path"
-
-          {
-            echo "MACOS_SIGN_IDENTITY=$APPLE_SIGNING_IDENTITY"
-            echo "APPLE_API_KEY_PATH=$key_path"
-            echo "APPLE_API_KEY_ID=$APPLE_API_KEY_ID"
-            echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
-            echo "SWIFT_TEMP_KEYCHAIN=$keychain"
-            echo "SWIFT_TEMP_CERT=$cert_path"
-          } >> "$GITHUB_ENV"
-
-      - name: Install librsvg and ImageMagick for icon rendering
-        run: brew install librsvg imagemagick
-
-      - name: Build and package MeetingHUD.app
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          PUBLISH: ${{ needs.prepare.outputs.publish }}
-        run: |
-          set -euo pipefail
-          if [[ "$PUBLISH" == "true" ]]; then
-            out="$PWD/apps/macos/dist/DoneWhenMeetings-${VERSION}-darwin-arm64.zip"
-          else
-            out="$PWD/apps/macos/dist/DoneWhenMeetings-${VERSION}-darwin-unsigned.zip"
-          fi
-          BUNDLE_ZIP_OUT="$out" bash apps/macos/Scripts/bundle.sh release
-          echo "SWIFT_ZIP=$out" >> "$GITHUB_ENV"
-
-      - name: Clean up temporary signing material
-        if: always()
-        run: |
-          if [[ -n "${SWIFT_TEMP_KEYCHAIN:-}" ]]; then
-            security delete-keychain "$SWIFT_TEMP_KEYCHAIN" 2>/dev/null || true
-          fi
-          rm -f "${SWIFT_TEMP_CERT:-}" "${APPLE_API_KEY_PATH:-}"
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: macos-swift
-          path: ${{ env.SWIFT_ZIP }}
-          if-no-files-found: error
-
   publish:
-    needs: [prepare, cli, desktop, macos-swift]
-    if: >-
-      always() &&
-      needs.prepare.outputs.publish == 'true' &&
-      needs.cli.result == 'success' &&
-      (needs.desktop.result == 'success' || needs.desktop.result == 'skipped') &&
-      (needs.macos-swift.result == 'success' || needs.macos-swift.result == 'skipped')
+    needs: [prepare, cli, desktop]
+    if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -614,18 +452,9 @@ jobs:
           cp dist/cli-x86_64-apple-darwin/* publish/darwin/x86_64/
           cp dist/cli-x86_64-pc-windows-msvc/* publish/windows/x86_64/
 
-          if [[ -d dist/desktop-ubuntu-latest ]]; then
-            cp dist/desktop-ubuntu-latest/* publish/linux/x86_64/
-          fi
-          if [[ -d dist/desktop-macos-15 ]]; then
-            cp dist/desktop-macos-15/* publish/darwin/arm64/
-          fi
-          if [[ -d dist/desktop-windows-latest ]]; then
-            cp dist/desktop-windows-latest/* publish/windows/x86_64/
-          fi
-          if [[ -d dist/macos-swift ]]; then
-            cp dist/macos-swift/* publish/darwin/arm64/
-          fi
+          cp dist/desktop-ubuntu-latest/* publish/linux/x86_64/
+          cp dist/desktop-macos-15/* publish/darwin/arm64/
+          cp dist/desktop-windows-latest/* publish/windows/x86_64/
 
           file_count="$(find publish -type f | wc -l)"
           total_bytes="$(du -sb publish | awk '{print $1}')"

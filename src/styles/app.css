@@ -634,7 +634,7 @@ pre.code {
 
 /* ---- Download menu and imports ---- */
 
-.item__head .item__actions { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.item__head .item__actions { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
 .item__head .item__actions .share-button { margin-left: 0; }
 .download { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .download__menu > summary { list-style: none; }
@@ -642,15 +642,23 @@ pre.code {
 .download__choices {
   position: absolute;
   right: 0;
+  left: auto;
   z-index: 2;
   margin-top: var(--space-2);
   padding: var(--space-3);
   display: grid;
   gap: var(--space-2);
-  width: min(16rem, calc(100vw - 2rem));
+  width: min(16rem, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
   background: var(--color-surface);
   border: var(--border);
   border-radius: var(--radius);
+}
+@media (max-width: 40rem) {
+  .item__head { position: relative; }
+  .item__head .item__actions { width: 100%; justify-content: flex-end; }
+  .download { position: static; }
+  .download__choices { right: 0; left: auto; max-width: calc(100vw - 24px); }
 }
 .download__choices p { margin: 0; }
 .download .status-line { min-height: 0; }

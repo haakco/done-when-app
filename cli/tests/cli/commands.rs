@@ -510,3 +510,78 @@ fn cli_malformed_date_returns_error_without_panicking() {
     assert_eq!(code, 1);
     assert!(err.contains("not a date"), "{err}");
 }
+
+#[test]
+fn f69_delete_item_supports_confirmation_yes_flag_and_all_item_kinds() {
+    let api = FakeApi::start();
+    let dir = temp_config_dir();
+    let base = api.base_url.as_str();
+
+    // Create a counter and a dashboard.
+    let (code, _, err) = run(
+        base,
+        &dir,
+        &["new", "counter", "--name", "TempCounter", "--target", "50"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = run(base, &dir, &["dashboard", "create", "--name", "TempBoard"], "");
+    assert_eq!(code, 0, "{err}");
+
+    // Read-only share link must be refused before deleting.
+    let share = format!("{base}/c/shr-0");
+    let (code, _, err) = run(base, &dir, &["item", "delete", &share, "--yes"], "");
+    assert_eq!(code, 1);
+    assert!(err.contains("read-only"), "{err}");
+    assert_eq!(api.count("DELETE", "/api/v1/app/item"), 0);
+
+    // Without --yes, declining confirmation cancels deletion.
+    let (code, _, err) = run(base, &dir, &["item", "delete", "TempCounter"], "n\n");
+    assert_eq!(code, 1);
+    assert!(err.contains("cancelled"), "{err}");
+    assert_eq!(api.count("DELETE", "/api/v1/app/item"), 0);
+
+    // Confirming interactively with `y` deletes the counter and removes it from store.json.
+    let (code, out, err) = run(
+        base,
+        &dir,
+        &["item", "delete", "TempCounter", "--json"],
+        "y\n",
+    );
+    assert_eq!(code, 0, "{err}");
+    let deleted: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["kind"], "counter");
+    assert_eq!(deleted["name"], "TempCounter");
+    assert_eq!(api.count("DELETE", "/api/v1/app/item"), 1);
+
+    // Top-level `done-when delete --yes` deletes a dashboard without prompt.
+    let (code, out, err) = run(base, &dir, &["delete", "TempBoard", "--yes", "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    let deleted_board: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(deleted_board["deleted"], true);
+    assert_eq!(deleted_board["kind"], "dashboard");
+    assert_eq!(api.count("DELETE", "/api/v1/app/item"), 2);
+
+    // Local store.json no longer lists deleted items.
+    let (code, out, err) = run(base, &dir, &["list", "--json"], "");
+    assert_eq!(code, 0, "{err}");
+    let listed: Value = serde_json::from_str(&out).unwrap();
+    assert!(listed["items"].as_array().unwrap().is_empty(), "{out}");
+
+    // Signed-in owner can delete their own project via `?item=<uuid>`.
+    api.add_project("MyProject", Some(USER_TOKEN));
+    let store = signed_in_store(NEVER as u64);
+    let (code, out, err) = run_with_store(
+        base,
+        &dir,
+        store,
+        &["item", "delete", "MyProject", "--yes", "--json"],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let deleted_proj: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(deleted_proj["deleted"], true);
+    assert_eq!(deleted_proj["kind"], "project");
+    assert_eq!(api.count("DELETE", "/api/v1/app/item"), 3);
+}

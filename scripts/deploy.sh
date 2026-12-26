@@ -1,32 +1,38 @@
 #!/usr/bin/env bash
-# Releases both the Done When Go backend server (Custd Hosting) and the web app
-# (static + prerendered dist) in one pass, then reads back and prints both live versions.
+# Deterministic ordered deploy and convergence verifier for Done When on Custd Hosting.
+#
+# Pushing to `main` automatically queues push deploys for both Hosting apps via GitHub
+# webhook in no fixed order. This script deploys `done-when-ssr` first, waits until it is
+# ready and running on `origin/main`, then deploys `done-when` and verifies both live apps.
 set -euo pipefail
 
-APP="${DONE_WHEN_APP:-done-when}"
+SSR_APP="${DONE_WHEN_SSR_APP:-done-when-ssr}"
+API_APP="${DONE_WHEN_APP:-done-when}"
 COMPANY="${DONE_WHEN_COMPANY:-done-when}"
 ENVIRONMENT="${DONE_WHEN_ENVIRONMENT:-prod}"
 PROFILE="${CUSTD_PROFILE:-}"
 CUSTDCTL="${CUSTDCTL:-custdctl}"
 DRY_RUN=false
-WAIT_SECONDS="${DONE_WHEN_WAIT_SECONDS:-180}"
+WAIT_SECONDS="${DONE_WHEN_WAIT_SECONDS:-300}"
 POLL_INTERVAL="${DONE_WHEN_POLL_INTERVAL:-5}"
 
 usage() {
   cat <<'EOF'
 Usage: scripts/deploy.sh [options]
 
-Builds and deploys both the Done When Go server (Custd Hosting) and the web app
-(./dist), then waits for and prints both live versions.
+Verifies the local Git checkout is clean and matches origin/main, deploys both Custd
+Hosting apps in safe order (done-when-ssr first, then done-when), waits for each app
+to converge on origin/main, and prints both verified live versions.
 
 Options:
-  --dry-run             Print the exact commands without building or deploying
+  --dry-run             Print the exact commands without deploying
   --profile <name>      custdctl operator profile (or set CUSTD_PROFILE)
   --custdctl <path>     Path to custdctl binary (default: custdctl on PATH)
-  --app <slug>          Custd app slug (default: done-when)
+  --ssr-app <slug>      Custd SSR app slug (default: done-when-ssr)
+  --app <slug>          Custd Go API app slug (default: done-when)
   --company <slug>      Custd company slug (default: done-when)
   --environment <slug>  Custd environment slug (default: prod)
-  --wait-seconds <n>    Max seconds to wait for live hosting status (default: 180)
+  --wait-seconds <n>    Max seconds to wait per app for convergence (default: 300)
   -h, --help            Show this help message
 EOF
 }
@@ -53,12 +59,20 @@ while [[ $# -gt 0 ]]; do
       CUSTDCTL="$2"
       shift 2
       ;;
+    --ssr-app)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --ssr-app requires a value" >&2
+        exit 2
+      fi
+      SSR_APP="$2"
+      shift 2
+      ;;
     --app)
       if [[ $# -lt 2 ]]; then
         echo "error: --app requires a value" >&2
         exit 2
       fi
-      APP="$2"
+      API_APP="$2"
       shift 2
       ;;
     --company)
@@ -97,15 +111,36 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if ! [[ "$WAIT_SECONDS" =~ ^[0-9]+$ ]] || (( WAIT_SECONDS <= 0 )); then
+  echo "error: --wait-seconds must be a positive integer (got: $WAIT_SECONDS)" >&2
+  exit 2
+fi
+
+if ! [[ "$POLL_INTERVAL" =~ ^[0-9]+$ ]] || (( POLL_INTERVAL <= 0 )); then
+  echo "error: DONE_WHEN_POLL_INTERVAL must be a positive integer (got: $POLL_INTERVAL)" >&2
+  exit 2
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+
+if ! command -v git >/dev/null 2>&1; then
+  echo "error: git not found on PATH." >&2
+  exit 1
+fi
+if ! command -v node >/dev/null 2>&1; then
+  echo "error: node not found on PATH." >&2
+  exit 1
+fi
+if [[ "$DRY_RUN" != "true" ]] && ! command -v "$CUSTDCTL" >/dev/null 2>&1; then
+  echo "error: custdctl not found ($CUSTDCTL). Pass --custdctl <path> or put custdctl on PATH." >&2
+  exit 1
+fi
 
 COMMON_FLAGS=(--company "$COMPANY")
 if [[ -n "$PROFILE" ]]; then
   COMMON_FLAGS+=(--profile "$PROFILE")
 fi
-
-HOSTING_FLAGS=("${COMMON_FLAGS[@]}" --app "$APP" --environment "$ENVIRONMENT")
 
 run_cmd() {
   if [[ "$DRY_RUN" == "true" ]]; then
@@ -117,88 +152,159 @@ run_cmd() {
   "$@"
 }
 
-if [[ "$DRY_RUN" != "true" ]]; then
-  if ! command -v "$CUSTDCTL" >/dev/null 2>&1; then
-    echo "error: custdctl not found ($CUSTDCTL). Pass --custdctl <path> or put custdctl on PATH." >&2
+# Verify the checkout is clean and matches origin/main before deploying.
+dirty_status="$(git status --porcelain)"
+if [[ "$DRY_RUN" == "true" ]]; then
+  HEAD_SHA="$(git rev-parse HEAD)"
+  TARGET_SHA="$(git rev-parse origin/main 2>/dev/null || echo "$HEAD_SHA")"
+  echo "[dry-run] verify clean working tree and HEAD == origin/main ($TARGET_SHA)"
+  if [[ -n "$dirty_status" ]]; then
+    echo "[dry-run] note: working tree is currently dirty; a real deploy would refuse."
+  fi
+  if [[ "$HEAD_SHA" != "$TARGET_SHA" ]]; then
+    echo "[dry-run] note: HEAD ($HEAD_SHA) != origin/main ($TARGET_SHA); a real deploy would refuse."
+  fi
+else
+  if [[ -n "$dirty_status" ]]; then
+    echo "error: working tree is not clean; refusing to deploy an unchecked local tree." >&2
+    echo "$dirty_status" >&2
     exit 1
   fi
-  if ! command -v pnpm >/dev/null 2>&1; then
-    echo "error: pnpm not found on PATH." >&2
+  git fetch --quiet origin main
+  HEAD_SHA="$(git rev-parse HEAD)"
+  TARGET_SHA="$(git rev-parse origin/main)"
+  if [[ "$HEAD_SHA" != "$TARGET_SHA" ]]; then
+    echo "error: HEAD ($HEAD_SHA) does not match origin/main ($TARGET_SHA); refusing to deploy." >&2
+    echo "Merge and push to origin/main, then check out origin/main before running scripts/deploy.sh." >&2
     exit 1
   fi
+  echo "==> Verified clean working tree matching origin/main ($TARGET_SHA)"
 fi
 
-echo "==> Step 1/4: Deploy Go server (Custd Hosting)"
-run_cmd "$CUSTDCTL" apps hosting deploy "${HOSTING_FLAGS[@]}"
+LAST_STATUS_JSON=""
 
-echo "==> Step 2/4: Build and deploy web app (./dist)"
-run_cmd pnpm build
-run_cmd "$CUSTDCTL" apps deploy ./dist "${HOSTING_FLAGS[@]}"
+deploy_and_wait() {
+  local label="$1"
+  local app_slug="$2"
+  local target_sha="$3"
+  local app_flags=("${COMMON_FLAGS[@]}" --app "$app_slug" --environment "$ENVIRONMENT")
+
+  echo "==> ${label}: trigger Hosting deploy (${app_slug})"
+  run_cmd "$CUSTDCTL" apps hosting deploy "${app_flags[@]}"
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    run_cmd "$CUSTDCTL" apps hosting status "${app_flags[@]}" --json
+    echo "[dry-run] wait until state==\"ready\" && running==true && sourceCommitSha==${target_sha} (timeout ${WAIT_SECONDS}s)"
+    return 0
+  fi
+
+  echo "==> ${label}: wait for ${app_slug} to reach state=ready running=true sourceCommitSha=${target_sha}"
+  local deadline=$((SECONDS + WAIT_SECONDS))
+  local status_json=""
+  local parsed=""
+  local verdict=""
+  local summary=""
+
+  while true; do
+    status_json="$("$CUSTDCTL" apps hosting status "${app_flags[@]}" --json)"
+    parsed="$(node -e '
+      const d = JSON.parse(process.argv[1]);
+      const targetSha = process.argv[2];
+      const state = typeof d.state === "string" ? d.state : "";
+      const running = d.running === true;
+      const appliedRevision = d.appliedRevision ?? "-";
+      const declaredRevision = d.declaredRevision ?? "-";
+      const sourceCommitSha = typeof d.sourceCommitSha === "string" ? d.sourceCommitSha : "";
+
+      let verdict = "pending";
+      if (state === "failed") {
+        verdict = "failed";
+      } else if (state === "ready" && running && sourceCommitSha === targetSha) {
+        verdict = "ready";
+      }
+
+      const summary = [
+        "state=" + (state || "unknown"),
+        "running=" + String(d.running),
+        "appliedRevision=" + String(appliedRevision),
+        "declaredRevision=" + String(declaredRevision),
+        "sourceCommitSha=" + (sourceCommitSha || "-"),
+      ].join(" ");
+      process.stdout.write(verdict + "\t" + summary);
+    ' "$status_json" "$target_sha")"
+
+    verdict="${parsed%%$'\t'*}"
+    summary="${parsed#*$'\t'}"
+
+    case "$verdict" in
+      ready)
+        echo "    converged: ${summary}"
+        LAST_STATUS_JSON="$status_json"
+        return 0
+        ;;
+      failed)
+        echo "error: ${app_slug} deployment entered failed state (${summary})" >&2
+        echo "$status_json" >&2
+        exit 1
+        ;;
+    esac
+
+    if (( SECONDS >= deadline )); then
+      echo "error: timed out after ${WAIT_SECONDS}s waiting for ${app_slug} to converge on ${target_sha} (${summary})" >&2
+      echo "$status_json" >&2
+      exit 1
+    fi
+
+    sleep "$POLL_INTERVAL"
+  done
+}
+
+deploy_and_wait "Step 1/2 (SSR)" "$SSR_APP" "$TARGET_SHA"
+SSR_STATUS_JSON="$LAST_STATUS_JSON"
+
+deploy_and_wait "Step 2/2 (Go API)" "$API_APP" "$TARGET_SHA"
+API_STATUS_JSON="$LAST_STATUS_JSON"
 
 if [[ "$DRY_RUN" == "true" ]]; then
-  echo "==> Step 3/4: Read back live Go server status"
-  run_cmd "$CUSTDCTL" apps hosting status "${HOSTING_FLAGS[@]}" --json
-  echo "==> Step 4/4: Read back live web app status"
-  run_cmd "$CUSTDCTL" apps show "${COMMON_FLAGS[@]}" "$APP" --json
   echo "Dry run complete."
   exit 0
 fi
 
-echo "==> Step 3/4: Wait for Go server live status"
-deadline=$((SECONDS + WAIT_SECONDS))
-hosting_json=""
-while true; do
-  hosting_json="$("$CUSTDCTL" apps hosting status "${HOSTING_FLAGS[@]}" --json)"
-  state="$(node -e '
-    const d = JSON.parse(process.argv[1]);
-    const s = String(d.state ?? d.status ?? d.hosting?.state ?? "").toLowerCase();
-    process.stdout.write(s);
-  ' "$hosting_json" 2>/dev/null || true)"
-  case "$state" in
-    running|ready|healthy|live|active|deployed)
-      break
-      ;;
-    failed|error|crashed)
-      echo "error: Go server deployment entered failed state: $state" >&2
-      echo "$hosting_json" >&2
-      exit 1
-      ;;
-  esac
-  if (( SECONDS >= deadline )); then
-    echo "warning: timed out after ${WAIT_SECONDS}s waiting for hosting ready state (last state: ${state:-unknown})" >&2
-    break
-  fi
-  sleep "$POLL_INTERVAL"
-done
-
-echo "==> Step 4/4: Read back live web app release"
-app_json="$("$CUSTDCTL" apps show "${COMMON_FLAGS[@]}" "$APP" --json)"
-
 echo ""
-echo "=== Live Done When Deployment Versions ==="
+echo "=== Verified Live Done When Deployments (origin/main: ${TARGET_SHA}) ==="
 node -e '
-  const hosting = JSON.parse(process.argv[1]);
-  const app = JSON.parse(process.argv[2]);
+  const targetSha = process.argv[1];
+  const entries = [
+    { label: process.argv[2], status: JSON.parse(process.argv[3]) },
+    { label: process.argv[4], status: JSON.parse(process.argv[5]) },
+  ];
 
-  const serverState = hosting.state ?? hosting.status ?? hosting.hosting?.state ?? "unknown";
-  const serverRevision =
-    hosting.activeRevision ??
-    hosting.currentRevision ??
-    hosting.revision ??
-    hosting.latestRevision?.id ??
-    hosting.revisions?.[0]?.id ??
-    "-";
-  const serverCommit =
-    hosting.commitSha ??
-    hosting.latestRevision?.commitSha ??
-    hosting.revisions?.[0]?.commitSha ??
-    "";
+  let ok = true;
+  for (const { label, status } of entries) {
+    const state = status.state ?? "unknown";
+    const running = status.running === true;
+    const appliedRevision = status.appliedRevision ?? "-";
+    const declaredRevision = status.declaredRevision ?? "-";
+    const sourceCommitSha = typeof status.sourceCommitSha === "string" ? status.sourceCommitSha : "";
 
-  const appObj = app.app ?? app;
-  const webRelease = appObj.activeReleaseId ?? app.latestRelease?.releaseId ?? "-";
-  const webStatus = appObj.status ?? "unknown";
-  const webUrl = appObj.url ?? "-";
+    console.log(
+      label.padEnd(14) +
+        ": state=" + String(state) +
+        " running=" + String(running) +
+        " appliedRevision=" + String(appliedRevision) +
+        " declaredRevision=" + String(declaredRevision) +
+        " sourceCommitSha=" + (sourceCommitSha || "-")
+    );
 
-  console.log(`Go server : state=${serverState} revision=${serverRevision}${serverCommit ? ` commit=${serverCommit}` : ""}`);
-  console.log(`Web app   : status=${webStatus} release=${webRelease} url=${webUrl}`);
-' "$hosting_json" "$app_json"
+    if (state !== "ready" || !running || sourceCommitSha !== targetSha) {
+      console.error(
+        "error: " + label + " live status does not match origin/main (" + targetSha + ")"
+      );
+      ok = false;
+    }
+  }
+
+  if (!ok) {
+    process.exit(1);
+  }
+' "$TARGET_SHA" "$SSR_APP" "$SSR_STATUS_JSON" "$API_APP" "$API_STATUS_JSON"

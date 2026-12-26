@@ -8,11 +8,11 @@ import {
 } from "../components/desktop/desktop-bridge";
 import {
   MeetingHudApiClient,
-  createBrowserMeetingClient,
   useMeetingMutations,
   useMeetingRun,
   type RunRatingDto,
 } from "../data/meeting-hud-api";
+import { WithMeetingClient } from "../components/hud/use-meeting-session-client";
 import { exportFileName, workbookCsv, type Workbook } from "../lib/exports";
 import {
   computeMeetingElapsedTimes,
@@ -117,16 +117,15 @@ export interface MeetingSummaryPageProps {
   readonly client?: MeetingHudApiClient;
 }
 
-export function MeetingSummaryPage({
+function MeetingSummaryPageContent({
+  client,
   desktopBridge: providedDesktopBridge,
-  client: providedClient,
-}: MeetingSummaryPageProps = {}) {
+}: {
+  readonly client: MeetingHudApiClient;
+  readonly desktopBridge?: DesktopBridge | null | undefined;
+}) {
   const { runId } = useParams<{ runId: string }>();
   const navigate = useNavigate();
-  const client = useMemo(
-    () => providedClient ?? createBrowserMeetingClient(),
-    [providedClient],
-  );
   const desktopBridge = useMemo<DesktopBridge | null>(() => {
     if (providedDesktopBridge !== undefined) return providedDesktopBridge;
     return isTauriDesktop() ? createDesktopBridge() : null;
@@ -556,13 +555,13 @@ export function MeetingSummaryPage({
                   .map((n) => n.body.trim());
                 const sectionRow = (
                   <tr key={`sec:${section.slug}`}>
-                    <td>
+                    <td data-label="Section / Item">
                       <strong>{section.title}</strong>{" "}
                       <span className="meeting-weight">×{formatWeight(section.weight)}</span>
                     </td>
-                    <td>{completedPaths.has(`${section.slug}/section`) ? "✓ Done" : "—"}</td>
-                    <td className="meeting-table__num">{fmtMs(sectionElapsedMs)}</td>
-                    <td>{sectionNotes.join(" · ")}</td>
+                    <td data-label="Status">{completedPaths.has(`${section.slug}/section`) ? "✓ Done" : "—"}</td>
+                    <td data-label="Elapsed" className="meeting-table__num">{fmtMs(sectionElapsedMs)}</td>
+                    <td data-label="Details">{sectionNotes.join(" · ")}</td>
                   </tr>
                 );
                 const itemRows = section.items
@@ -582,16 +581,16 @@ export function MeetingSummaryPage({
                     const details = [ratingText, ...itemNotes].filter(Boolean).join(" · ");
                     return (
                       <tr key={`item:${item.path}`}>
-                        <td>{item.title}</td>
-                        <td>
+                        <td data-label="Section / Item">{item.title}</td>
+                        <td data-label="Status">
                           {item.kind === "item"
                             ? "Note"
                             : completedPaths.has(item.path)
                               ? "✓ Done"
                               : "Open"}
                         </td>
-                        <td className="meeting-table__num">{fmtMs(elapsedByPath[item.path] ?? 0)}</td>
-                        <td>{details}</td>
+                        <td data-label="Elapsed" className="meeting-table__num">{fmtMs(elapsedByPath[item.path] ?? 0)}</td>
+                        <td data-label="Details">{details}</td>
                       </tr>
                     );
                   });
@@ -625,6 +624,22 @@ export function MeetingSummaryPage({
         </details>
       </section>
     </div>
+  );
+}
+
+export function MeetingSummaryPage({
+  desktopBridge,
+  client: providedClient,
+}: MeetingSummaryPageProps = {}) {
+  return (
+    <WithMeetingClient client={providedClient}>
+      {(client) => (
+        <MeetingSummaryPageContent
+          client={client}
+          desktopBridge={desktopBridge}
+        />
+      )}
+    </WithMeetingClient>
   );
 }
 

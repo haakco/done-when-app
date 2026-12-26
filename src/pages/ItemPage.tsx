@@ -82,12 +82,7 @@ export function GuardedPlanView(view: ItemViewProps) {
 
   return (
     <div
-      onInputCapture={(event) => {
-        if (event.target instanceof HTMLElement && event.target.closest("form")) {
-          markDirty();
-        }
-      }}
-      onChangeCapture={(event) => {
+      onChange={(event) => {
         if (event.target instanceof HTMLElement && event.target.closest("form")) {
           markDirty();
         }

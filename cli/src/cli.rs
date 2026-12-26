@@ -44,6 +44,12 @@ pub struct Cli {
 pub enum Command {
     /// Sign in to a hosted app using your local browser.
     Login,
+    /// Sign out of a hosted app and clear local session state.
+    #[command(name = "sign-out", visible_alias = "logout")]
+    SignOut(SignOutArgs),
+    /// Manage authentication sessions.
+    #[command(subcommand)]
+    Auth(AuthCommand),
     /// Start a new item.
     #[command(subcommand)]
     New(NewCommand),
@@ -51,6 +57,11 @@ pub enum Command {
     Add(AddArgs),
     /// Show an item: a counter's forecast, a project's estimates, a meeting's agenda.
     Show(ItemArg),
+    /// Permanently delete an item (counter, project, plan, model, or dashboard).
+    Delete(DeleteArgs),
+    /// Manage individual Done When items.
+    #[command(subcommand)]
+    Item(ItemCommand),
     /// List your items (when signed in) and the items saved on this machine.
     List,
     /// Save an owner link from standard input for this device and its TUI.
@@ -78,6 +89,35 @@ pub enum Command {
     Tui,
     /// Run a stdio MCP server for AI agents.
     Mcp,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthCommand {
+    /// Sign out of the current host and clear local session state.
+    #[command(visible_alias = "sign-out")]
+    Logout(SignOutArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SignOutArgs {
+    /// Discard unsent local offline changes and sign out anyway.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ItemCommand {
+    /// Permanently delete an item (any item kind).
+    Delete(DeleteArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DeleteArgs {
+    /// A saved item's name or UUID, one of your items' name or UUID, or an owner link (or "-" on stdin).
+    pub item: String,
+    /// Skip the confirmation prompt and delete immediately.
+    #[arg(short = 'y', long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -194,6 +234,9 @@ pub struct MeetingImportArgs {
     /// IANA timezone used to resolve conditional agendas during import.
     #[arg(long, default_value = "UTC")]
     pub tz: String,
+    /// Overwrite meeting types even if the server version changed since the last import.
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -335,6 +378,9 @@ pub fn dispatch(
 ) -> CliResult<()> {
     match command {
         Command::Login => print(out, json, &ops::login(ctx, err)?),
+        Command::SignOut(args) | Command::Auth(AuthCommand::Logout(args)) => {
+            print(out, json, &ops::sign_out(ctx, args.force)?)
+        }
         Command::New(NewCommand::Counter(args)) => {
             print(out, json, &ops::create_counter(ctx, &args.into())?)
         }
@@ -345,6 +391,11 @@ pub fn dispatch(
             report.check_outcome()
         }
         Command::Show(args) => print(out, json, &ops::show(ctx, &args.item)?),
+        Command::Delete(args) | Command::Item(ItemCommand::Delete(args)) => {
+            let item = read_write_item(&args.item, input)?;
+            let report = ops::delete_item(ctx, &item, args.yes, input, err)?;
+            print(out, json, &report)
+        }
         Command::List => print(out, json, &ops::list(ctx)?),
         Command::Remember => print(
             out,
@@ -387,7 +438,7 @@ pub fn dispatch(
             let item = read_write_item(&item, input)?;
             print(out, json, &ops::run_model(ctx, &item, seed)?)
         }
-        Command::Meeting(command) => dispatch_meeting(ctx, command, json, out),
+        Command::Meeting(command) => dispatch_meeting(ctx, command, json, out, err),
         Command::Watch(args) => crate::watch::run(
             ctx,
             &args.item,
@@ -404,60 +455,72 @@ fn dispatch_meeting(
     command: MeetingCommand,
     json: bool,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> CliResult<()> {
     match command {
         MeetingCommand::Types(args) => {
             if let Some(id) = args.show {
                 print(out, json, &crate::meeting::show_type(ctx, &id)?)
             } else if let (Some(id), Some(file)) = (args.save, args.file) {
-                print(out, json, &crate::meeting::save_type(ctx, &id, &file)?)
+                let report = crate::meeting::save_type(ctx, &id, &file)?;
+                print(out, json, &report)?;
+                report.check_outcome()
             } else if let Some(id) = args.export {
                 print(out, json, &crate::meeting::export_type(ctx, &id)?)
             } else if let Some(id) = args.delete {
-                print(out, json, &crate::meeting::delete_type(ctx, &id)?)
+                let report = crate::meeting::delete_type(ctx, &id)?;
+                print(out, json, &report)?;
+                report.check_outcome()
             } else {
                 print(out, json, &crate::meeting::list_types(ctx)?)
             }
         }
-        MeetingCommand::Start(args) => print(
-            out,
-            json,
-            &crate::meeting::start_run(
+        MeetingCommand::Start(args) => {
+            let report = crate::meeting::start_run(
                 ctx,
                 &args.type_id,
                 args.duration,
                 args.started.as_deref(),
                 args.tz.as_deref(),
-            )?,
-        ),
+            )?;
+            print(out, json, &report)?;
+            report.check_outcome()
+        }
         MeetingCommand::Run(args) => {
             crate::meeting_tui::run(ctx, args.run_id.as_deref(), args.tz.as_deref())
         }
-        MeetingCommand::Finish(args) => print(
-            out,
-            json,
-            &crate::meeting::finish_run(ctx, args.run_id.as_deref())?,
-        ),
-        MeetingCommand::Summary(args) => print(
-            out,
-            json,
-            &crate::meeting::summary(ctx, args.run_id.as_deref(), args.tz.as_deref())?,
-        ),
-        MeetingCommand::Import(args) => print(
-            out,
-            json,
-            &crate::meeting::import(ctx, &args.folder, &args.tz)?,
-        ),
-        MeetingCommand::Sync(args) => print(
-            out,
-            json,
-            &crate::meeting::sync_now(ctx, args.run.as_deref())?,
-        ),
+        MeetingCommand::Finish(args) => {
+            let report = crate::meeting::finish_run(ctx, args.run_id.as_deref())?;
+            print(out, json, &report)?;
+            report.check_outcome()
+        }
+        MeetingCommand::Summary(args) => {
+            let report = crate::meeting::summary(ctx, args.run_id.as_deref(), args.tz.as_deref())?;
+            print(out, json, &report)?;
+            if !report.parked_ops.is_empty() {
+                for line in crate::meeting::format_parked_ops_lines(&report.parked_ops) {
+                    let _ = writeln!(err, "{line}");
+                }
+            }
+            report.check_outcome()
+        }
+        MeetingCommand::Import(args) => {
+            let report = crate::meeting::import(ctx, &args.folder, &args.tz, args.force)?;
+            print(out, json, &report)?;
+            report.check_outcome()
+        }
+        MeetingCommand::Sync(args) => {
+            let report = crate::meeting::sync_now(ctx, args.run.as_deref())?;
+            print(out, json, &report)?;
+            report.check_outcome()
+        }
         MeetingCommand::Outbox(MeetingOutboxCommand::List) => {
             print(out, json, &crate::meeting::list_parked_ops(ctx)?)
         }
         MeetingCommand::Outbox(MeetingOutboxCommand::Retry { id }) => {
-            print(out, json, &crate::meeting::retry_parked_op(ctx, id)?)
+            let report = crate::meeting::retry_parked_op(ctx, id)?;
+            print(out, json, &report)?;
+            report.check_outcome()
         }
         MeetingCommand::Outbox(MeetingOutboxCommand::Discard { id }) => {
             print(out, json, &crate::meeting::discard_parked_op(ctx, id)?)

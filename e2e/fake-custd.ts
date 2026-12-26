@@ -58,7 +58,7 @@ type Stored = {
   plan?: AppPlan;
   model?: AppUncertaintyModel;
   modelRuns: AppModelRun[];
-  observations: { observedAt: string; value: number }[];
+  observations: { observationUuid: string; observedAt: string; value: number }[];
   previousRuns: { project: AppMeasurementProject; observations: Stored["observations"] }[];
   estimates: AppProjectEstimate[];
   entries: AppLinkCollectionEntry[];
@@ -211,6 +211,14 @@ export class FakeCustd {
         return this.conditional(request, `"${caller.item.version}"`, () => this.read(caller));
       case "PATCH /api/v1/app/item":
         return json(200, this.change(caller, () => { this.settings(caller.item, body); }));
+      case "DELETE /api/v1/app/item": {
+        const owned = this.owner(caller);
+        this.items.delete(owned.uuid);
+        for (const [tok, link] of this.links.entries()) {
+          if (link.itemUuid === owned.uuid) this.links.delete(tok);
+        }
+        return { status: 204, headers: {} };
+      }
       case "PATCH /api/v1/app/item/plan":
         return json(200, this.change(caller, () => { this.updatePlan(caller, body as AppPlanUpdate); }));
       case "GET /api/v1/app/item/plan/forecast": {
@@ -291,7 +299,7 @@ export class FakeCustd {
   }
 
   private routeWithId(request: FakeRequest, path: string, caller: Caller): FakeResponse {
-    const match = /^\/api\/v1\/app\/item\/(entries|links|alerts\/rules|alerts\/webhooks)\/([^/]+)(\/rotate)?$/.exec(path);
+    const match = /^\/api\/v1\/app\/item\/(entries|links|measurements|alerts\/rules|alerts\/webhooks)\/([^/]+)(\/rotate)?$/.exec(path);
     if (!match) throw new Problem(404, "not_found");
     const [, collection, id, rotate] = match;
     const owned = this.owner(caller);
@@ -299,6 +307,11 @@ export class FakeCustd {
     if (request.method !== "DELETE") throw new Problem(405, "method_not_allowed");
     this.touch(owned);
     if (collection === "entries") owned.entries = owned.entries.filter((entry) => entry.entryUuid !== id);
+    if (collection === "measurements") {
+      const before = owned.observations.length;
+      owned.observations = owned.observations.filter((obs) => obs.observationUuid !== id);
+      if (owned.observations.length === before) throw new Problem(404, "app_item_not_found");
+    }
     if (collection === "alerts/rules") owned.alerts.rules = owned.alerts.rules.filter((rule) => rule.ruleUuid !== id);
     if (collection === "alerts/webhooks") owned.alerts.webhooks = owned.alerts.webhooks.filter((hook) => hook.webhookUuid !== id);
     return { status: 204, headers: {} };
@@ -574,7 +587,7 @@ export class FakeCustd {
     const rows = [...run.observations].sort((a, b) => Date.parse(a.observedAt) - Date.parse(b.observedAt));
     return {
       runUuid: requested,
-      rows: rows.slice(0, limit).map((row) => ({ ...row, observationUuid: crypto.randomUUID(), seriesUuid: run.project.series?.[0]?.seriesUuid ?? "" })),
+      rows: rows.slice(0, limit).map((row) => ({ ...row, seriesUuid: run.project.series?.[0]?.seriesUuid ?? "" })),
       ...(rows.length > limit ? { nextCursor: "more" } : {}),
     };
   }
@@ -583,7 +596,7 @@ export class FakeCustd {
     const item = this.owner(caller);
     const project = this.projectOf(item);
     if (item.observations.length + rows.length > (this.options.maxMeasurements ?? 20_000)) throw new Problem(422, "app_item_measurement_limit");
-    item.observations.push(...rows.map((row) => ({ observedAt: row.observedAt, value: row.value })));
+    item.observations.push(...rows.map((row) => ({ observationUuid: crypto.randomUUID(), observedAt: row.observedAt, value: row.value })));
     const response: AppMeasurementBulkResponse = {
       importId: crypto.randomUUID(),
       accepted: rows.length,
@@ -726,7 +739,7 @@ export class FakeCustd {
       state: "ready",
       truncated: false,
       target: { available: true, label: project.target?.name ?? "", value: project.target?.targetValue ?? 0, ...(project.target?.targetDate ? { deadline: project.target.targetDate } : {}) },
-      observations: [...item.observations],
+      observations: item.observations.map(({ observedAt, value }) => ({ observedAt, value })),
       snapshots: [],
       delivery: { estimates: [] },
       presentation: {

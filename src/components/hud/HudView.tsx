@@ -74,9 +74,11 @@ export interface HudViewProps {
   readonly ratings: RatingsByPath;
   readonly readOnly: boolean;
   readonly isShareView?: boolean;
+  readonly finishPending?: boolean;
   readonly isFinishing?: boolean;
   readonly isDeleting?: boolean;
   readonly syncStatus: SyncStatusState;
+  readonly storageWarning?: string | null | undefined;
   readonly activePath?: string | null | undefined;
   readonly onActivePathChange?: ((nextPath: string, prevPath: string | null) => void) | undefined;
   readonly onToggleComplete?: ((path: string, nextCompleted: boolean) => void) | undefined;
@@ -99,6 +101,9 @@ export interface HudViewProps {
   readonly onShare?: (() => void) | undefined;
   readonly onRotateShareLink?: (() => void) | undefined;
   readonly desktopBridge?: DesktopBridge | null | undefined;
+  readonly onDesktopSyncNow?: (() => void) | undefined;
+  readonly desktopSyncBusy?: boolean | undefined;
+  readonly desktopSyncStatus?: string | null | undefined;
 }
 
 export function HudView({
@@ -115,9 +120,11 @@ export function HudView({
   ratings,
   readOnly,
   isShareView = false,
+  finishPending = false,
   isFinishing = false,
   isDeleting = false,
   syncStatus,
+  storageWarning,
   activePath: controlledActivePath,
   onActivePathChange,
   onToggleComplete,
@@ -136,9 +143,12 @@ export function HudView({
   onShare,
   onRotateShareLink,
   desktopBridge: providedDesktopBridge,
+  onDesktopSyncNow,
+  desktopSyncBusy = false,
+  desktopSyncStatus,
 }: HudViewProps) {
   const isCompleted = Boolean(completedAt);
-  const controlsReadOnly = readOnly || isShareView || isCompleted;
+  const controlsReadOnly = readOnly || isShareView || isCompleted || finishPending;
 
   const desktopBridge = useMemo<DesktopBridge | null>(() => {
     if (providedDesktopBridge !== undefined) return providedDesktopBridge;
@@ -227,7 +237,7 @@ export function HudView({
   }, [activePath, effectiveBaseTemplate, navigablePaths, isShareView]);
 
   const effectiveConfirmingFinish =
-    confirmingFinish && resolvedActivePath === DONE_ROW_PATH && !isCompleted;
+    confirmingFinish && !isCompleted && !finishPending;
 
   const startedAtMs = Date.parse(startedAt);
   const effectiveNowMs = completedAt ? Date.parse(completedAt) : nowMs;
@@ -300,6 +310,27 @@ export function HudView({
     };
   }, [controlledActivePath, onActivePathChange, resolvedActivePath]);
 
+  const handleDoneAndNext = useMemo(() => {
+    return (): void => {
+      if (controlsReadOnly || !activeInfo) return;
+      if (!isItemCheckable(activeInfo.section, activeInfo.item)) return;
+      const isDone = completedPaths.has(activeInfo.item.path);
+      if (!isDone) {
+        onToggleComplete?.(activeInfo.item.path, true);
+      }
+      const idx = navigablePaths.indexOf(activeInfo.item.path);
+      const nextPath = idx >= 0 ? navigablePaths[idx + 1] : undefined;
+      if (nextPath) selectPath(nextPath);
+    };
+  }, [activeInfo, completedPaths, controlsReadOnly, navigablePaths, onToggleComplete, selectPath]);
+
+  const handleRequestFinish = useMemo(() => {
+    return (): void => {
+      if (controlsReadOnly) return;
+      selectPath(DONE_ROW_PATH);
+      setConfirmingFinish(true);
+    };
+  }, [controlsReadOnly, selectPath]);
   const handleRollCallChange = (next: RollCallData): void => {
     const result = applyRollCallWithActiveFallback(
       template,
@@ -721,8 +752,18 @@ export function HudView({
           </div>
         ) : null}
 
-        {desktopActions.length > 0 ? (
+        {desktopActions.length > 0 || (desktopBridge && onDesktopSyncNow) ? (
           <div className="hud-action-bar" role="region" aria-label="Meeting actions">
+            {desktopBridge && onDesktopSyncNow ? (
+              <button
+                type="button"
+                className="desktop-btn"
+                disabled={desktopSyncBusy}
+                onClick={onDesktopSyncNow}
+              >
+                {desktopSyncBusy ? "Syncing…" : "Sync now"}
+              </button>
+            ) : null}
             {desktopActions.map((entry) => (
               <button
                 key={entry.slug}
@@ -735,6 +776,11 @@ export function HudView({
                 Run {entry.label}
               </button>
             ))}
+            {desktopSyncStatus ? (
+              <span className="desktop-muted" role="status">
+                {desktopSyncStatus}
+              </span>
+            ) : null}
             {actionStatus ? (
               <span className="desktop-muted" role="status">
                 {actionStatus}
@@ -761,18 +807,21 @@ export function HudView({
               weightsEqualized={weightsEqualized}
               readOnly={isShareView}
               isCompleted={isCompleted}
+              finishPending={finishPending}
               isFinishing={isFinishing}
               confirmingFinish={effectiveConfirmingFinish}
               onSelectPath={selectPath}
               onToggleComplete={(path, nextCompleted) => {
                 onToggleComplete?.(path, nextCompleted);
               }}
+              onDoneAndNext={handleDoneAndNext}
               onToggleEqualizeWeights={() => {
                 setWeightsEqualized((prev) => !prev);
               }}
               onRatingChange={(path, participant, score) => {
                 onRatingChange?.(path, participant, score);
               }}
+              onRequestFinish={handleRequestFinish}
               onFinish={onFinish}
               onConfirmFinish={() => {
                 setConfirmingFinish(false);
@@ -795,7 +844,7 @@ export function HudView({
               noteBody={activeNoteBody}
               spinOffs={spinOffs}
               readOnly={isShareView}
-              isCompleted={isCompleted}
+              isCompleted={isCompleted || finishPending}
               notesRef={notesRef}
               spinOffRef={spinOffRef}
               onNoteChange={(path, body) => {
@@ -812,10 +861,11 @@ export function HudView({
 
         <HudFooter
           readOnly={isShareView}
-          isCompleted={isCompleted}
+          isCompleted={isCompleted || finishPending}
           syncStatus={syncStatus}
           isDeleting={isDeleting}
           parkedOps={parkedOps}
+          storageWarning={storageWarning}
           onRetryParked={onRetryParked}
           onDismissParked={onDismissParked}
           onConfirmCancel={onConfirmCancel}

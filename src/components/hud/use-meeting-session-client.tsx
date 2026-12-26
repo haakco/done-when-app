@@ -23,8 +23,11 @@ function SessionMeetingClientProvider({
       createBrowserMeetingClient(
         account
           ? {
-              bearerTokenProvider: () =>
-                account.accessToken().catch(() => undefined),
+              bearerTokenProvider: (opts) =>
+                (opts?.forceRefresh
+                  ? account.refreshAccessToken()
+                  : account.accessToken()
+                ).catch(() => undefined),
             }
           : undefined,
       ),
@@ -32,7 +35,7 @@ function SessionMeetingClientProvider({
   );
 
   useEffect(() => {
-    if (!session.signedIn || !account) return undefined;
+    if (session.loading || !session.signedIn || !account) return undefined;
     if (!loadStoredOwnerToken()) return undefined;
     let active = true;
     void claimStoredOwnerTokenIfSignedIn(client)
@@ -47,7 +50,18 @@ function SessionMeetingClientProvider({
     return () => {
       active = false;
     };
-  }, [account, client, queryClient, session.signedIn]);
+  }, [account, client, queryClient, session.loading, session.signedIn]);
+
+  // Wait for client-side sign-in initialization before firing authenticated requests or minting a throwaway owner link (F105).
+  if (typeof window !== "undefined" && session.loading) {
+    return (
+      <div className="meeting-paper">
+        <p role="status" className="muted">
+          Checking sign-in…
+        </p>
+      </div>
+    );
+  }
 
   return <>{children(client)}</>;
 }

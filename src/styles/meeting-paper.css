@@ -485,3 +485,86 @@
 .meeting-example-hud .hud-shell {
   border: var(--hud-rule);
 }
+
+/* F68: Stack meeting summary table cleanly on narrow viewports so notes never clip horizontally. */
+@media (max-width: 40rem) {
+  .meeting-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .meeting-table,
+  .meeting-table tbody,
+  .meeting-table tr,
+  .meeting-table td {
+    display: block;
+    width: 100%;
+  }
+
+  .meeting-table tr {
+    border: var(--border);
+    border-radius: var(--radius);
+    padding: var(--space-3);
+    margin-bottom: var(--space-3);
+    background: var(--color-paper);
+  }
+
+  .meeting-table td {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding: var(--space-1) 0;
+    border-bottom: 0;
+    overflow-wrap: anywhere;
+    text-align: left;
+  }
+
+  .meeting-table td::before {
+    content: attr(data-label);
+    font-weight: 700;
+    color: var(--color-ink-muted);
+    margin-right: var(--space-2);
+  }
+
+  .meeting-table__num {
+    text-align: left;
+    white-space: normal;
+  }
+}
+
+/* F65: Hide keyboard-only hints on touch/coarse-pointer screens. */
+@media (hover: none), (pointer: coarse) {
+  .hud-kbd-only {
+    display: none;
+  }
+}
+
+/* F99: App-shell unsent meeting changes notice. */
+.meeting-outbox-banner {
+  background: var(--color-surface);
+  border-bottom: 2px solid var(--color-warn);
+  padding: var(--space-2) var(--space-4);
+}
+
+.meeting-outbox-banner__inner {
+  max-width: var(--width-page);
+  margin: 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.meeting-outbox-banner__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}

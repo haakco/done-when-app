@@ -202,12 +202,16 @@ fn config_file_path(app: &AppHandle, file_name: &str) -> Result<PathBuf, String>
     Ok(dir.join(file_name))
 }
 
-fn local_store_path(app: &AppHandle, host: &str) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
+fn app_data_dir_path(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
         .app_data_dir()
-        .map_err(|err| format!("failed to resolve app data directory: {err}"))?;
-    Ok(LocalStore::scoped_db_path(&dir, host, "desktop"))
+        .map_err(|err| format!("Failed to resolve app data directory: {err}"))
+}
+
+fn open_desktop_local_store(data_dir: &Path, host: &str) -> Result<LocalStore, String> {
+    let owner_key = ClientSession::new(host).owner_identity();
+    LocalStore::open_scoped(data_dir, host, &owner_key)
+        .map_err(|err| format!("Failed to open local database: {err}"))
 }
 
 fn allowed_summary_roots(app: &AppHandle) -> Vec<PathBuf> {
@@ -333,12 +337,40 @@ async fn desktop_sign_in(app: AppHandle) -> Result<DesktopSessionInfo, String> {
 }
 
 #[tauri::command]
-async fn desktop_sign_out(app: AppHandle) -> Result<DesktopSessionInfo, String> {
+async fn desktop_sign_out(
+    app: AppHandle,
+    force: Option<bool>,
+) -> Result<DesktopSessionInfo, String> {
     let host = active_desktop_host(&app)?;
+    let data_dir = app_data_dir_path(&app)?;
+    let force_sign_out = force.unwrap_or(false);
     run_blocking(move || {
         let session = ClientSession::new(host.clone());
-        let native = session.native_sign_in().map_err(|err| err.to_string())?;
-        native.sign_out().map_err(|err| err.to_string())?;
+        let owner_key = session.owner_identity();
+        let db_path = LocalStore::scoped_db_path(&data_dir, &host, &owner_key);
+        if db_path.is_file() {
+            let store = LocalStore::open(&db_path)
+                .map_err(|err| format!("Failed to inspect local changes before sign-out: {err}"))?;
+            let unsent = store
+                .unsent_outbox_count()
+                .map_err(|err| format!("Failed to check unsent offline changes: {err}"))?;
+            drop(store);
+            if unsent > 0 && !force_sign_out {
+                return Err(format!(
+                    "Blocked: {unsent} unsent offline change(s) have not synced yet. Sync before signing out or confirm force sign-out."
+                ));
+            }
+        }
+        let native = session
+            .native_sign_in()
+            .map_err(|err| format!("Sign-out failed: {err}"))?;
+        native
+            .sign_out()
+            .map_err(|err| format!("Sign-out failed: {err}"))?;
+        if db_path.is_file() {
+            LocalStore::remove_db_files(&db_path)
+                .map_err(|err| format!("Failed to clear local account cache: {err}"))?;
+        }
         Ok(probe_session(&host))
     })
     .await
@@ -392,12 +424,14 @@ fn desktop_default_summary_path(
 async fn desktop_import_workspace(
     app: AppHandle,
     folder_path: String,
+    force: Option<bool>,
 ) -> Result<DesktopImportReport, String> {
     let trimmed = folder_path.trim().to_owned();
     if trimmed.is_empty() {
         return Err("Workspace folder path must not be empty.".to_owned());
     }
     let host = active_desktop_host(&app)?;
+    let force_overwrite = force.unwrap_or(false);
     run_blocking(move || {
         let folder = Path::new(&trimmed);
         if !folder.is_dir() {
@@ -405,8 +439,28 @@ async fn desktop_import_workspace(
         }
         let session = ClientSession::new(host);
         let report = session
-            .import_workspace_with_tz_name(folder, None)
-            .map_err(|err| err.to_string())?;
+            .import_workspace_with_options(
+                folder,
+                None,
+                &done_when_client::ImportOptions {
+                    force: force_overwrite,
+                    state_path: None,
+                },
+            )
+            .map_err(|err| format!("Import failed: {err}"))?;
+        if !report.failed_types.is_empty() || !report.failed_runs.is_empty() {
+            let mut details = Vec::new();
+            for failure in &report.failed_types {
+                details.push(format!("type {}: {}", failure.item, failure.error));
+            }
+            for failure in &report.failed_runs {
+                details.push(format!("run {}: {}", failure.item, failure.error));
+            }
+            return Err(format!(
+                "Import completed with failures: {}",
+                details.join("; ")
+            ));
+        }
         Ok(DesktopImportReport {
             types_imported: report.types_imported,
             types_skipped: report.types_skipped,
@@ -423,14 +477,14 @@ async fn desktop_import_workspace(
 #[tauri::command]
 async fn desktop_local_library(app: AppHandle) -> Result<DesktopLocalLibrary, String> {
     let host = active_desktop_host(&app)?;
-    let db_path = local_store_path(&app, &host)?;
+    let data_dir = app_data_dir_path(&app)?;
     run_blocking(move || {
-        let store = LocalStore::open(&db_path).map_err(|err| err.to_string())?;
+        let store = open_desktop_local_store(&data_dir, &host)?;
         let types = store.list_meeting_types().map_err(|err| err.to_string())?;
         let runs = store.list_runs().map_err(|err| err.to_string())?;
         let latest_run_id = store.latest_run_id().map_err(|err| err.to_string())?;
         let pending_outbox_count = store
-            .pending_outbox_count()
+            .unsent_outbox_count()
             .map_err(|err| err.to_string())?;
         Ok(DesktopLocalLibrary {
             types,
@@ -452,9 +506,9 @@ async fn desktop_local_run(
         return Err("Run ID must not be empty.".to_owned());
     }
     let host = active_desktop_host(&app)?;
-    let db_path = local_store_path(&app, &host)?;
+    let data_dir = app_data_dir_path(&app)?;
     run_blocking(move || {
-        let store = LocalStore::open(&db_path).map_err(|err| err.to_string())?;
+        let store = open_desktop_local_store(&data_dir, &host)?;
         store.load_run(&trimmed).map_err(|err| err.to_string())
     })
     .await
@@ -466,30 +520,49 @@ async fn desktop_sync_now(
     run_id: Option<String>,
 ) -> Result<DesktopSyncReport, String> {
     let host = active_desktop_host(&app)?;
-    let db_path = local_store_path(&app, &host)?;
+    let data_dir = app_data_dir_path(&app)?;
     run_blocking(move || {
-        let store = LocalStore::open(&db_path).map_err(|err| err.to_string())?;
+        let store = open_desktop_local_store(&data_dir, &host)?;
         let session = ClientSession::new(host);
-        let api = MeetingApiClient::from_session(&session).map_err(|err| err.to_string())?;
+        let api = MeetingApiClient::from_session(&session)
+            .map_err(|err| format!("Sync authentication failed: {err}"))?;
         let mut sync = SyncClient::new(store, api);
-        let flush = sync.flush_outbox().map_err(|err| err.to_string())?;
+        let flush = sync
+            .flush_outbox()
+            .map_err(|err| format!("Sync failed: {err}"))?;
+        let mut last_error = flush.last_error;
+        if flush.parked > 0 && last_error.is_none() {
+            last_error = Some(format!(
+                "{} change(s) were refused by the server and parked.",
+                flush.parked
+            ));
+        }
         let mut latest_run_id = sync.current_run_id().map_err(|err| err.to_string())?;
         if flush.online {
-            if let Ok(view) = sync.pull_library()
-                && let Some(id) = view.latest_run_id
-            {
-                latest_run_id = Some(id);
+            match sync.pull_library() {
+                Ok(view) => {
+                    if let Some(id) = view.latest_run_id {
+                        latest_run_id = Some(id);
+                    }
+                }
+                Err(err) if !err.is_network() && last_error.is_none() => {
+                    last_error = Some(format!("Library refresh failed: {err}"));
+                }
+                Err(_) => {}
             }
             if let Some(target_run_id) = run_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && let Err(err) = sync.pull_run(target_run_id)
+                && !err.is_network()
+                && last_error.is_none()
             {
-                let _ = sync.pull_run(target_run_id);
+                last_error = Some(format!("Run refresh failed: {err}"));
             }
         }
         Ok(DesktopSyncReport {
             flushed: flush.flushed,
-            remaining: flush.remaining,
+            remaining: flush.remaining + flush.parked,
             online: flush.online,
-            last_error: flush.last_error,
+            last_error,
             latest_run_id,
         })
     })

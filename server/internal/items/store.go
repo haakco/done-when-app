@@ -19,12 +19,24 @@ const tokenRandomBytes = 32
 
 // Store provides PostgreSQL persistence for Done When items.
 type Store struct {
-	pool *pgxpool.Pool
+	pool                  *pgxpool.Pool
+	allowInsecureWebhooks bool
+	webhookResolver       WebhookIPResolver
 }
 
 // NewStore constructs a Store backed by pool.
 func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool}
+}
+
+// AllowInsecureWebhooksForTest permits http:// and loopback webhook endpoints in tests only.
+func (s *Store) AllowInsecureWebhooksForTest(allow bool) {
+	s.allowInsecureWebhooks = allow
+}
+
+// SetWebhookResolverForTest overrides DNS resolution during webhook endpoint validation in tests.
+func (s *Store) SetWebhookResolverForTest(resolver WebhookIPResolver) {
+	s.webhookResolver = resolver
 }
 
 // GenerateToken returns a cryptographically random base64url capability token.
@@ -263,7 +275,8 @@ func (s *Store) ListLinks(ctx context.Context, itemID int64) ([]ItemLinkDTO, err
 	return out, rows.Err()
 }
 
-// RotateLink replaces a link's token hash (and recoverable share_token for share role).
+// RotateLink creates a brand-new link row with a new token and deletes the old link row,
+// revoking access for dashboards, plans, and models that referenced the old link row.
 func (s *Store) RotateLink(ctx context.Context, itemID int64, linkUUID string, now time.Time) (ItemLinkRotatedDTO, error) {
 	if err := validateUUID(linkUUID, "linkUuid"); err != nil {
 		return ItemLinkRotatedDTO{}, err
@@ -273,27 +286,74 @@ func (s *Store) RotateLink(ctx context.Context, itemID int64, linkUUID string, n
 		return ItemLinkRotatedDTO{}, err
 	}
 	newHash := HashToken(rawToken)
-	var dto ItemLinkDTO
-	var createdAt time.Time
-	err = s.pool.QueryRow(ctx, `
-		UPDATE dw_item_links
-		SET token_hash = $3,
-		    share_token = CASE WHEN link_role = 'share' THEN $4 ELSE NULL END
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ItemLinkRotatedDTO{}, fmt.Errorf("begin rotate link: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var oldID int64
+	var role string
+	err = tx.QueryRow(ctx, `
+		SELECT id, link_role
+		FROM dw_item_links
 		WHERE item_id = $1 AND uuid = $2::uuid
-		RETURNING uuid::text, link_role, created_at
-	`, itemID, linkUUID, newHash, rawToken).Scan(&dto.LinkUUID, &dto.Role, &createdAt)
+		FOR UPDATE
+	`, itemID, linkUUID).Scan(&oldID, &role)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ItemLinkRotatedDTO{}, newProblem(404, CodeNotFound, "Not found", "Link not found for this item.")
 	}
 	if err != nil {
-		return ItemLinkRotatedDTO{}, fmt.Errorf("rotate link: %w", err)
+		return ItemLinkRotatedDTO{}, fmt.Errorf("lock link for rotate: %w", err)
 	}
-	if dto.Role == RoleShare {
+
+	var shareTok *string
+	if role == RoleShare {
+		tok := rawToken
+		shareTok = &tok
+	}
+	newLinkUUID := uuid.NewString()
+	var createdAt time.Time
+	err = tx.QueryRow(ctx, `
+		INSERT INTO dw_item_links (uuid, item_id, link_role, token_hash, share_token, created_at)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6)
+		RETURNING created_at
+	`, newLinkUUID, itemID, role, newHash, shareTok, now).Scan(&createdAt)
+	if err != nil {
+		return ItemLinkRotatedDTO{}, fmt.Errorf("insert rotated link: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM dw_item_links WHERE id = $1`, oldID); err != nil {
+		return ItemLinkRotatedDTO{}, fmt.Errorf("delete old rotated link: %w", err)
+	}
+	if err := touchItemTx(ctx, tx, itemID, now); err != nil {
+		return ItemLinkRotatedDTO{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ItemLinkRotatedDTO{}, fmt.Errorf("commit rotate link: %w", err)
+	}
+
+	dto := ItemLinkDTO{
+		LinkUUID:  newLinkUUID,
+		Role:      role,
+		CreatedAt: createdAt.UTC().Format(time.RFC3339Nano),
+	}
+	if role == RoleShare {
 		dto.ShareToken = rawToken
 	}
-	dto.CreatedAt = createdAt.UTC().Format(time.RFC3339Nano)
-	_ = s.touchItem(ctx, itemID, now)
 	return ItemLinkRotatedDTO{Link: dto, Token: rawToken}, nil
+}
+
+// DeleteItem deletes an item of any kind; ON DELETE CASCADE removes all child rows.
+func (s *Store) DeleteItem(ctx context.Context, itemID int64) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM dw_items WHERE id = $1`, itemID)
+	if err != nil {
+		return fmt.Errorf("delete item: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return newProblem(404, CodeNotFound, "Not found", "This item is not available or has expired.")
+	}
+	return nil
 }
 
 // DeleteLink removes a link belonging to itemID.
@@ -394,6 +454,26 @@ func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind strin
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if req.IdleExpirySeconds != nil {
+		var maxStaleDays int
+		if err := tx.QueryRow(ctx, `
+			SELECT COALESCE(MAX(stale_days), 0)
+			FROM dw_item_alert_rules
+			WHERE item_id = $1 AND rule_type = $2
+		`, itemID, AlertRuleEstimateStale).Scan(&maxStaleDays); err != nil {
+			return fmt.Errorf("check stale alert window: %w", err)
+		}
+		if maxStaleDays > 0 {
+			minExpiry := min(MaxIdleExpirySeconds, maxStaleDays*86400+1)
+			if maxStaleDays >= 365 {
+				minExpiry = MaxIdleExpirySeconds
+			}
+			if *req.IdleExpirySeconds < minExpiry {
+				return newProblem(400, CodeInvalid, "Invalid idleExpirySeconds",
+					fmt.Sprintf("idleExpirySeconds cannot be shorter than the %d-day estimate_stale alert window.", maxStaleDays))
+			}
+		}
+	}
 	if req.Name != nil || req.IdleExpirySeconds != nil {
 		_, err = tx.Exec(ctx, `
 			UPDATE dw_items
@@ -578,7 +658,7 @@ func (s *Store) PruneOldRuns(ctx context.Context, now time.Time, maxKeepPerItem 
 		WHERE id IN (
 			SELECT id FROM (
 				SELECT id, created_at,
-				       ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY generated_at DESC, id DESC) AS rn
+				       ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY created_at DESC, id DESC) AS rn
 				FROM dw_measurement_forecast_runs
 			) ranked
 			WHERE rn > 1 AND (rn > $2 OR created_at < $1)

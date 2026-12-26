@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,10 +23,11 @@ import (
 )
 
 const (
-	startupTimeout     = 15 * time.Second
-	shutdownTimeout    = 10 * time.Second
-	expireTimeout      = 30 * time.Second
-	idleExpiryInterval = 5 * time.Minute
+	startupTimeout      = 15 * time.Second
+	shutdownTimeout     = 10 * time.Second
+	publishDrainTimeout = 5 * time.Second
+	expireTimeout       = 30 * time.Second
+	idleExpiryInterval  = 5 * time.Minute
 )
 
 func main() {
@@ -161,7 +163,9 @@ func runServe(cfg config.Config, logger *slog.Logger) error {
 
 	go runMaintenanceLoop(rootCtx, itemSvc, logger)
 
-	ssrHandler, err := buildSSRProxyHandler(cfg.SSRUpstreamURL, logger)
+	ssrHandler, err := buildSSRProxyHandlerWithOptions(cfg.SSRUpstreamURL, logger, ssrProxyOptions{
+		StaticFallbackDir: strings.TrimSpace(os.Getenv("STATIC_FALLBACK_DIR")),
+	})
 	if err != nil {
 		return err
 	}
@@ -178,7 +182,14 @@ func runServe(cfg config.Config, logger *slog.Logger) error {
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	return serveGracefully(rootCtx, httpServer, logger)
+	return serveGracefullyWithDrain(rootCtx, httpServer, logger, func() {
+		svc.WaitPendingPublishes()
+		alertCtx, alertCancel := context.WithTimeout(context.Background(), publishDrainTimeout)
+		defer alertCancel()
+		if err := itemSvc.CloseAlertWorker(alertCtx); err != nil {
+			logger.Warn("alert_worker_drain_timeout", "err", err)
+		}
+	}, publishDrainTimeout)
 }
 
 func runMaintenanceLoop(ctx context.Context, svc *items.Service, logger *slog.Logger) {
@@ -270,6 +281,16 @@ func buildVerifier(cfg config.Config) (*auth.MultiAudienceVerifier, error) {
 }
 
 func serveGracefully(ctx context.Context, srv *http.Server, logger *slog.Logger) error {
+	return serveGracefullyWithDrain(ctx, srv, logger, nil, 0)
+}
+
+func serveGracefullyWithDrain(
+	ctx context.Context,
+	srv *http.Server,
+	logger *slog.Logger,
+	waitPendingPublishes func(),
+	drainTimeout time.Duration,
+) error {
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("server_listening", "addr", srv.Addr)
@@ -286,6 +307,35 @@ func serveGracefully(ctx context.Context, srv *http.Server, logger *slog.Logger)
 		logger.Info("server_shutting_down")
 		shutCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
-		return srv.Shutdown(shutCtx)
+		shutErr := srv.Shutdown(shutCtx)
+		if waitPendingPublishes != nil {
+			if drainTimeout <= 0 {
+				drainTimeout = publishDrainTimeout
+			}
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), drainTimeout)
+			defer drainCancel()
+			_ = waitPendingPublishesWithTimeout(drainCtx, waitPendingPublishes, logger)
+		}
+		return shutErr
+	}
+}
+
+func waitPendingPublishesWithTimeout(ctx context.Context, waitFn func(), logger *slog.Logger) error {
+	if waitFn == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		waitFn()
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		if logger != nil {
+			logger.Warn("realtime_publish_drain_timeout", "err", ctx.Err())
+		}
+		return ctx.Err()
 	}
 }

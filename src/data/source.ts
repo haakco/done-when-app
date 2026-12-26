@@ -22,7 +22,7 @@ import {
   type AppModelVersionCreateRequest,
 } from "@haakco/custd-sdk/browser";
 import type { DoneWhenItemsClient } from "./items-client";
-import { rememberRecent, rememberShareToken } from "../lib/device";
+import { forgetItem, rememberRecent, rememberShareToken } from "../lib/device";
 import { ownerPath, tokenFromPaste } from "../lib/links";
 import type { DashboardRow } from "../lib/exports";
 import { dashboardRow } from "./dashboard-export";
@@ -70,6 +70,8 @@ export type DoneWhenData = {
   /** `rejected` counts start or history rows Custd refused. */
   createCounter(draft: CounterDraft, forecast: ForecastSettings): Promise<CreatedItem & { rejected: number }>;
   addMeasurements(owner: ItemAccess, rows: Measurement[], forecast: ForecastSettings, totalAfter: number): Promise<MeasurementsAdded>;
+  deleteMeasurement(owner: ItemAccess, observationUuid: string, forecast: ForecastSettings, remainingAfter: number): Promise<void>;
+  listMeasurements(access: ItemAccess, after?: string): Promise<AppItemMeasurementPage>;
   setForecast(owner: ItemAccess, forecast: ForecastSettings): Promise<void>;
   setRunSimilar(owner: ItemAccess, similar: boolean): Promise<void>;
   reopenCounter(owner: ItemAccess): Promise<void>;
@@ -107,6 +109,8 @@ export type DoneWhenData = {
   removeDashboardEntry(owner: ItemAccess, entryUuid: string): Promise<void>;
 
   setExpiry(owner: ItemAccess, seconds: number): Promise<void>;
+  /** Deletes the item permanently and forgets it locally. */
+  deleteItem(owner: ItemAccess, itemUuid: string): Promise<void>;
   /** Replaces the share link; the old one stops working. Returns the new token. */
   replaceShareLink(owner: ItemAccess, itemUuid: string, linkUuid: string): Promise<string>;
   claim(ownerToken: string): Promise<void>;
@@ -164,7 +168,15 @@ export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (eve
     async createCounter(draft, forecast) {
       const result = await items.createItem(counterCreateRequest(draft));
       const createdItem = created("counter", result, draft.name);
-      const rows = draft.history.length > 0 ? draft.history : [{ measuredAt: draft.startedAt, value: draft.startValue }];
+      const startRow: Measurement = { measuredAt: draft.startedAt, value: draft.startValue };
+      const startMs = Date.parse(draft.startedAt);
+      const hasStartAtSameTime = draft.history.some((row) => Date.parse(row.measuredAt) === startMs);
+      const rows =
+        draft.history.length === 0
+          ? [startRow]
+          : hasStartAtSameTime
+            ? draft.history
+            : [startRow, ...draft.history];
       let added: MeasurementsAdded;
       try {
         added = await addRows(result.ownerToken, rows);
@@ -194,6 +206,19 @@ export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (eve
         }
       }
       return added;
+    },
+    async deleteMeasurement(owner, observationUuid, forecast, remainingAfter) {
+      await items.deleteMeasurement(owner, observationUuid);
+      if (remainingAfter >= FORECAST_MIN_MEASUREMENTS) {
+        try {
+          await runForecast(owner, forecast);
+        } catch {
+          // Deletion already succeeded; latest forecast refresh will retry on next poll.
+        }
+      }
+    },
+    listMeasurements(access, after) {
+      return items.listMeasurements(access, { ...(after ? { after } : {}), limit: MEASUREMENT_BATCH });
     },
     async setForecast(owner, forecast) {
       await items.updateSettings(owner, { project: { forecastMethod: forecast.method } });
@@ -337,6 +362,10 @@ export function createDoneWhenData(items: DoneWhenItemsClient, trackModel?: (eve
 
     async setExpiry(owner, seconds) {
       await items.updateSettings(owner, { idleExpirySeconds: seconds });
+    },
+    async deleteItem(owner, itemUuid) {
+      await items.deleteItem(owner);
+      forgetItem(itemUuid);
     },
     async replaceShareLink(owner, itemUuid, linkUuid) {
       const rotated = await items.rotateLink(owner, linkUuid);

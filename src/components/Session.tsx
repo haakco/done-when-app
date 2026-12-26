@@ -6,6 +6,8 @@ import { useDoneWhen } from "../data";
 export type SessionView = {
   /** False when this app has sign-in turned off. */
   available: boolean;
+  /** True while hosted-app discovery or sign-in restoration is still settling. */
+  loading: boolean;
   signedIn: boolean;
   pending: boolean;
   failure: string | null;
@@ -21,6 +23,8 @@ export type SessionAccount = {
   apiBaseUrl: string;
   /** A current access token, refreshed first when it is about to expire. */
   accessToken: () => Promise<string>;
+  /** Forces a token refresh (e.g. after a 401 response). */
+  refreshAccessToken: () => Promise<string>;
   /** The sign-in ID token, whose verified email the account menu shows. */
   idToken: string | undefined;
 };
@@ -58,6 +62,7 @@ function sessionAccount(client: BrowserSignIn, issuer: string, apiBaseUrl: strin
       if (current && current.expiresAtMs - ACCESS_TOKEN_MARGIN_MS > Date.now()) return current.accessToken;
       return (await client.refreshSession()).accessToken;
     },
+    refreshAccessToken: async () => (await client.refreshSession()).accessToken,
   };
 }
 
@@ -78,6 +83,7 @@ export function useSession(): SessionView {
   );
   return {
     available: client !== null,
+    loading: state.status === "loading" || signInState.status === SIGN_IN_STATUSES.signingIn,
     signedIn,
     pending: signInState.status === SIGN_IN_STATUSES.signingIn,
     failure: failureMessage(signInState),

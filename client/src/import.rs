@@ -23,6 +23,7 @@ use crate::error::{ClientError, ClientResult};
 use crate::sync::sha256_hex;
 
 const EVENT_BATCH_SIZE: usize = 500;
+const DEFAULT_IMPORT_STATE_FILE: &str = ".done-when-import-state.json";
 
 /// One item that failed during workspace import without aborting remaining items.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +31,24 @@ const EVENT_BATCH_SIZE: usize = 500;
 pub struct ImportFailure {
     pub item: String,
     pub error: String,
+}
+
+/// One meeting type skipped because the server version diverged since the last import.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportConflict {
+    pub item: String,
+    pub reason: String,
+}
+
+/// Options controlling workspace import conflict handling and state tracking.
+#[derive(Debug, Clone, Default)]
+pub struct ImportOptions {
+    /// Overwrite meeting types even when the server copy changed since last import.
+    pub force: bool,
+    /// Optional path to persist last-imported meeting type hashes/versions.
+    /// Defaults to `<folder>/.done-when-import-state.json`.
+    pub state_path: Option<PathBuf>,
 }
 
 /// Counts and per-item failures returned after importing a Meeting HUD workspace.
@@ -43,8 +62,24 @@ pub struct ImportReport {
     pub events_imported: usize,
     pub notes_imported: usize,
     pub ratings_imported: usize,
+    pub skipped_conflicts: Vec<ImportConflict>,
     pub failed_types: Vec<ImportFailure>,
     pub failed_runs: Vec<ImportFailure>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportedTypeState {
+    content_hash: String,
+    version: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportStateFile {
+    /// Keyed by `<base_url>|<type_id>`.
+    #[serde(default)]
+    types: BTreeMap<String, ImportedTypeState>,
 }
 
 struct RawLegacyRun {
@@ -90,14 +125,31 @@ pub fn import_workspace(
     api: &MeetingApiClient,
     tz: Tz,
 ) -> ClientResult<ImportReport> {
+    import_workspace_with_options(folder, api, tz, &ImportOptions::default())
+}
+
+/// Import meeting types and runs with explicit conflict handling (`force`) and state tracking.
+pub fn import_workspace_with_options(
+    folder: &Path,
+    api: &MeetingApiClient,
+    tz: Tz,
+    options: &ImportOptions,
+) -> ClientResult<ImportReport> {
     let mut report = ImportReport::default();
     let template_files = discover_workspace_templates(folder)?;
-    let existing_types: HashMap<String, (String, String)> = api
+    let existing_types: HashMap<String, (String, String, i64)> = api
         .list_meeting_types()?
         .types
         .into_iter()
-        .map(|t| (t.id, (t.content_hash, t.title)))
+        .map(|t| (t.id, (t.content_hash, t.title, t.version)))
         .collect();
+
+    let state_path = options
+        .state_path
+        .clone()
+        .unwrap_or_else(|| folder.join(DEFAULT_IMPORT_STATE_FILE));
+    let mut import_state = load_import_state(&state_path);
+    let mut state_dirty = false;
 
     let mut templates: BTreeMap<String, String> = BTreeMap::new();
     for (id, path) in &template_files {
@@ -128,13 +180,36 @@ pub fn import_workspace(
         };
         templates.insert(id.clone(), yaml_content.clone());
 
+        let state_key = format!("{}|{id}", api.base_url());
         let hash = sha256_hex(&yaml_content);
-        if let Some((existing_hash, existing_title)) = existing_types.get(id)
-            && existing_hash == &hash
-            && existing_title == &parsed.title
-        {
-            report.types_skipped += 1;
-            continue;
+        if let Some((existing_hash, existing_title, existing_version)) = existing_types.get(id) {
+            if existing_hash == &hash && existing_title == &parsed.title {
+                import_state.types.insert(
+                    state_key,
+                    ImportedTypeState {
+                        content_hash: existing_hash.clone(),
+                        version: *existing_version,
+                    },
+                );
+                state_dirty = true;
+                report.types_skipped += 1;
+                continue;
+            }
+            if !options.force {
+                let server_unchanged = import_state.types.get(&state_key).is_some_and(|prev| {
+                    prev.content_hash == *existing_hash && prev.version == *existing_version
+                });
+                if !server_unchanged {
+                    report.types_skipped += 1;
+                    report.skipped_conflicts.push(ImportConflict {
+                        item: id.clone(),
+                        reason: format!(
+                            "server has newer or different version (v{existing_version}); pass --force to overwrite"
+                        ),
+                    });
+                    continue;
+                }
+            }
         }
         match api.save_meeting_type(
             id,
@@ -143,12 +218,26 @@ pub fn import_workspace(
                 yaml_content,
             },
         ) {
-            Ok(_) => report.types_imported += 1,
+            Ok(saved) => {
+                import_state.types.insert(
+                    state_key,
+                    ImportedTypeState {
+                        content_hash: saved.meeting_type.content_hash,
+                        version: saved.meeting_type.version,
+                    },
+                );
+                state_dirty = true;
+                report.types_imported += 1;
+            }
             Err(err) => report.failed_types.push(ImportFailure {
                 item: item_label,
                 error: err.to_string(),
             }),
         }
+    }
+
+    if state_dirty {
+        save_import_state(&state_path, &import_state);
     }
 
     let db_path = folder.join("meeting-hud.db");
@@ -778,4 +867,22 @@ fn parse_legacy_ts(raw: &str) -> ClientResult<DateTime<Utc>> {
     Err(ClientError::InvalidInput(format!(
         "invalid legacy timestamp {raw:?}"
     )))
+}
+
+fn load_import_state(path: &Path) -> ImportStateFile {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_import_state(path: &Path, state: &ImportStateFile) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let _ = fs::write(path, json);
+    }
 }

@@ -49,7 +49,7 @@
   --hud-surface: #161b22;
   --hud-border: #21262d;
   --hud-text: #e6edf3;
-  --hud-muted: #7d8590;
+  --hud-muted: #9da7b3;
   --hud-select: #58a6ff;
   --hud-done: #3fb950;
   --hud-warn: #d29922;
@@ -57,25 +57,25 @@
   --hud-danger: #f85149;
   --hud-now: #ffffff;
 
-  --hud-muted-hint: rgb(125 133 144 / 0.5);
-  --hud-muted-placeholder: rgb(125 133 144 / 0.4);
-  --hud-muted-disabled: rgb(125 133 144 / 0.3);
-  --hud-select-row: rgb(88 166 255 / 0.1);
-  --hud-select-section: rgb(88 166 255 / 0.05);
+  --hud-muted-hint: #8b949e;
+  --hud-muted-placeholder: #8b949e;
+  --hud-muted-disabled: #6e7681;
+  --hud-select-row: rgb(88 166 255 / 0.14);
+  --hud-select-section: rgb(88 166 255 / 0.08);
   --hud-select-fill: rgb(88 166 255 / 0.6);
-  --hud-done-soft: rgb(63 185 80 / 0.05);
+  --hud-done-soft: rgb(63 185 80 / 0.08);
   --hud-done-fill: rgb(63 185 80 / 0.3);
-  --hud-done-muted: rgb(63 185 80 / 0.7);
-  --hud-done-border-muted: rgb(63 185 80 / 0.5);
+  --hud-done-muted: #56d364;
+  --hud-done-border-muted: rgb(63 185 80 / 0.65);
   --hud-amber-band: rgb(227 179 65 / 0.18);
   --hud-danger-band: rgb(248 81 73 / 0.15);
   --hud-danger-band-active: rgb(248 81 73 / 0.3);
   --hud-danger-overtime: rgb(248 81 73 / 0.25);
   --hud-overrun-opacity: 0.7;
   --hud-row-hover: rgb(22 27 34 / 0.5);
-  --hud-row-completed-opacity: 0.5;
-  --hud-section-inactive-opacity: 0.75;
-  --hud-section-complete-opacity: 0.6;
+  --hud-row-completed-opacity: 0.85;
+  --hud-section-inactive-opacity: 0.92;
+  --hud-section-complete-opacity: 0.88;
 
   --hud-width: 440px;
   --hud-rail-width: 34px;
@@ -83,16 +83,16 @@
   --hud-rule: 1px solid var(--hud-border);
 
   --hud-space-1: 2px;
-  --hud-space-2: 3px;
-  --hud-space-3: 4px;
-  --hud-space-4: 6px;
-  --hud-space-5: 10px;
+  --hud-space-2: 4px;
+  --hud-space-3: 6px;
+  --hud-space-4: 8px;
+  --hud-space-5: 12px;
 
   --hud-font: var(--font-mono);
-  --hud-text-xs: 10px;
-  --hud-text-sm: 11px;
-  --hud-text-md: 12px;
-  --hud-tracking-label: 0.08em;
+  --hud-text-xs: 13px;
+  --hud-text-sm: 14px;
+  --hud-text-md: 15px;
+  --hud-tracking-label: 0.06em;
 
   --hud-motion-rail: 950ms;
   --hud-motion-progress: 400ms;

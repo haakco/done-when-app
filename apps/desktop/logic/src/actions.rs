@@ -15,52 +15,103 @@ const SHORTCUT_PREFIX: &str = "shortcut:";
 const SHELL_INTERPRETERS: &[&str] = &[
     "sh",
     "bash",
+    "rbash",
     "zsh",
     "dash",
     "ash",
     "ksh",
+    "mksh",
     "csh",
     "tcsh",
     "fish",
     "cmd",
     "powershell",
     "pwsh",
+    "nu",
+    "elvish",
+    "ion",
+    "osh",
+    "ysh",
 ];
+
+/// Script interpreters and code-execution launchers treated like shells for rule safety.
+const SCRIPT_INTERPRETERS: &[&str] = &[
+    "python",
+    "python2",
+    "python3",
+    "pypy",
+    "pypy3",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "perl",
+    "perl5",
+    "ruby",
+    "irb",
+    "php",
+    "lua",
+    "luajit",
+    "awk",
+    "gawk",
+    "mawk",
+    "nawk",
+    "tclsh",
+    "wish",
+    "rscript",
+    "osascript",
+    "wscript",
+    "cscript",
+    "mshta",
+    "rundll32",
+    "expect",
+    "groovy",
+    "jjs",
+    "jshell",
+    "xargs",
+    "watch",
+    "eval",
+];
+
+/// Versioned script interpreter name prefixes (e.g. `python3.12`, `perl5.38`, `ruby3.3`).
+const VERSIONED_INTERPRETER_PREFIXES: &[&str] = &["python", "perl", "ruby", "php", "lua", "node"];
+
+const MAX_WRAPPER_DEPTH: usize = 16;
 
 /// Errors raised while parsing, storing, or executing desktop actions.
 #[derive(Debug, Error)]
 pub enum ActionError {
-    #[error("command program must not be empty")]
+    #[error("Invalid action: command program must not be empty.")]
     EmptyProgram,
-    #[error("shortcut name must not be empty")]
+    #[error("Invalid action: shortcut name must not be empty.")]
     EmptyShortcut,
-    #[error("action rule pattern must not be empty")]
+    #[error("Invalid rule: action rule pattern must not be empty.")]
     EmptyPattern,
-    #[error("invalid action specification: {0}")]
+    #[error("Invalid action: {0}")]
     InvalidSpec(String),
-    #[error("action is blocked by a device-local deny rule")]
+    #[error("Blocked: action is denied by a device-local deny rule.")]
     Blocked,
-    #[error("action requires explicit confirmation before running")]
+    #[error("Confirmation required: approve this action before running it.")]
     ConfirmationRequired,
     #[error(
-        "shell interpreter {program:?} is blocked unless explicitly allowed by a device-local rule"
+        "Blocked: shell or interpreter {program:?} requires explicit confirmation or an exact device-local allow rule."
     )]
     ShellInterpreterNotAllowed { program: String },
-    #[error("{action} is not supported on this platform")]
+    #[error("Unsupported: {action} is not supported on this platform.")]
     UnsupportedPlatform { action: &'static str },
-    #[error("failed to access action rules file {path}: {source}")]
+    #[error("Failed to access action rules file {path}: {source}")]
     Io {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("failed to parse or encode action rules file {path}: {source}")]
+    #[error("Failed to parse or encode action rules file {path}: {source}")]
     Json {
         path: PathBuf,
         #[source]
         source: serde_json::Error,
     },
-    #[error("failed to execute program {program:?}: {source}")]
+    #[error("Execution failed: could not execute program {program:?}: {source}")]
     Spawn {
         program: String,
         #[source]
@@ -96,7 +147,8 @@ impl ActionSpec {
         }
     }
 
-    /// Formats the action for display in prompts and the Actions list.
+    /// Formats the action for display in prompts and the Actions list,
+    /// quoting arguments that contain whitespace, quotes, or shell metacharacters.
     #[must_use]
     pub fn display_command(&self) -> String {
         match self {
@@ -111,6 +163,34 @@ impl ActionSpec {
             }
         }
     }
+
+    /// Suggests a safe "always allow" pattern matching ONLY this exact command and exact
+    /// arguments (never a wildcard such as `bash *`).
+    #[must_use]
+    pub fn suggested_allow_pattern(&self) -> String {
+        self.display_command()
+    }
+}
+
+/// Builds an exact (wildcard-free) `ActionPattern` matching only `spec`.
+#[must_use]
+pub fn exact_pattern_for_spec(spec: &ActionSpec) -> ActionPattern {
+    match spec {
+        ActionSpec::Shortcut { name } => ActionPattern::Shortcut {
+            pattern: name.clone(),
+        },
+        ActionSpec::Command { program, args } => ActionPattern::Command {
+            program: program.clone(),
+            arg_patterns: args.clone(),
+        },
+    }
+}
+
+/// Returns the suggested "always allow" pattern string for `spec` — exact command and
+/// exact quoted arguments only, never a wildcard pattern.
+#[must_use]
+pub fn suggest_allow_pattern(spec: &ActionSpec) -> String {
+    spec.suggested_allow_pattern()
 }
 
 /// Effect of a saved allow/deny rule.
@@ -165,6 +245,26 @@ impl ActionPattern {
                 ActionSpec::Command { program, args },
             ) => wildcard_match(pat_program, program) && match_args(arg_patterns, args),
             _ => false,
+        }
+    }
+
+    /// Formats the pattern for display in rules views, preserving standalone `*` wildcards
+    /// while quoting arguments that contain whitespace, quotes, or shell metacharacters.
+    #[must_use]
+    pub fn display_pattern(&self) -> String {
+        match self {
+            Self::Shortcut { pattern } => format!("shortcut: {pattern}"),
+            Self::Command {
+                program,
+                arg_patterns,
+            } => {
+                let mut parts = Vec::with_capacity(arg_patterns.len() + 1);
+                parts.push(format_pattern_token(program));
+                for pat in arg_patterns {
+                    parts.push(format_pattern_token(pat));
+                }
+                parts.join(" ")
+            }
         }
     }
 }
@@ -234,8 +334,11 @@ pub fn save_action_rule_store(path: &Path, store: &ActionRuleStore) -> Result<()
 ///
 /// Precedence:
 /// 1. Any matching `Deny` rule -> `Blocked` (wins over allow rules and `allow_everything`).
-/// 2. Any matching `Allow` rule -> `AllowedByRule`.
-/// 3. `store.allow_everything` -> `AllowedByRule`.
+/// 2. Shell/interpreter commands (including wrapped invocations such as `env bash -c` or
+///    `python3 -c`) require an **exact** (wildcard-free) `Allow` rule to return
+///    `AllowedByRule`; otherwise they return `WillAsk` (never auto-allowed by wildcards or
+///    `allow_everything`).
+/// 3. For other actions: any matching `Allow` rule or `store.allow_everything` -> `AllowedByRule`.
 /// 4. Otherwise -> `WillAsk`.
 #[must_use]
 pub fn evaluate_action(spec: &ActionSpec, store: &ActionRuleStore) -> ActionDecision {
@@ -248,6 +351,14 @@ pub fn evaluate_action(spec: &ActionSpec, store: &ActionRuleStore) -> ActionDeci
             ActionEffect::Deny => return ActionDecision::Blocked,
             ActionEffect::Allow => allowed = true,
         }
+    }
+
+    if is_restricted_command(spec) {
+        return if has_exact_allow_rule(spec, store) {
+            ActionDecision::AllowedByRule
+        } else {
+            ActionDecision::WillAsk
+        };
     }
 
     if allowed || store.allow_everything {
@@ -290,12 +401,266 @@ pub fn validate_action_spec(spec: &ActionSpec) -> Result<(), ActionError> {
     }
 }
 
-/// Returns `true` when `program` refers to a shell interpreter binary.
+/// Returns `true` when `program` refers to a shell or script interpreter binary.
 #[must_use]
 pub fn is_shell_interpreter(program: &str) -> bool {
+    let Some(stem) = normalized_program_stem(program) else {
+        return false;
+    };
+    is_restricted_stem(&stem)
+}
+
+/// Returns `true` when `spec` invokes a shell, script interpreter, or wrapper around one
+/// (for example `env sh -c`, `env bash -c`, `python3 -c`, `node -e`, `perl -e`, `ruby -e`,
+/// `osascript -e`, `powershell -Command`).
+#[must_use]
+pub fn is_restricted_command(spec: &ActionSpec) -> bool {
+    match spec {
+        ActionSpec::Command { program, args } => {
+            restricted_interpreter_name(program, args).is_some()
+        }
+        ActionSpec::Shortcut { .. } => false,
+    }
+}
+
+/// Inspects `program` and `args` (unwrapping `env`, `nohup`, `nice`, `time`, `timeout`,
+/// `sudo`, `doas`, `stdbuf`, `setsid`, `command`, `exec`, `busybox`, `arch`, `caffeinate`,
+/// `find -exec`) and returns the restricted shell/interpreter name if one is invoked.
+#[must_use]
+pub fn restricted_interpreter_name(program: &str, args: &[String]) -> Option<String> {
+    let mut current_prog = program.to_owned();
+    let mut current_args: Vec<String> = args.to_vec();
+
+    for _ in 0..MAX_WRAPPER_DEPTH {
+        let stem = normalized_program_stem(&current_prog)?;
+        if is_restricted_stem(&stem) {
+            return Some(current_prog);
+        }
+        if stem == "find"
+            && current_args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-exec" | "-execdir" | "-ok" | "-okdir"
+                )
+            })
+        {
+            return Some(current_prog);
+        }
+        if stem == "script"
+            && current_args
+                .iter()
+                .any(|a| a == "-c" || a.starts_with("--command"))
+        {
+            return Some(current_prog);
+        }
+
+        match unwrap_command(&stem, &current_args) {
+            UnwrapOutcome::Restricted(name) => return Some(name),
+            UnwrapOutcome::Wrapped(next_prog, next_args) => {
+                current_prog = next_prog;
+                current_args = next_args;
+            }
+            UnwrapOutcome::None => return None,
+        }
+    }
+    // Excessive wrapper nesting fails closed.
+    Some(current_prog)
+}
+
+enum UnwrapOutcome {
+    None,
+    Restricted(String),
+    Wrapped(String, Vec<String>),
+}
+
+fn unwrap_command(stem: &str, args: &[String]) -> UnwrapOutcome {
+    match stem {
+        "env" => unwrap_env(args),
+        "nohup" | "setsid" | "command" | "exec" | "time" | "caffeinate" => {
+            unwrap_simple_flags(args)
+        }
+        "nice" => unwrap_with_value_flags(args, &["-n", "--adjustment"]),
+        "stdbuf" => unwrap_with_value_flags(args, &["-i", "-o", "-e", "--input", "--output", "--error"]),
+        "sudo" | "doas" => unwrap_sudo(args),
+        "timeout" => unwrap_timeout(args),
+        "arch" => unwrap_with_value_flags(args, &["-arch", "-e"]),
+        "busybox" => {
+            if let Some((first, rest)) = args.split_first() {
+                UnwrapOutcome::Wrapped(first.clone(), rest.to_vec())
+            } else {
+                UnwrapOutcome::None
+            }
+        }
+        _ => UnwrapOutcome::None,
+    }
+}
+
+fn unwrap_env(args: &[String]) -> UnwrapOutcome {
+    let mut i = 0;
+    let mut after_double_dash = false;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            if arg == "-S" || arg == "--split-string" {
+                if let Some(split_arg) = args.get(i + 1) {
+                    let tokens = split_tokens(split_arg);
+                    if let Some((prog, rest)) = tokens.split_first() {
+                        let mut combined = rest.to_vec();
+                        combined.extend_from_slice(&args[i + 2..]);
+                        return UnwrapOutcome::Wrapped(prog.clone(), combined);
+                    }
+                }
+                return UnwrapOutcome::Restricted("env -S".to_owned());
+            }
+            if let Some(inline) = arg.strip_prefix("-S").filter(|s| !s.is_empty()) {
+                let tokens = split_tokens(inline);
+                if let Some((prog, rest)) = tokens.split_first() {
+                    let mut combined = rest.to_vec();
+                    combined.extend_from_slice(&args[i + 1..]);
+                    return UnwrapOutcome::Wrapped(prog.clone(), combined);
+                }
+                return UnwrapOutcome::Restricted("env -S".to_owned());
+            }
+            if let Some(inline) = arg.strip_prefix("--split-string=") {
+                let tokens = split_tokens(inline);
+                if let Some((prog, rest)) = tokens.split_first() {
+                    let mut combined = rest.to_vec();
+                    combined.extend_from_slice(&args[i + 1..]);
+                    return UnwrapOutcome::Wrapped(prog.clone(), combined);
+                }
+                return UnwrapOutcome::Restricted("env --split-string".to_owned());
+            }
+            if matches!(arg, "-u" | "-C" | "--unset" | "--chdir") {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                i += 1;
+                continue;
+            }
+        }
+        if arg.contains('=') && !arg.starts_with('=') {
+            i += 1;
+            continue;
+        }
+        return UnwrapOutcome::Wrapped(args[i].clone(), args[i + 1..].to_vec());
+    }
+    UnwrapOutcome::None
+}
+
+fn unwrap_simple_flags(args: &[String]) -> UnwrapOutcome {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i < args.len() {
+        UnwrapOutcome::Wrapped(args[i].clone(), args[i + 1..].to_vec())
+    } else {
+        UnwrapOutcome::None
+    }
+}
+
+fn unwrap_with_value_flags(args: &[String], value_flags: &[&str]) -> UnwrapOutcome {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if value_flags.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i < args.len() {
+        UnwrapOutcome::Wrapped(args[i].clone(), args[i + 1..].to_vec())
+    } else {
+        UnwrapOutcome::None
+    }
+}
+
+fn unwrap_sudo(args: &[String]) -> UnwrapOutcome {
+    const VALUE_FLAGS: &[&str] = &["-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U", "-D"];
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if arg.contains('=') && !arg.starts_with('=') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i < args.len() {
+        UnwrapOutcome::Wrapped(args[i].clone(), args[i + 1..].to_vec())
+    } else {
+        UnwrapOutcome::None
+    }
+}
+
+fn unwrap_timeout(args: &[String]) -> UnwrapOutcome {
+    const VALUE_FLAGS: &[&str] = &["-k", "-s", "--kill-after", "--signal"];
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        // First non-flag arg is the duration; command follows immediately after it.
+        i += 1;
+        break;
+    }
+    if i < args.len() {
+        UnwrapOutcome::Wrapped(args[i].clone(), args[i + 1..].to_vec())
+    } else {
+        UnwrapOutcome::None
+    }
+}
+
+fn normalized_program_stem(program: &str) -> Option<String> {
     let trimmed = program.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     let lower = leaf.to_ascii_lowercase();
@@ -303,24 +668,52 @@ pub fn is_shell_interpreter(program: &str) -> bool {
         .strip_suffix(".exe")
         .or_else(|| lower.strip_suffix(".cmd"))
         .or_else(|| lower.strip_suffix(".bat"))
+        .or_else(|| lower.strip_suffix(".com"))
+        .or_else(|| lower.strip_suffix(".ps1"))
+        .or_else(|| lower.strip_suffix(".sh"))
         .unwrap_or(&lower);
-    SHELL_INTERPRETERS.contains(&stem)
+    Some(stem.to_owned())
 }
 
-fn has_explicit_allow_rule(spec: &ActionSpec, store: &ActionRuleStore) -> bool {
+fn is_restricted_stem(stem: &str) -> bool {
+    if SHELL_INTERPRETERS.contains(&stem) || SCRIPT_INTERPRETERS.contains(&stem) {
+        return true;
+    }
+    for prefix in VERSIONED_INTERPRETER_PREFIXES {
+        if let Some(rest) = stem.strip_prefix(prefix)
+            && !rest.is_empty()
+            && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_exact_pattern(pattern: &ActionPattern) -> bool {
+    match pattern {
+        ActionPattern::Command {
+            program,
+            arg_patterns,
+        } => !program.contains('*') && arg_patterns.iter().all(|arg| !arg.contains('*')),
+        ActionPattern::Shortcut { pattern } => !pattern.contains('*'),
+    }
+}
+
+fn has_exact_allow_rule(spec: &ActionSpec, store: &ActionRuleStore) -> bool {
     store.rules.iter().any(|rule| {
-        if rule.effect != ActionEffect::Allow || !rule.pattern.matches(spec) {
-            return false;
-        }
-        match &rule.pattern {
-            ActionPattern::Command { program, .. } => !program.contains('*'),
-            ActionPattern::Shortcut { pattern } => !pattern.contains('*'),
-        }
+        rule.effect == ActionEffect::Allow
+            && is_exact_pattern(&rule.pattern)
+            && rule.pattern.matches(spec)
     })
 }
 
 /// Validates and authorizes executing `spec` against `store`, failing closed on
-/// invalid specs, deny rules, unapproved shell interpreters, or missing confirmation.
+/// invalid specs, deny rules, unapproved shell/interpreter commands, or missing confirmation.
+///
+/// Confirmed one-time approval (`allow_once == true && confirmed == true`) permits executing
+/// a shell or interpreter command once (unless blocked by a `Deny` rule), whereas automatic
+/// execution via `allow_everything` or wildcard rules (such as `bash *`) is always refused.
 pub fn authorize_action_execution(
     spec: &ActionSpec,
     store: &ActionRuleStore,
@@ -332,12 +725,17 @@ pub fn authorize_action_execution(
     if decision == ActionDecision::Blocked {
         return Err(ActionError::Blocked);
     }
-    if let ActionSpec::Command { program, .. } = spec
-        && is_shell_interpreter(program)
-        && !has_explicit_allow_rule(spec, store)
+    if let ActionSpec::Command { program, args } = spec
+        && let Some(restricted) = restricted_interpreter_name(program, args)
     {
+        if has_exact_allow_rule(spec, store) || (allow_once && confirmed) {
+            return Ok(());
+        }
+        if allow_once && !confirmed {
+            return Err(ActionError::ConfirmationRequired);
+        }
         return Err(ActionError::ShellInterpreterNotAllowed {
-            program: program.clone(),
+            program: restricted,
         });
     }
     if decision == ActionDecision::WillAsk && !(allow_once && confirmed) {
@@ -649,10 +1047,26 @@ fn split_tokens(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     let mut in_token = false;
 
     for ch in input.chars() {
+        if escaped {
+            match ch {
+                'n' => current.push('\n'),
+                'r' => current.push('\r'),
+                't' => current.push('\t'),
+                other => current.push(other),
+            }
+            escaped = false;
+            in_token = true;
+            continue;
+        }
         match quote {
+            Some('"') if ch == '\\' => {
+                escaped = true;
+                in_token = true;
+            }
             Some(q) if ch == q => quote = None,
             Some(_) => {
                 current.push(ch);
@@ -675,16 +1089,74 @@ fn split_tokens(input: &str) -> Vec<String> {
         }
     }
 
+    if escaped {
+        current.push('\\');
+    }
     if in_token {
         tokens.push(current);
     }
     tokens
 }
 
+fn needs_quoting(token: &str) -> bool {
+    token.is_empty()
+        || token.chars().any(|ch| {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(
+                    ch,
+                    '\'' | '"'
+                        | '\\'
+                        | ';'
+                        | '|'
+                        | '&'
+                        | '$'
+                        | '`'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | '{'
+                        | '}'
+                        | '['
+                        | ']'
+                        | '*'
+                        | '?'
+                        | '#'
+                        | '~'
+                        | '!'
+                )
+        })
+}
+
+fn quote_token(token: &str) -> String {
+    let mut out = String::with_capacity(token.len() + 2);
+    out.push('"');
+    for ch in token.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn format_display_token(token: &str) -> String {
-    if token.is_empty() || token.chars().any(char::is_whitespace) {
-        format!("{token:?}")
+    if needs_quoting(token) {
+        quote_token(token)
     } else {
         token.to_owned()
     }
+}
+
+fn format_pattern_token(token: &str) -> String {
+    if token == "*" {
+        return "*".to_owned();
+    }
+    format_display_token(token)
 }

@@ -42,6 +42,7 @@ struct Item {
     forecast_version: Option<i64>,
     entries: Vec<(String, String)>,
     status: String,
+    deleted: bool,
 }
 
 #[derive(Default)]
@@ -159,7 +160,7 @@ fn my_items(state: &State, user: &str) -> Value {
     let items: Vec<Value> = state
         .items
         .iter()
-        .filter(|item| item.owner_user.as_deref() == Some(user))
+        .filter(|item| !item.deleted && item.owner_user.as_deref() == Some(user))
         .map(|item| {
             let mut summary = item_read(item, true, Some(user))["item"].clone();
             summary["name"] = json!(item.name);
@@ -222,7 +223,7 @@ fn answer(base: &str, state: &mut State, request: &Received) -> (u16, Option<Str
     else {
         return problem(401, "app_link_refused");
     };
-    let Some(item) = state.items.get_mut(index) else {
+    let Some(item) = state.items.get_mut(index).filter(|item| !item.deleted) else {
         return problem(404, "app_item_not_found");
     };
     let is_write = request.method != "GET";
@@ -276,6 +277,10 @@ fn route(
     match (request.method.as_str(), path) {
         ("GET", "/api/v1/app/item") => {
             conditional(request, item.version, item_read(item, owner, user))
+        }
+        ("DELETE", "/api/v1/app/item") => {
+            item.deleted = true;
+            (204, None, String::new())
         }
         ("POST", "/api/v1/app/item/claim") => match (&item.owner_user, user) {
             (_, None) => problem(401, "app_user_token_required"),
