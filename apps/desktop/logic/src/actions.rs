@@ -369,8 +369,14 @@ fn is_same_program(a: &str, b: &str) -> bool {
 )]
 pub enum ActionRule {
     /// Runs exactly this program file with exactly these arguments without asking.
-    Allow { id: String, action: ActionSpec },
-    Deny { id: String, target: BlockedTarget },
+    Allow {
+        id: String,
+        action: ActionSpec,
+    },
+    Deny {
+        id: String,
+        target: BlockedTarget,
+    },
 }
 
 impl ActionRule {
@@ -650,8 +656,9 @@ pub fn approve_action(
     }
     let action = spec.resolved();
     let mut next = store.clone();
-    next.rules
-        .retain(|rule| !matches!(rule, ActionRule::Deny { target, .. } if target.is_exact_for(spec)));
+    next.rules.retain(
+        |rule| !matches!(rule, ActionRule::Deny { target, .. } if target.is_exact_for(spec)),
+    );
     if let Some(rule) = next
         .rules
         .iter()

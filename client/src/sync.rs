@@ -696,9 +696,7 @@ impl SyncClient {
             self.store.record_outbox_failure(op.seq, &msg)?;
             let needs_sign_in = matches!(
                 err,
-                ClientError::Unauthorized(_)
-                    | ClientError::SignIn(_)
-                    | ClientError::AccountChanged
+                ClientError::Unauthorized(_) | ClientError::SignIn(_) | ClientError::AccountChanged
             );
             return self.finish_flush(flushed, !err.is_network(), needs_sign_in, Some(msg));
         }

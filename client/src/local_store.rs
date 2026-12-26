@@ -814,11 +814,7 @@ impl LocalStore {
         )
     }
 
-    fn query_outbox_ops(
-        &self,
-        filter: &str,
-        args: impl Params,
-    ) -> ClientResult<Vec<OutboxOp>> {
+    fn query_outbox_ops(&self, filter: &str, args: impl Params) -> ClientResult<Vec<OutboxOp>> {
         query_ops(&self.conn, filter, args)
     }
 
@@ -1576,7 +1572,10 @@ fn query_ops(conn: &Connection, filter: &str, params: impl Params) -> ClientResu
 }
 
 /// Every pending or parked operation queued after `after_seq`, oldest first.
-pub(crate) fn all_unsent_ops_conn(conn: &Connection, after_seq: i64) -> ClientResult<Vec<OutboxOp>> {
+pub(crate) fn all_unsent_ops_conn(
+    conn: &Connection,
+    after_seq: i64,
+) -> ClientResult<Vec<OutboxOp>> {
     query_ops(conn, "WHERE seq > ?1 ORDER BY seq ASC", params![after_seq])
 }
 

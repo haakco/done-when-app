@@ -171,11 +171,11 @@ importers:
   .:
     dependencies:
       '@haakco/custd-react':
-        specifier: 3.203.0
-        version: 3.203.0(@haakco/custd-sdk@3.203.0)(@tanstack/react-query@5.107.1(@types/react@19.3.0)(react@19.3.1))(react@19.3.1)
+        specifier: 3.204.0
+        version: 3.204.0(@haakco/custd-sdk@3.204.0)(@tanstack/react-query@5.107.1(@types/react@19.3.0)(react@19.3.1))(react@19.3.1)
       '@haakco/custd-sdk':
-        specifier: 3.203.0
-        version: 3.203.0
+        specifier: 3.204.0
+        version: 3.204.0
       '@tanstack/react-query':
         specifier: ^5.107.1
         version: 5.107.1(@types/react@19.3.0)(react@19.3.1)
@@ -379,16 +379,16 @@ packages:
       '@noble/hashes':
         optional: true
 
-  '@haakco/custd-react@3.203.0':
-    resolution: {integrity: sha512-PO+pc97II+1IdkRKCDv8Z3L5MlaPfG7kzN285gko2fwMtZiwRuBmfFL1RD9qfhbh+aWBY+xuloVoP45mZadYUw==}
+  '@haakco/custd-react@3.204.0':
+    resolution: {integrity: sha512-PEO1cLYVznUGE+K8rNImNF79xw5YAcm1yJfEru1jDXPSBRYKeLaiQIF1KzyxXJliSlPS4czQHJfVBExKRZK+tA==}
     engines: {node: '>=24 <27'}
     peerDependencies:
       '@haakco/custd-sdk': '>=3.199.0 <4'
       '@tanstack/react-query': '>=5 <6'
       react: '>=18 <20'
 
-  '@haakco/custd-sdk@3.203.0':
-    resolution: {integrity: sha512-3kvvx6yeiKKDQUu+eIpXZrWhGmUW9SoM5NWGDDBXcuN9H8TTkDvodRvAYT9yk/zXZJ8hTYcokzkXnJQpU1/OoQ==}
+  '@haakco/custd-sdk@3.204.0':
+    resolution: {integrity: sha512-sC1xuQj2wdRkGohEdJDw9RJ+eYMJ/3OBLEODinDCLz/qUJuS1fJGxH/LQP5sEYWxK42i4ohvWdBvEbKJwXwq9g==}
     engines: {node: '>=24 <27'}
 
   '@humanfs/core@0.19.2':
@@ -2330,13 +2330,13 @@ snapshots:
 
   '@exodus/bytes@1.16.0': {}
 
-  '@haakco/custd-react@3.203.0(@haakco/custd-sdk@3.203.0)(@tanstack/react-query@5.107.1(@types/react@19.3.0)(react@19.3.1))(react@19.3.1)':
+  '@haakco/custd-react@3.204.0(@haakco/custd-sdk@3.204.0)(@tanstack/react-query@5.107.1(@types/react@19.3.0)(react@19.3.1))(react@19.3.1)':
     dependencies:
-      '@haakco/custd-sdk': 3.203.0
+      '@haakco/custd-sdk': 3.204.0
       '@tanstack/react-query': 5.107.1(@types/react@19.3.0)(react@19.3.1)
       react: 19.3.1
 
-  '@haakco/custd-sdk@3.203.0':
+  '@haakco/custd-sdk@3.204.0':
     dependencies:
       '@napi-rs/keyring': 2.1.3
 

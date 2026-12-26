@@ -11,13 +11,14 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use custd_sdk::{
-    AppRealtimeGrant, ChannelChange, RealtimeChannelConfig, RealtimeChannelSubscriber,
+    AppRealtimeGrant, ChannelChange, RealtimeChannelConfig, RealtimeChannelState,
+    RealtimeChannelSubscriber,
 };
 use done_when_client::dto::{MeetingRun, RealtimeGrantResponse, RunNote, RunSnapshot, TimingEvent};
 use done_when_client::{ClientError, ClientResult, LocalRunSnapshot, MeetingApiClient, SyncClient};
 use done_when_core::get_completed_paths;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc as tokio_mpsc, oneshot};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 
 use crate::context::Context;
 use crate::error::{CliError, CliResult};
@@ -299,6 +300,7 @@ async fn run_watcher(
 
     let mut mode: Option<LiveMode> = None;
     let mut subscriber: Option<RealtimeChannelSubscriber> = None;
+    let mut state_rx: Option<watch::Receiver<RealtimeChannelState>> = None;
     let (grant_sig_tx, mut grant_sig_rx) = tokio_mpsc::unbounded_channel::<GrantSignal>();
     let mut connect_grace_deadline: Option<tokio::time::Instant> = None;
 
@@ -319,14 +321,16 @@ async fn run_watcher(
                 } else {
                     grant.channel.clone()
                 };
-                subscriber = Some(spawn_subscriber(
+                let sub = spawn_subscriber(
                     ws_url,
                     channel,
                     Some(AppRealtimeGrant::from(grant)),
                     Arc::clone(&grant_api),
                     grant_target.clone(),
                     grant_sig_tx.clone(),
-                ));
+                );
+                state_rx = Some(sub.state_changes());
+                subscriber = Some(sub);
                 connect_grace_deadline = Some(tokio::time::Instant::now() + config.connect_grace);
             }
             PreflightGrant::Unavailable(reason) => {
@@ -334,14 +338,16 @@ async fn run_watcher(
             }
             PreflightGrant::Transient(reason) => {
                 set_mode(&mut mode, LiveMode::Polling, Some(reason), &upd_tx);
-                subscriber = Some(spawn_subscriber(
+                let sub = spawn_subscriber(
                     ws_url,
                     default_channel,
                     None,
                     Arc::clone(&grant_api),
                     grant_target.clone(),
                     grant_sig_tx.clone(),
-                ));
+                );
+                state_rx = Some(sub.state_changes());
+                subscriber = Some(sub);
             }
         }
     } else {
@@ -386,6 +392,29 @@ async fn run_watcher(
                 close_subscriber(&mut subscriber).await;
                 return;
             }
+            sub_state = recv_subscriber_state(&mut state_rx) => {
+                match sub_state {
+                    Some(RealtimeChannelState::Live) => {
+                        connect_grace_deadline = None;
+                        set_mode(&mut mode, LiveMode::Live, None, &upd_tx);
+                        next_poll = tokio::time::Instant::now() + config.live_safety_poll_interval;
+                    }
+                    Some(RealtimeChannelState::Down) => {
+                        connect_grace_deadline = None;
+                        set_mode(
+                            &mut mode,
+                            LiveMode::Polling,
+                            Some("realtime connection lost".into()),
+                            &upd_tx,
+                        );
+                        next_poll = tokio::time::Instant::now() + config.poll_interval;
+                    }
+                    Some(RealtimeChannelState::Connecting) => {}
+                    None => {
+                        state_rx = None;
+                    }
+                }
+            }
             sub_event = recv_subscriber(&mut subscriber) => {
                 match sub_event {
                     Some(change) => {
@@ -405,6 +434,7 @@ async fn run_watcher(
                     }
                     None => {
                         subscriber = None;
+                        state_rx = None;
                         connect_grace_deadline = None;
                         set_mode(
                             &mut mode,
@@ -421,6 +451,7 @@ async fn run_watcher(
                     GrantSignal::Ok => {}
                     GrantSignal::Unavailable(reason) => {
                         close_subscriber(&mut subscriber).await;
+                        state_rx = None;
                         connect_grace_deadline = None;
                         set_mode(&mut mode, LiveMode::Polling, Some(reason), &upd_tx);
                         next_poll = tokio::time::Instant::now() + config.poll_interval;
@@ -564,6 +595,15 @@ async fn recv_subscriber(sub: &mut Option<RealtimeChannelSubscriber>) -> Option<
     match sub {
         Some(active) => active.recv().await,
         None => std::future::pending::<Option<ChannelChange>>().await,
+    }
+}
+
+async fn recv_subscriber_state(
+    state_rx: &mut Option<watch::Receiver<RealtimeChannelState>>,
+) -> Option<RealtimeChannelState> {
+    match state_rx {
+        Some(rx) => rx.changed().await.ok().map(|()| *rx.borrow()),
+        None => std::future::pending::<Option<RealtimeChannelState>>().await,
     }
 }
 

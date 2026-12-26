@@ -1290,3 +1290,106 @@ fn a_share_link_of_another_host_is_never_sent() {
             .all(|r| !r.target.contains(SHARE_TOKEN))
     );
 }
+
+#[test]
+fn dropping_the_live_connection_leaves_live_mode_and_polls_promptly() {
+    let run_id = "run-live-drop";
+    let channel = format!("run.{run_id}");
+    let ws = FakeRealtimeWsServer::start(WsBehavior::Normal);
+    let ws_url = format!(
+        "{}/api/v1/realtime",
+        ws.base_url.replace("http://", "ws://")
+    );
+    let http = FakeLiveHttpServer::start(run_id, ws.base_url.clone(), false);
+
+    let dir = temp_config_dir();
+    std::fs::create_dir_all(&*dir).expect("create temp dir");
+    let db_path = dir.join("meetings.db");
+
+    let api = MeetingApiClient::new(&http.base_url, None, Some(OWNER_TOKEN.to_owned()));
+    let mut sync = SyncClient::new(LocalStore::open(&db_path).expect("open db"), api);
+    let snap = sync.pull_run(run_id).expect("initial pull");
+
+    let grant_api = Arc::new(MeetingApiClient::new(
+        &http.base_url,
+        None,
+        Some(OWNER_TOKEN.to_owned()),
+    ));
+    let mut cfg = LiveWatcherConfig::new(Some(ws_url), true);
+    cfg.poll_interval = Duration::from_millis(150);
+    cfg.live_safety_poll_interval = Duration::from_secs(60);
+    cfg.shutdown_mode = ShutdownMode::ExplicitOnly;
+
+    let watcher = MeetingLiveWatcher::spawn(
+        WatchTarget::OwnerRun {
+            run_id: run_id.to_owned(),
+            sync,
+        },
+        grant_api,
+        Some(snap),
+        cfg,
+    );
+
+    assert!(
+        ws.wait_for_subscription(&channel, Duration::from_secs(3)),
+        "watcher did not subscribe"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut went_live = false;
+    while Instant::now() < deadline {
+        if let Ok(done_when::meeting_live::LiveUpdate::ModeChanged {
+            mode: LiveMode::Live,
+            ..
+        }) = watcher.rx.recv_timeout(Duration::from_millis(50))
+        {
+            went_live = true;
+            break;
+        }
+    }
+    assert!(went_live, "watcher never entered Live mode");
+
+    // Shut down the WebSocket server to simulate a dropped connection.
+    drop(ws);
+    http.append_remote_event(
+        "ev-after-drop",
+        "check-in/wins",
+        "completed",
+        "check-in/blockers",
+    );
+
+    let drop_deadline = Instant::now() + Duration::from_secs(3);
+    let mut left_live = false;
+    let mut got_polled_event = false;
+    while Instant::now() < drop_deadline && !(left_live && got_polled_event) {
+        match watcher.rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(done_when::meeting_live::LiveUpdate::ModeChanged {
+                mode: LiveMode::Polling,
+                ..
+            }) => {
+                left_live = true;
+            }
+            Ok(done_when::meeting_live::LiveUpdate::Snapshot {
+                snapshot,
+                mode,
+                source,
+                ..
+            }) if snapshot.events.iter().any(|e| e.id == "ev-after-drop") => {
+                assert_eq!(mode, LiveMode::Polling);
+                assert_eq!(source, UpdateSource::Poll);
+                got_polled_event = true;
+            }
+            _ => {}
+        }
+    }
+    watcher.close();
+
+    assert!(
+        left_live,
+        "watcher stayed in Live mode after the WebSocket dropped"
+    );
+    assert!(
+        got_polled_event,
+        "watcher did not switch from 60s safety polling back to prompt polling after drop"
+    );
+}

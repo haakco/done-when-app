@@ -732,8 +732,8 @@ dependencies = [
 
 [[package]]
 name = "custd-sdk"
-version = "3.203.0"
-source = "git+https://github.com/haakco/custd-sdk?tag=v3.203.0#ae34a190f70732e6b00bdf4017949053d4b864a4"
+version = "3.204.0"
+source = "git+https://github.com/haakco/custd-sdk?tag=v3.204.0#4ef15b526056585a70884775a6e182deb8c1468a"
 dependencies = [
  "base64 0.23.1",
  "futures-util",

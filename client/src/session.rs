@@ -462,7 +462,10 @@ impl ClientSession {
     /// the host is unreachable and was never seen, says so instead of claiming success.
     fn clear_sign_in(&self) -> ClientResult<()> {
         let known = self.identities.load(&self.host);
-        let fallback_client_id = known.client_id.clone().or_else(|| self.known_client_id.clone());
+        let fallback_client_id = known
+            .client_id
+            .clone()
+            .or_else(|| self.known_client_id.clone());
         let discovered = match self.discovery() {
             Ok(discovery) => discovered_client_id(discovery),
             Err(_) if fallback_client_id.is_some() => None,

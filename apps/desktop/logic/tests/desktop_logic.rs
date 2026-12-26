@@ -141,7 +141,10 @@ fn an_approval_covers_only_that_program_file_and_those_arguments() {
 fn always_allowing_a_shell_command_with_a_star_lets_that_command_run() {
     let spec = command("sh", &["-c", "ls *"]);
     let store = approved(&[&spec]);
-    assert_eq!(evaluate_action(&spec, &store), ActionDecision::AllowedByRule);
+    assert_eq!(
+        evaluate_action(&spec, &store),
+        ActionDecision::AllowedByRule
+    );
     assert!(authorize_action_execution(&spec, &store, false, false).is_ok());
     assert_eq!(
         evaluate_action(&command("sh", &["-c", "ls -la"]), &store),
@@ -208,7 +211,10 @@ fn allowing_a_blocked_action_replaces_its_block_or_names_the_wider_rule() {
     assert_eq!(evaluate_action(&spec, &store), ActionDecision::Blocked);
 
     approve_action(&mut store, "allow-1".to_owned(), &spec).expect("allow replaces exact block");
-    assert_eq!(evaluate_action(&spec, &store), ActionDecision::AllowedByRule);
+    assert_eq!(
+        evaluate_action(&spec, &store),
+        ActionDecision::AllowedByRule
+    );
     assert_eq!(store.rules.len(), 1);
 
     store.rules.push(ActionRule::Deny {
