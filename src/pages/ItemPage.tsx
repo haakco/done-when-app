@@ -1,5 +1,5 @@
 import { APP_ITEM_ERROR_CODES, APP_ITEM_KINDS, APP_LINK_ROLES, AppItemError } from "@haakco/custd-sdk/browser";
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect } from "react";
 import { useLocation, useNavigate, useParams } from "react-router";
 import { ItemFailed, Loading } from "../components/ItemStates";
 import { WithData } from "../components/WithData";
@@ -8,6 +8,7 @@ import { useItemRead } from "../data/live";
 import { itemKindOf, itemNameOf, KIND_PATH } from "../data/mappers";
 import { rememberRecent } from "../lib/device";
 import { ownerAccessFromHash } from "../lib/links";
+import { useHydrated } from "../lib/use-hydrated";
 import { useTvMode } from "../lib/use-motion";
 import { CounterView } from "./CounterView";
 import { DashboardView } from "./DashboardView";
@@ -36,12 +37,10 @@ function ModelEmbedRead({ token }: { token: string }) {
   return <ModelEmbed access={token} read={read.data} />;
 }
 
-const emptySubscribe = () => () => {};
-
 /** `/edit/<kind>#<owner token>`: the token stays in the fragment, so no server or page view sees it. */
 export function OwnerPage() {
   const { hash } = useLocation();
-  const hydrated = useSyncExternalStore(emptySubscribe, () => true, () => false);
+  const hydrated = useHydrated();
   // Wait until post-hydration before inspecting the URL fragment: SSR never receives `#hash`,
   // so rendering Not Found on the server would mismatch client hydration (React #418).
   if (!hydrated) return <Loading what="item" />;

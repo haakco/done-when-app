@@ -27,6 +27,7 @@ import {
   getFirstCheckablePath,
   getPresenterPath,
 } from "../components/hud/hud-helpers";
+import { useHydrated } from "../lib/use-hydrated";
 import "../styles/hud.css";
 
 export interface MeetingShareHudPageProps {
@@ -67,6 +68,7 @@ export function MeetingShareHudPage({
     pollIntervalMs: DEFAULT_SHARED_POLL_MS,
     ...(watchChannel ? { watchChannel } : {}),
   });
+  const hydrated = useHydrated();
   const [nowMs, setNowMs] = useState(() => client.serverNow().getTime());
   const [isOffline, setIsOffline] = useState(() =>
     typeof navigator !== "undefined" ? !navigator.onLine : false,
@@ -296,7 +298,7 @@ export function MeetingShareHudPage({
         template={template}
         startedAt={snapshot.run.startedAt}
         durationMinutes={snapshot.run.durationMinutes}
-        nowMs={nowMs}
+        nowMs={hydrated ? nowMs : Date.parse(snapshot.serverTime)}
         completedAt={snapshot.run.completedAt}
         events={snapshot.events}
         activePath={activePath}

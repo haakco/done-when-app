@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import http, { type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { expect, test, type BrowserContext, type ConsoleMessage, type Page } from "@playwright/test";
 import type {
@@ -706,9 +707,10 @@ async function handleApiRequest(
   sendError(res, 404, "not_found", `Unhandled route: ${method} ${path}`);
 }
 
-async function configureDiscovery(context: BrowserContext, ssrUrl: string): Promise<void> {
+async function configureDiscovery(context: BrowserContext, ssrUrl: string, delayMs = 0): Promise<void> {
   const discovery = new FakeCustd({ origin: ssrUrl }).discovery();
   await context.route("**/.well-known/custd.json", async (route) => {
+    await delay(delayMs);
     await route.fulfill({
       status: 200,
       contentType: "application/json; charset=utf-8",
@@ -994,7 +996,10 @@ test.describe("Meeting HUD Milestones W1a–W6 (real SSR server)", () => {
     await closeServer(apiServer);
   });
 
-  test("every server-rendered page starts cleanly on a first visit", async ({ browser }) => {
+  // Whether sign-in is known before or after a page's own code arrives decides what it renders first.
+  for (const { when, delayMs } of [{ when: "early", delayMs: 0 }, { when: "late", delayMs: 1_000 }]) {
+  test(`every server-rendered page starts cleanly on a first visit, with sign-in known ${when}`, async ({ browser }) => {
+    test.slow();
     const token = "a".repeat(43);
     const routes = [
       "/meet", "/mine", "/api", "/auth/callback",
@@ -1007,7 +1012,7 @@ test.describe("Meeting HUD Milestones W1a–W6 (real SSR server)", () => {
     for (const route of routes) {
       const context = await browser.newContext();
       try {
-        await configureDiscovery(context, ssrUrl);
+        await configureDiscovery(context, ssrUrl, delayMs);
         const page = await context.newPage();
         const diag = attachDiagnosticListeners(page);
         await page.goto(`${ssrUrl}${route}`, { waitUntil: "networkidle" });
@@ -1020,6 +1025,7 @@ test.describe("Meeting HUD Milestones W1a–W6 (real SSR server)", () => {
     }
     expect(problems).toEqual([]);
   });
+  }
 
   test("W1a: hybrid SSR responses, static prerender, 404, and clean hydration", async ({ browser }) => {
     const meetRes = await fetch(`${ssrUrl}/meet`, {

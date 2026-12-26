@@ -1,3 +1,4 @@
+import { useHydrated } from "../../lib/use-hydrated";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import {
@@ -109,6 +110,7 @@ export function HudHeader({
   const startedAtMs = Date.parse(startedAt);
   const endsAtMs = startedAtMs + durationMinutes * 60_000;
   const isCompleted = Boolean(completedAt);
+  const hydrated = useHydrated();
   const isPreStart = !Number.isNaN(startedAtMs) && nowMs < startedAtMs;
   const pastEnd = !Number.isNaN(endsAtMs) && nowMs > endsAtMs;
 
@@ -261,11 +263,11 @@ export function HudHeader({
           <div className="hud-clock-bounds">
             <span>
               {startLabel}{" "}
-              {!Number.isNaN(startedAtMs) ? formatClockTime(startedAtMs) : "--:--"}
+              {hydrated && !Number.isNaN(startedAtMs) ? formatClockTime(startedAtMs) : "--:--"}
             </span>
             <span className={pastEnd ? "hud-tone-danger" : undefined}>
               Ending{" "}
-              {!Number.isNaN(endsAtMs) ? formatClockTime(endsAtMs) : "--:--"}
+              {hydrated && !Number.isNaN(endsAtMs) ? formatClockTime(endsAtMs) : "--:--"}
             </span>
           </div>
 
