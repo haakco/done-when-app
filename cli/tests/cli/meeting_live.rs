@@ -703,6 +703,7 @@ fn meeting_tui_hud_applies_live_push_updates_within_two_seconds() {
     app.input_mode = Some(done_when::meeting_tui::InputMode::Note {
         path: Some("check-in/wins".to_owned()),
         buffer: "draft in progress".to_owned(),
+        opened_with: String::new(),
     });
 
     let watcher_api = MeetingApiClient::new(&http.base_url, None, Some(OWNER_TOKEN.to_owned()));
@@ -751,7 +752,7 @@ fn meeting_tui_hud_applies_live_push_updates_within_two_seconds() {
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        app.poll_live_updates(&watcher.rx);
+        app.poll_live_updates(&watcher.rx, &ui_sync);
         if app.events.iter().any(|e| e.id == "ev-browser-2") {
             break;
         }
@@ -772,6 +773,7 @@ fn meeting_tui_hud_applies_live_push_updates_within_two_seconds() {
         Some(done_when::meeting_tui::InputMode::Note {
             path: Some("check-in/wins".to_owned()),
             buffer: "draft in progress".to_owned(),
+            opened_with: String::new(),
         }),
         "active note editor must stay intact across remote updates"
     );

@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use ureq::http::StatusCode;
 
 use crate::dto::{
@@ -15,8 +15,9 @@ use crate::dto::{
     CreateRunResponse, ErrorResponse, FinishRunRequest, FinishRunResponse,
     ImportMeetingTypesRequest, ImportMeetingTypesResponse, LibraryView, MeetingTypeListResponse,
     MeetingTypeResponse, NoteResponse, OwnerLinkResponse, RatingsResponse, RealtimeGrantResponse,
-    RollCallResponse, RunResponse, RunSnapshot, SaveMeetingTypeRequest, ShareLinkResponse,
-    UpdateBoundsRequest, UpdateRatingsRequest, UpsertNoteRequest, UpsertRollCallRequest,
+    RollCallResponse, RunNote, RunResponse, RunRollCall, RunSnapshot, SaveMeetingTypeRequest,
+    ShareLinkResponse, UpdateBoundsRequest, UpdateRatingsRequest, UpsertNoteRequest,
+    UpsertRollCallRequest,
 };
 use crate::error::{ClientError, ClientResult};
 use crate::session::ClientSession;
@@ -114,7 +115,7 @@ impl MeetingApiClient {
                 Some(owner.to_owned()),
             ));
         }
-        let bearer = session.access_token()?;
+        let bearer = session.access_token_for_sync()?;
         Ok(Self::new(session.api_base_url(), bearer, None))
     }
 
@@ -365,7 +366,6 @@ impl MeetingApiClient {
             match provider() {
                 Ok(Some(token)) => return Ok(normalize_token(Some(token))),
                 Ok(None) => return Ok(self.bearer_token.clone()),
-                Err(_) if self.owner_token.is_some() => return Ok(None),
                 Err(err) => return Err(err),
             }
         }
@@ -521,6 +521,27 @@ pub(crate) fn map_transport_error(err: ureq::Error) -> ClientError {
     ClientError::Network(err.to_string())
 }
 
+/// Authoritative row carried by a `409` for a note or roll-call save.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConflictRow {
+    note: Option<Box<RunNote>>,
+    roll_call: Option<Box<RunRollCall>>,
+}
+
+fn conflict_error(body: &[u8], message: String) -> ClientError {
+    match serde_json::from_slice::<ConflictRow>(body) {
+        Ok(ConflictRow {
+            note: Some(note), ..
+        }) => ClientError::NoteConflict(note),
+        Ok(ConflictRow {
+            roll_call: Some(roll_call),
+            ..
+        }) => ClientError::RollCallConflict(roll_call),
+        _ => ClientError::Conflict(message),
+    }
+}
+
 fn map_http_error(status: StatusCode, body: &[u8]) -> ClientError {
     let parsed = serde_json::from_slice::<ErrorResponse>(body).ok();
     let code = parsed
@@ -545,7 +566,7 @@ fn map_http_error(status: StatusCode, body: &[u8]) -> ClientError {
         401 => ClientError::Unauthorized(message),
         404 => ClientError::NotFound(message),
         409 if code == "run_finished" => ClientError::RunFinished(message),
-        409 => ClientError::Conflict(message),
+        409 => conflict_error(body, message),
         code_num => ClientError::Http {
             status: code_num,
             code,

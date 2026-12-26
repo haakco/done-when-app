@@ -316,7 +316,8 @@
   color: var(--hud-text);
   font-family: var(--hud-font);
   font-size: var(--hud-text-xs);
-  word-break: break-word;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .desktop-toolbar {

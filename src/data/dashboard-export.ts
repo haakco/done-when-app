@@ -1,7 +1,7 @@
 // One-shot reads of a dashboard's items for its download. The tiles use live hooks; a download
 // needs every item at once, so it reads each one here instead.
 
-import { APP_ITEM_ERROR_CODES, APP_MODEL_ERROR_CODES, APP_MODEL_QUANTITY_KINDS, AppItemError, type AppConditionalRead, type AppItemAccess } from "@haakco/custd-sdk/browser";
+import { APP_MODEL_QUANTITY_KINDS, type AppConditionalRead, type AppItemAccess } from "@haakco/custd-sdk/browser";
 import type { DoneWhenItemsClient } from "./items-client";
 import { formatDate } from "../lib/dates";
 import type { DashboardRow } from "../lib/exports";
@@ -12,16 +12,6 @@ import { explainError } from "./source";
 function dataOf<T>(read: AppConditionalRead<T>): T {
   if (read.status !== "modified") throw new Error("expected a fresh read");
   return read.data;
-}
-
-/** The latest forecast or model run, or null before the first one. */
-async function latestOrNull<T>(read: Promise<AppConditionalRead<T>>, missing: string): Promise<T | null> {
-  try {
-    return dataOf(await read);
-  } catch (error) {
-    if (error instanceof AppItemError && error.code === missing) return null;
-    throw error;
-  }
 }
 
 export async function dashboardRow(items: DoneWhenItemsClient, access: AppItemAccess, itemUuid: string): Promise<DashboardRow> {
@@ -45,13 +35,13 @@ export async function dashboardRow(items: DoneWhenItemsClient, access: AppItemAc
     }
     if (kind === "model") {
       const model = toModel(read);
-      const run = await latestOrNull(items.latestModelRun(access, options), APP_MODEL_ERROR_CODES.runMissing);
+      const run = await items.latestModelRun(access, options);
       const output = model.version?.quantities.find((quantity) => quantity.kind === APP_MODEL_QUANTITY_KINDS.formula)?.name;
-      return { name: model.name, kind, status: `version ${model.latestVersion}`, headline: modelHeadline(output, run), detail: "", updatedAt };
+      return { name: model.name, kind, status: `version ${model.latestVersion}`, headline: modelHeadline(output, run && dataOf(run)), detail: "", updatedAt };
     }
     const story = dataOf(await items.forecastStory(access, options));
-    const forecast = await latestOrNull(items.latestForecast(access, options), APP_ITEM_ERROR_CODES.forecastMissing);
-    const counter = toCounter(read, story.observations, forecast, story.truncated);
+    const forecast = await items.latestForecast(access, options);
+    const counter = toCounter(read, story.observations, forecast && dataOf(forecast), story.truncated);
     const summary = counterSummary(counter);
     return { name: counter.name, kind: "counter", status: counter.status, headline: summary.headline, detail: summary.detail ?? "", updatedAt };
   } catch (error) {

@@ -353,11 +353,12 @@ impl DoneWhenItemLink<'_> {
         self.read_conditional(&format!("{FORECAST_PATH}/story"), options)
     }
 
+    /// The latest forecast, or `None` when the item has none yet.
     pub fn latest_forecast(
         &self,
         options: &AppReadOptions,
-    ) -> ClientResult<Conditional<MeasurementForecastRun>> {
-        self.read_conditional(&format!("{FORECAST_PATH}/latest"), options)
+    ) -> ClientResult<Option<Conditional<MeasurementForecastRun>>> {
+        self.read_latest(&format!("{FORECAST_PATH}/latest"), options)
     }
 
     pub fn run_model(&self, request: &AppModelRunRequest) -> ClientResult<AppModelRun> {
@@ -368,11 +369,12 @@ impl DoneWhenItemLink<'_> {
         decode_json(&mut resp)
     }
 
+    /// The latest model run, or `None` when the model has not been run yet.
     pub fn latest_model_run(
         &self,
         options: &AppReadOptions,
-    ) -> ClientResult<Conditional<AppModelRun>> {
-        self.read_conditional(&format!("{MODEL_RUNS_PATH}/latest"), options)
+    ) -> ClientResult<Option<Conditional<AppModelRun>>> {
+        self.read_latest(&format!("{MODEL_RUNS_PATH}/latest"), options)
     }
 
     fn write<B: Serialize, T: DeserializeOwned>(
@@ -409,6 +411,17 @@ impl DoneWhenItemLink<'_> {
         path: &str,
         options: &AppReadOptions,
     ) -> ClientResult<Conditional<T>> {
+        self.read_latest(path, options)?.ok_or_else(|| {
+            ClientError::InvalidInput(format!("the server sent no content for {path}"))
+        })
+    }
+
+    /// Like [`Self::read_conditional`], with `204 No Content` meaning "none yet".
+    fn read_latest<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        options: &AppReadOptions,
+    ) -> ClientResult<Option<Conditional<T>>> {
         let path = self.target(path, options.item.as_deref());
         let mut resp = self.client.send(
             "GET",
@@ -418,17 +431,20 @@ impl DoneWhenItemLink<'_> {
             options.if_none_match.as_deref(),
         )?;
         if resp.status() == StatusCode::NOT_MODIFIED {
-            return Ok(Conditional::NotModified);
+            return Ok(Some(Conditional::NotModified));
+        }
+        if resp.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
         }
         let etag = resp
             .headers()
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        Ok(Conditional::Modified {
+        Ok(Some(Conditional::Modified {
             etag,
             value: decode_json(&mut resp)?,
-        })
+        }))
     }
 }
 

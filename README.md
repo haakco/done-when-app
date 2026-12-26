@@ -84,7 +84,7 @@ When `DONE_WHEN_REAL_SERVER_URL` points at a running Go server + Postgres (or a 
   cd apps/macos && MEETING_HUD_FIXTURES_DIR=../../fixtures/meeting-hud swift test
   ```
 
-Unified signed releases for the CLI, Tauri desktop installers, and native macOS bundle are published to Custd `/downloads` by `.github/workflows/client-release.yml` (see [`docs/RELEASE-SIGNING.md`](docs/RELEASE-SIGNING.md)).
+Unified signed releases for the CLI and Tauri desktop installers are published to Custd `/downloads` by `.github/workflows/client-release.yml` (see [`docs/RELEASE-SIGNING.md`](docs/RELEASE-SIGNING.md)).
 
 ## Install the Terminal Client (`cli/`)
 

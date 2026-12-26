@@ -71,14 +71,14 @@ struct UpsertNoteBody {
     path: Option<String>,
     kind: String,
     body: String,
-    revision: i64,
+    base_revision: i64,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpsertRollCallBody {
     data: RollCallData,
-    revision: i64,
+    base_revision: i64,
 }
 
 #[derive(Deserialize)]
@@ -114,9 +114,11 @@ struct ServerState {
     get_run_queries: Vec<String>,
     clock_offset_secs: i64,
     next_create_conflict: bool,
+    lose_next_reply: bool,
     fail_routes: HashMap<(String, String), (u16, String, String)>,
     required_bearer: Option<String>,
     last_auth_headers: Vec<(Option<String>, Option<String>)>,
+    offers_sign_in: bool,
 }
 
 impl ServerState {
@@ -197,6 +199,11 @@ impl MockServer {
         self.state.lock().expect("lock state").next_create_conflict = value;
     }
 
+    /// Handles the next request but drops the connection before answering.
+    pub fn lose_next_reply(&self) {
+        self.state.lock().expect("lock state").lose_next_reply = true;
+    }
+
     pub fn fail_route(&self, method: &str, path: &str, status: u16, code: &str, message: &str) {
         self.state.lock().expect("lock state").fail_routes.insert(
             (method.to_owned(), path.to_owned()),
@@ -214,6 +221,20 @@ impl MockServer {
 
     pub fn set_required_bearer(&self, token: Option<&str>) {
         self.state.lock().expect("lock state").required_bearer = token.map(ToOwned::to_owned);
+    }
+
+    /// Publishes a native sign-in whose token endpoint nothing listens on.
+    pub fn offer_sign_in(&self) {
+        self.state.lock().expect("lock state").offers_sign_in = true;
+    }
+
+    pub fn note(&self, run_id: &str, note_id: &str) -> Option<RunNote> {
+        let st = self.state.lock().expect("lock state");
+        st.notes
+            .get(run_id)?
+            .iter()
+            .find(|n| n.id == note_id)
+            .cloned()
     }
 
     pub fn write_requests(&self) -> usize {
@@ -248,6 +269,28 @@ impl Drop for MockServer {
             let _ = handle.join();
         }
     }
+}
+
+pub const NATIVE_CLIENT_ID: &str = "native-client";
+
+fn discovery_body(offers_sign_in: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "apiBaseUrl": "", "host": "", "siteUuid": "s", "browserKey": "k",
+        "environment": "test", "identityMode": "cookieless"
+    });
+    if offers_sign_in {
+        let issuer = "https://127.0.0.1:9";
+        body["nativeSignIn"] = serde_json::json!({
+            "issuer": issuer,
+            "authorizationEndpoint": format!("{issuer}/oauth2/auth"),
+            "tokenEndpoint": format!("{issuer}/oauth2/token"),
+            "endSessionEndpoint": format!("{issuer}/logout"),
+            "deviceEndpoint": format!("{issuer}/device"),
+            "clientId": NATIVE_CLIENT_ID,
+            "audience": "app-native"
+        });
+    }
+    body
 }
 
 struct ParsedRequest {
@@ -392,6 +435,12 @@ fn handle_connection(
         return;
     };
 
+    if req.path == "/.well-known/custd.json" {
+        let st = state.lock().expect("lock state");
+        write_json(&mut stream, 200, "OK", &discovery_body(st.offers_sign_in));
+        return;
+    }
+
     if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
         writes.fetch_add(1, Ordering::SeqCst);
     }
@@ -436,6 +485,10 @@ fn handle_connection(
             write_err(&mut stream, *status, "Error", code, msg);
             return;
         }
+    }
+
+    if std::mem::take(&mut state.lock().expect("lock state").lose_next_reply) {
+        let _ = stream.shutdown(Shutdown::Write);
     }
 
     let segments: Vec<&str> = req.path.trim_matches('/').split('/').collect();
@@ -504,6 +557,7 @@ fn handle_connection(
                     completed,
                     types,
                     server_time: now,
+                    limit: Some(100),
                 },
             );
         }
@@ -804,27 +858,33 @@ fn handle_connection(
             };
             let mut st = state.lock().expect("lock state");
             let now = st.now();
-            let Some(completed) = st.runs.get(*id).map(|r| r.completed_at.is_some()) else {
+            if !st.runs.contains_key(*id) {
                 write_err(&mut stream, 404, "Not Found", "not_found", "run not found");
-                return;
-            };
-            if completed {
-                write_err(&mut stream, 409, "Conflict", "run_finished", "run finished");
                 return;
             }
             let notes = st.notes.entry((*id).to_owned()).or_default();
             let (saved, wrote) = if let Some(existing) = notes.iter_mut().find(|n| n.id == *note_id)
             {
-                if body.revision <= existing.revision {
-                    (existing.clone(), false)
-                } else {
+                let is_same = existing.path == body.path
+                    && existing.kind == body.kind
+                    && existing.body == body.body;
+                if !is_same && body.base_revision != existing.revision {
+                    let conflict = serde_json::json!({
+                        "error": "revision_conflict",
+                        "message": "the note was changed elsewhere",
+                        "note": existing,
+                    });
+                    write_json(&mut stream, 409, "Conflict", &conflict);
+                    return;
+                }
+                if !is_same {
                     existing.path = body.path;
                     existing.kind = body.kind;
                     existing.body = body.body;
-                    existing.revision = body.revision;
+                    existing.revision += 1;
                     existing.updated_at = now;
-                    (existing.clone(), true)
                 }
+                (existing.clone(), !is_same)
             } else {
                 let note = RunNote {
                     id: (*note_id).to_owned(),
@@ -832,7 +892,7 @@ fn handle_connection(
                     path: body.path,
                     kind: body.kind,
                     body: body.body,
-                    revision: body.revision,
+                    revision: body.base_revision + 1,
                     created_at: now,
                     updated_at: now,
                 };
@@ -871,13 +931,27 @@ fn handle_connection(
                 write_err(&mut stream, 409, "Conflict", "run_finished", "run finished");
                 return;
             }
-            let (saved, wrote) = match st.roll_calls.get(*id) {
-                Some(existing) if body.revision <= existing.revision => (existing.clone(), false),
+            let existing = st.roll_calls.get(*id).cloned();
+            let is_same = existing.as_ref().is_some_and(|rc| rc.data == body.data);
+            if let Some(existing) = &existing
+                && !is_same
+                && body.base_revision != existing.revision
+            {
+                let conflict = serde_json::json!({
+                    "error": "revision_conflict",
+                    "message": "the roll call was changed elsewhere",
+                    "rollCall": existing,
+                });
+                write_json(&mut stream, 409, "Conflict", &conflict);
+                return;
+            }
+            let (saved, wrote) = match existing {
+                Some(existing) if is_same => (existing, false),
                 _ => {
                     let rc = RunRollCall {
                         run_id: (*id).to_owned(),
                         data: body.data,
-                        revision: body.revision,
+                        revision: body.base_revision + 1,
                         updated_at: now,
                     };
                     st.roll_calls.insert((*id).to_owned(), rc.clone());

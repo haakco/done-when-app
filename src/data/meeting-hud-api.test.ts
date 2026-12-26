@@ -4,21 +4,10 @@ import {
   MeetingHudApiClient,
   OWNER_TOKEN_HEADER,
   claimStoredOwnerTokenIfSignedIn,
-  clearNoteDraft,
-  dismissParkedOp,
-  enqueuePendingOp,
-  flushPendingOps,
   getOrMintOwnerToken,
-  listParkedOps,
-  listPendingOps,
-  loadNoteDrafts,
   loadStoredOwnerToken,
   meetingQueryKeys,
-  mergeConflictingNoteBodies,
-  retryParkedOp,
-  saveNoteDraft,
   saveStoredOwnerToken,
-  type PendingOp,
 } from "./meeting-hud-api";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -139,7 +128,6 @@ describe("MeetingHudApiClient", () => {
       name: "MeetingApiError",
       status: 409,
       code: "run_finished",
-      isRunFinished: true,
       isConflict: true,
       isNetwork: false,
     });
@@ -175,7 +163,7 @@ describe("MeetingHudApiClient", () => {
   });
 });
 
-describe("device storage and offline draft/op queue", () => {
+describe("owner links", () => {
   beforeEach(() => {
     window.localStorage.clear();
   });
@@ -194,271 +182,6 @@ describe("device storage and offline draft/op queue", () => {
     expect(await getOrMintOwnerToken(client)).toBe("minted-1");
     expect(mintCount).toBe(1);
     expect(loadStoredOwnerToken()).toBe("minted-1");
-  });
-
-  it("persists note drafts and clears them cleanly", () => {
-    saveNoteDraft({
-      runId: "r1",
-      noteId: "n1",
-      path: "s/a",
-      kind: "item",
-      body: "draft body",
-      revision: 2,
-      updatedAt: "2026-10-30T09:01:00.000Z",
-    });
-    expect(loadNoteDrafts("r1")).toHaveLength(1);
-    expect(loadNoteDrafts("r1")[0]?.body).toBe("draft body");
-    expect(loadNoteDrafts("r2")).toEqual([]);
-    clearNoteDraft("r1", "n1");
-    expect(loadNoteDrafts("r1")).toEqual([]);
-  });
-
-  it("flushes pending ops FIFO and retains remaining ops on network failure", async () => {
-    const op1: PendingOp = {
-      opId: "op-1",
-      runId: "r1",
-      createdAt: "2026-10-30T09:00:01.000Z",
-      op: {
-        type: "events",
-        events: [
-          {
-            id: "e1",
-            path: "s/a",
-            eventType: "activated",
-            timestamp: "2026-10-30T09:00:01.000Z",
-          },
-        ],
-      },
-    };
-    const op2: PendingOp = {
-      opId: "op-2",
-      runId: "r1",
-      createdAt: "2026-10-30T09:00:02.000Z",
-      op: {
-        type: "note",
-        noteId: "n1",
-        payload: { path: "s/a", kind: "item", body: "hello", revision: 1 },
-      },
-    };
-    enqueuePendingOp(op1);
-    enqueuePendingOp(op2);
-
-    const seenUrls: string[] = [];
-    let attempt = 0;
-    const flakyFetch: typeof fetch = (input) => {
-      attempt += 1;
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      seenUrls.push(url);
-      if (attempt === 2) {
-        return Promise.reject(new TypeError("Offline"));
-      }
-      return Promise.resolve(
-        jsonResponse({
-          events: [],
-          note: {
-            id: "n1",
-            runId: "r1",
-            path: "s/a",
-            kind: "item",
-            body: "hello",
-            revision: 1,
-            createdAt: "2026-10-30T09:00:02.000Z",
-            updatedAt: "2026-10-30T09:00:02.000Z",
-          },
-          changeSeq: attempt,
-          serverTime: "2026-10-30T09:00:03.000Z",
-        }),
-      );
-    };
-
-    const client = new MeetingHudApiClient({ fetchImpl: flakyFetch });
-    const firstPass = await flushPendingOps(client, "r1");
-    expect(firstPass).toEqual({ flushed: 1, remaining: 1, parked: 0 });
-    expect(seenUrls[0]).toBe("/api/v1/meeting-runs/r1/events");
-    expect(listPendingOps("r1").map((entry) => entry.opId)).toEqual(["op-2"]);
-
-    const secondPass = await flushPendingOps(client, "r1");
-    expect(secondPass).toEqual({ flushed: 1, remaining: 0, parked: 0 });
-    expect(listPendingOps("r1")).toEqual([]);
-  });
-
-  it("parks permanently refused 4xx ops without blocking subsequent FIFO ops and supports retry/dismiss", async () => {
-    enqueuePendingOp({
-      opId: "op-bad",
-      runId: "r1",
-      createdAt: "2026-10-30T09:00:01.000Z",
-      op: {
-        type: "events",
-        events: [
-          {
-            id: "e-bad",
-            path: "s/a",
-            eventType: "activated",
-            timestamp: "2026-10-30T09:00:01.000Z",
-          },
-        ],
-      },
-    });
-    enqueuePendingOp({
-      opId: "op-good",
-      runId: "r1",
-      createdAt: "2026-10-30T09:00:02.000Z",
-      op: {
-        type: "note",
-        noteId: "n1",
-        payload: { path: "s/a", kind: "item", body: "keeps flowing", revision: 1 },
-      },
-    });
-
-    const seenUrls: string[] = [];
-    const mockFetch: typeof fetch = (input) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      seenUrls.push(url);
-      if (url.endsWith("/events")) {
-        return Promise.resolve(
-          jsonResponse({ error: "forbidden", message: "Not allowed to modify events" }, 403),
-        );
-      }
-      return Promise.resolve(
-        jsonResponse({
-          note: {
-            id: "n1",
-            runId: "r1",
-            path: "s/a",
-            kind: "item",
-            body: "keeps flowing",
-            revision: 1,
-            createdAt: "2026-10-30T09:00:02.000Z",
-            updatedAt: "2026-10-30T09:00:02.000Z",
-          },
-          changeSeq: 2,
-          serverTime: "2026-10-30T09:00:03.000Z",
-        }),
-      );
-    };
-
-    const client = new MeetingHudApiClient({ fetchImpl: mockFetch });
-    const result = await flushPendingOps(client, "r1");
-    expect(result).toEqual({ flushed: 1, remaining: 0, parked: 1 });
-    expect(seenUrls).toEqual(["/api/v1/meeting-runs/r1/events", "/api/v1/meeting-runs/r1/notes/n1"]);
-    expect(listPendingOps("r1")).toEqual([]);
-    expect(listParkedOps("r1")).toHaveLength(1);
-    expect(listParkedOps("r1")[0]?.message).toBe("Not allowed to modify events");
-
-    const retried = retryParkedOp("op-bad");
-    expect(retried?.opId).toBe("op-bad");
-    expect(listParkedOps("r1")).toEqual([]);
-    expect(listPendingOps("r1").map((entry) => entry.opId)).toEqual(["op-bad"]);
-
-    // Park again then dismiss
-    await flushPendingOps(client, "r1");
-    expect(listParkedOps("r1")).toHaveLength(1);
-    dismissParkedOp("op-bad");
-    expect(listParkedOps("r1")).toEqual([]);
-  });
-
-  it("retains ops in queue on transient 429 and 503 responses", async () => {
-    enqueuePendingOp({
-      opId: "op-transient",
-      runId: "r1",
-      createdAt: "2026-10-30T09:00:01.000Z",
-      op: {
-        type: "note",
-        noteId: "n1",
-        payload: { path: "s/a", kind: "item", body: "wait", revision: 1 },
-      },
-    });
-    const client = new MeetingHudApiClient({
-      fetchImpl: () => Promise.resolve(jsonResponse({ error: "rate_limited", message: "Slow down" }, 429)),
-    });
-    const result = await flushPendingOps(client, "r1");
-    expect(result).toEqual({ flushed: 0, remaining: 1, parked: 0 });
-    expect(listParkedOps("r1")).toEqual([]);
-    expect(listPendingOps("r1")).toHaveLength(1);
-  });
-
-  it("resolves stale note 409 conflict by preserving both remote and local text", async () => {
-    expect(mergeConflictingNoteBodies("Remote text", "Local text")).toContain("Remote text");
-    expect(mergeConflictingNoteBodies("Remote text", "Local text")).toContain("Local text");
-
-    enqueuePendingOp({
-      opId: "op-note-conflict",
-      runId: "r1",
-      createdAt: "2026-10-30T09:00:02.000Z",
-      op: {
-        type: "note",
-        noteId: "n1",
-        payload: { path: "s/a", kind: "item", body: "Device 1 text", revision: 2 },
-      },
-    });
-
-    const savedBodies: Array<{ body: string; revision: number }> = [];
-    let notePutCount = 0;
-    const conflictFetch: typeof fetch = (input, init) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (url.endsWith("/notes/n1") && init?.method === "PUT") {
-        notePutCount += 1;
-        const parsed = JSON.parse(typeof init.body === "string" ? init.body : "{}") as { body: string; revision: number };
-        savedBodies.push(parsed);
-        if (notePutCount === 1) {
-          return Promise.resolve(jsonResponse({ error: "conflict", message: "Stale revision" }, 409));
-        }
-        return Promise.resolve(
-          jsonResponse({
-            note: {
-              id: "n1",
-              runId: "r1",
-              path: "s/a",
-              kind: "item",
-              body: parsed.body,
-              revision: parsed.revision,
-              createdAt: "2026-10-30T09:00:00.000Z",
-              updatedAt: "2026-10-30T09:00:05.000Z",
-            },
-            changeSeq: 5,
-            serverTime: "2026-10-30T09:00:05.000Z",
-          }),
-        );
-      }
-      return Promise.resolve(
-        jsonResponse({
-          run: {
-            id: "r1",
-            templateId: "t1",
-            templateHash: "h1",
-            resolvedTemplateYaml: "title: T\n",
-            startedAt: "2026-10-30T09:00:00.000Z",
-            durationMinutes: 15,
-            changeSeq: 4,
-            createdAt: "2026-10-30T09:00:00.000Z",
-            updatedAt: "2026-10-30T09:00:04.000Z",
-          },
-          events: [],
-          notes: [
-            {
-              id: "n1",
-              runId: "r1",
-              path: "s/a",
-              kind: "item",
-              body: "Device 2 text",
-              revision: 3,
-              createdAt: "2026-10-30T09:00:00.000Z",
-              updatedAt: "2026-10-30T09:00:04.000Z",
-            },
-          ],
-          ratings: [],
-          serverTime: "2026-10-30T09:00:04.000Z",
-        }),
-      );
-    };
-
-    const client = new MeetingHudApiClient({ fetchImpl: conflictFetch });
-    const result = await flushPendingOps(client, "r1");
-    expect(result).toEqual({ flushed: 1, remaining: 0, parked: 0 });
-    expect(savedBodies).toHaveLength(2);
-    expect(savedBodies[1]?.revision).toBe(4);
-    expect(savedBodies[1]?.body).toContain("Device 2 text");
-    expect(savedBodies[1]?.body).toContain("Device 1 text");
   });
 
   it("rotates share links via POST /api/v1/meeting-runs/{id}/share-link/rotate", async () => {
@@ -536,5 +259,45 @@ describe("device storage and offline draft/op queue", () => {
       owner: "anon-owner-99",
     });
     expect(loadStoredOwnerToken()).toBeNull();
+  });
+
+  it("claims the anonymous link before the first signed-in request", async () => {
+    saveStoredOwnerToken("anon-1");
+    const urls: string[] = [];
+    let claimStatus = 503;
+    const client = new MeetingHudApiClient({
+      bearerTokenProvider: () => Promise.resolve("jwt"),
+      fetchImpl: (input) => {
+        const url = input instanceof Request ? input.url : input.toString();
+        urls.push(url);
+        const status = url.endsWith("/claim") ? claimStatus : 200;
+        return Promise.resolve(jsonResponse({ error: "e", message: "m", serverTime: "2026-10-30T09:00:00.000Z" }, status));
+      },
+    });
+
+    await expect(client.getLibrary()).rejects.toMatchObject({ status: 503 });
+    expect(urls).toEqual(["/api/v1/owner-links/claim"]);
+
+    claimStatus = 200;
+    await Promise.all([client.getLibrary(), client.getRun("r1")]);
+    expect(urls.filter((url) => url.endsWith("/claim"))).toHaveLength(2);
+    expect(urls[1]).toBe("/api/v1/owner-links/claim");
+    expect(loadStoredOwnerToken()).toBeNull();
+  });
+
+  it("carries on when the link can never be claimed, and asks only once", async () => {
+    saveStoredOwnerToken("someone-elses");
+    const urls: string[] = [];
+    const client = new MeetingHudApiClient({
+      bearerTokenProvider: () => Promise.resolve("jwt"),
+      fetchImpl: (input) => {
+        const url = input instanceof Request ? input.url : input.toString();
+        urls.push(url);
+        return Promise.resolve(jsonResponse({ error: "forbidden", message: "m" }, url.endsWith("/claim") ? 403 : 200));
+      },
+    });
+    await client.getLibrary();
+    await client.getLibrary();
+    expect(urls).toEqual(["/api/v1/owner-links/claim", "/api/v1/library", "/api/v1/library"]);
   });
 });

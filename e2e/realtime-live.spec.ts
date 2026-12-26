@@ -666,7 +666,7 @@ test.describe("Meeting HUD real WebSocket push & polling fallback (two browsers)
               ...(body.path === undefined ? {} : { path: body.path }),
               kind: body.kind,
               body: body.body,
-              revision: body.revision,
+              revision: body.baseRevision + 1,
               createdAt: prev?.createdAt ?? nowIso,
               updatedAt: nowIso,
             };
@@ -833,12 +833,15 @@ test.describe("Meeting HUD real WebSocket push & polling fallback (two browsers)
       await ownerPage.keyboard.press("Space");
       await eventSaved;
 
-      await expect(viewerPage.locator("textarea.hud-notes-textarea")).toHaveValue(noteText, {
-        timeout: 10_000,
-      });
       await expect(
         viewerPage.getByRole("button", { name: "Mark Alex update incomplete" }),
       ).toHaveAttribute("aria-pressed", "true", { timeout: 10_000 });
+
+      // The viewer follows the live item on from Alex, and Alex's note is still there to read
+      const alexItem = viewerPage.locator(".hud-leaf-btn", { hasText: "Alex update" });
+      await expect(alexItem).not.toHaveAttribute("aria-current", "true");
+      await alexItem.click();
+      await expect(viewerPage.locator("textarea.hud-notes-textarea")).toHaveValue(noteText);
     } finally {
       await ownerContext.close();
       await viewerContext.close();

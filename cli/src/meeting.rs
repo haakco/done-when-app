@@ -230,14 +230,20 @@ pub struct MeetingImportReport {
 
 impl MeetingImportReport {
     pub fn check_outcome(&self) -> CliResult<()> {
-        if self.failed_types.is_empty() && self.failed_runs.is_empty() {
-            return Ok(());
+        if !self.failed_types.is_empty() || !self.failed_runs.is_empty() {
+            return Err(CliError::Usage(format!(
+                "import finished with {} failed type(s) and {} failed run(s)",
+                self.failed_types.len(),
+                self.failed_runs.len()
+            )));
         }
-        Err(CliError::Usage(format!(
-            "import finished with {} failed type(s) and {} failed run(s)",
-            self.failed_types.len(),
-            self.failed_runs.len()
-        )))
+        if !self.skipped_conflicts.is_empty() {
+            return Err(CliError::Usage(format!(
+                "{} item(s) were left as they are on the server; run the import again with `--force` to use this folder's version",
+                self.skipped_conflicts.len()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -254,10 +260,7 @@ impl Report for MeetingImportReport {
             self.ratings_imported
         )];
         for conflict in &self.skipped_conflicts {
-            lines.push(format!(
-                "Skipped type {}: {}",
-                conflict.item, conflict.reason
-            ));
+            lines.push(format!("Skipped {}: {}", conflict.item, conflict.reason));
         }
         for failure in &self.failed_types {
             lines.push(format!("Failed type {}: {}", failure.item, failure.error));
@@ -283,13 +286,19 @@ pub struct MeetingSyncReport {
     pub runs_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pulled_run_id: Option<String>,
+    /// Unsent changes on this computer that belong to no recorded account.
+    pub unassigned: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parked_ops: Vec<ParkedOpSummary>,
 }
 
 impl MeetingSyncReport {
     pub fn check_outcome(&self) -> CliResult<()> {
-        check_parked_ops(&self.parked_ops)
+        check_parked_ops(&self.parked_ops)?;
+        if self.unassigned > 0 {
+            return Err(CliError::Usage(unassigned_message(self.unassigned)));
+        }
+        Ok(())
     }
 }
 
@@ -301,6 +310,11 @@ impl Report for MeetingSyncReport {
             format!("refused/parked: {}", self.parked)
         } else if self.remaining > 0 {
             format!("pending: {}", self.remaining)
+        } else if self.unassigned > 0 {
+            format!(
+                "incomplete (not assigned to an account: {})",
+                self.unassigned
+            )
         } else {
             "synced".to_owned()
         };
@@ -334,6 +348,34 @@ pub struct ParkedOpSummary {
     pub created_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// What a refused note says, so its text is never out of reach.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// Unsent changes that were assigned to the account or owner link in use.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingClaimReport {
+    pub claimed: usize,
+    pub sync: Option<MeetingSyncReport>,
+}
+
+impl MeetingClaimReport {
+    pub fn check_outcome(&self) -> CliResult<()> {
+        self.sync
+            .as_ref()
+            .map_or(Ok(()), MeetingSyncReport::check_outcome)
+    }
+}
+
+impl Report for MeetingClaimReport {
+    fn text(&self) -> String {
+        match &self.sync {
+            Some(sync) => format!("Added {} change(s).\n{}", self.claimed, sync.text()),
+            None => "Nothing to add: every change here already belongs to an account.".to_owned(),
+        }
+    }
 }
 
 /// List of parked outbox operations.
@@ -353,10 +395,15 @@ impl Report for MeetingOutboxListReport {
             .map(|op| {
                 let run = op.run_id.as_deref().unwrap_or("-");
                 let err = op.last_error.as_deref().unwrap_or("unknown error");
-                format!(
+                let mut line = format!(
                     "#{} [{}] run={} ({} attempts): {}",
                     op.id, op.op_kind, run, op.attempts, err
-                )
+                );
+                if let Some(text) = &op.text {
+                    line.push_str("\n    ");
+                    line.push_str(&text.replace('\n', "\n    "));
+                }
+                line
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -377,16 +424,20 @@ impl Report for MeetingOutboxDiscardReport {
     }
 }
 
-/// List all meeting types (server first, falling back to local cache when offline).
+/// List all meeting types after a sync, so what is listed is also usable offline.
 pub fn list_types(ctx: &Context) -> CliResult<MeetingTypesReport> {
-    let sync = ctx.meeting_sync_client()?;
-    match sync.api().list_meeting_types() {
-        Ok(resp) => Ok(MeetingTypesReport { types: resp.types }),
-        Err(err) if err.is_network() => Ok(MeetingTypesReport {
-            types: sync.list_local_types()?,
-        }),
-        Err(err) => Err(err.into()),
+    let mut sync = ctx.meeting_sync_client()?;
+    if sync.pending_outbox_count()? > 0 {
+        sync.flush_outbox()?;
     }
+    match sync.pull_library() {
+        Ok(_) => {}
+        Err(err) if err.is_network() => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(MeetingTypesReport {
+        types: sync.list_local_types()?,
+    })
 }
 
 /// Show one meeting type by ID (caching locally when fetched from server, without
@@ -670,7 +721,66 @@ pub fn sync_now(ctx: &Context, run_id: Option<&str>) -> CliResult<MeetingSyncRep
         types_count,
         runs_count,
         pulled_run_id,
+        unassigned: count_unassigned(ctx)?,
         parked_ops,
+    })
+}
+
+fn count_unassigned(ctx: &Context) -> CliResult<usize> {
+    Ok(ctx.unassigned_work()?.iter().map(|work| work.unsent).sum())
+}
+
+fn unassigned_message(unsent: usize) -> String {
+    format!(
+        "{unsent} meeting change(s) on this computer were made before an account was recorded, so they have not been sent; run `done-when meeting claim` to add them to the account in use"
+    )
+}
+
+/// Warning for commands that would otherwise look complete while older work waits here.
+pub fn unassigned_warning(ctx: &Context) -> CliResult<Option<String>> {
+    let unsent = count_unassigned(ctx)?;
+    Ok((unsent > 0).then(|| unassigned_message(unsent)))
+}
+
+/// Assigns changes made before an account was recorded to the owner link or account in use,
+/// after a person confirms they are theirs, and sends them.
+pub fn claim(
+    ctx: &Context,
+    yes: bool,
+    input: &mut dyn std::io::BufRead,
+    prompt: &mut dyn std::io::Write,
+) -> CliResult<MeetingClaimReport> {
+    let found = ctx.unassigned_work()?;
+    let claimed = found.iter().map(|work| work.unsent).sum();
+    if claimed == 0 {
+        return Ok(MeetingClaimReport {
+            claimed,
+            sync: None,
+        });
+    }
+    if !ctx.has_owner()? {
+        return Err(CliError::Usage(
+            "sign in first with `done-when login` (or pass --owner-token), then run `done-when meeting claim` again"
+                .to_owned(),
+        ));
+    }
+    let question = format!(
+        "Add {claimed} unsent meeting change(s) made on this computer to the account you are using now on {}? Only do this if they are yours.",
+        ctx.host
+    );
+    if !yes && !crate::ops::confirm(&question, input, prompt)? {
+        return Err(CliError::Usage(
+            "nothing was changed; pass --yes to add them without this question".to_owned(),
+        ));
+    }
+    let mut store = ctx.meeting_local_store()?;
+    for work in &found {
+        store.claim_unassigned(&work.path)?;
+    }
+    drop(store);
+    Ok(MeetingClaimReport {
+        claimed,
+        sync: Some(sync_now(ctx, None)?),
     })
 }
 
@@ -695,6 +805,7 @@ pub fn retry_parked_op(ctx: &Context, id: i64) -> CliResult<MeetingSyncReport> {
         types_count: sync.list_local_types()?.len(),
         runs_count: sync.list_local_runs()?.len(),
         pulled_run_id: None,
+        unassigned: count_unassigned(ctx)?,
         parked_ops,
     })
 }
@@ -797,6 +908,7 @@ fn parked_ops_from_store(store: &done_when_client::LocalStore) -> CliResult<Vec<
         .list_parked_ops()?
         .into_iter()
         .map(|op| ParkedOpSummary {
+            text: op.note_text(),
             id: op.seq,
             run_id: op.run_id,
             op_kind: op.op_kind.as_str().to_owned(),

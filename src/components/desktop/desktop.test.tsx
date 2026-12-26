@@ -12,6 +12,8 @@ import {
 } from "@haakco/custd-sdk/browser";
 import {
   MeetingHudApiClient,
+  clearStoredOwnerToken,
+  saveStoredOwnerToken,
   type RunSnapshotDto,
 } from "../../data/meeting-hud-api";
 import { MeetingSummaryPage } from "../../pages/MeetingSummaryPage";
@@ -19,12 +21,7 @@ import {
   createDesktopBridge,
   createDesktopWebSocketFactory,
   createTauriFetch,
-  evaluateActionWithStore,
   isTauriDesktop,
-  parseActionRuleStoreWire,
-  parseActionSpecWire,
-  parseOverlaySettingsWire,
-  type ActionRuleStore,
   type ActionsInventory,
   type DesktopApiResponse,
   type DesktopBridge,
@@ -35,6 +32,7 @@ import {
 import { OverlaySettingsPanel } from "./OverlaySettingsPanel";
 import { ActionsListModal } from "./ActionsListModal";
 import { ActionConfirmDialog } from "./ActionConfirmDialog";
+import { DesktopLibraryBar } from "./DesktopLibraryBar";
 
 afterEach(() => {
   cleanup();
@@ -77,34 +75,15 @@ const SAMPLE_SETTINGS: OverlaySettings = {
   clickThrough: false,
 };
 
-const SAMPLE_STORE: ActionRuleStore = {
-  allowEverything: false,
-  rules: [
-    {
-      id: "rule-git",
-      effect: "allow",
-      pattern: { kind: "command", program: "git", argPatterns: ["*"] },
-    },
-    {
-      id: "rule-deny",
-      effect: "deny",
-      pattern: {
-        kind: "command",
-        program: "git",
-        argPatterns: ["push", "*"],
-      },
-    },
-  ],
-};
-
 const SAMPLE_INVENTORY: ActionsInventory = {
   totalActions: 3,
   allowedCount: 1,
   blockedCount: 1,
   willAskCount: 1,
-  ruleCoverage: [
-    { ruleId: "rule-git", matchedCount: 2 },
-    { ruleId: "rule-deny", matchedCount: 1 },
+  allowEverything: false,
+  rules: [
+    { ruleId: "rule-git", effect: "allow", display: "/usr/bin/git pull origin main", matchedCount: 2 },
+    { ruleId: "rule-deny", effect: "deny", display: "git push -f", matchedCount: 1 },
   ],
   groups: [
     {
@@ -119,7 +98,6 @@ const SAMPLE_INVENTORY: ActionsInventory = {
               typeId: "weekly",
               sectionSlug: "pull",
               sectionTitle: "Pull Repo",
-              label: "Pull Repo",
               spec: {
                 kind: "command",
                 program: "git",
@@ -138,7 +116,6 @@ const SAMPLE_INVENTORY: ActionsInventory = {
               typeId: "weekly",
               sectionSlug: "notes",
               sectionTitle: "Open Notes",
-              label: "Open Notes",
               spec: { kind: "shortcut", name: "Weekly Notes" },
               displayCommand: "shortcut: Weekly Notes",
               decision: "willAsk",
@@ -159,7 +136,6 @@ const SAMPLE_INVENTORY: ActionsInventory = {
               typeId: "daily",
               sectionSlug: "push",
               sectionTitle: "Push",
-              label: "Force Push",
               spec: { kind: "command", program: "git", args: ["push", "-f"] },
               displayCommand: "git push -f",
               decision: "blocked",
@@ -179,19 +155,19 @@ describe("desktop bridge", () => {
     const transport: DesktopTransport = {
       invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
         calls.push({ cmd, args });
-        return Promise.resolve("willAsk") as Promise<T>;
+        return Promise.resolve({ decision: "willAsk", displayCommand: "/usr/bin/git status" }) as Promise<T>;
       },
     };
     const bridge = createDesktopBridge(transport);
-    const decision = await bridge.evaluateAction({
+    const described = await bridge.describeAction({
       kind: "command",
       program: "git",
       args: ["status"],
     });
-    expect(decision).toBe("willAsk");
+    expect(described).toEqual({ decision: "willAsk", displayCommand: "/usr/bin/git status" });
     expect(calls).toEqual([
       {
-        cmd: "evaluate_action",
+        cmd: "describe_action",
         args: { spec: { kind: "command", program: "git", args: ["status"] } },
       },
     ]);
@@ -222,9 +198,6 @@ describe("desktop bridge", () => {
             lastError: null,
             latestRunId: "run-1",
           }) as Promise<T>;
-        }
-        if (cmd === "set_allow_everything") {
-          return Promise.resolve(SAMPLE_STORE) as Promise<T>;
         }
         return Promise.resolve({
           exitCode: 0,
@@ -281,68 +254,33 @@ describe("desktop bridge", () => {
       },
       {
         cmd: "desktop_local_library",
-        args: undefined,
+        args: { ownerToken: null },
       },
       {
         cmd: "desktop_local_run",
-        args: { runId: "run-1" },
+        args: { runId: "run-1", ownerToken: null },
       },
       {
         cmd: "desktop_sync_now",
-        args: { runId: "run-1" },
+        args: { runId: "run-1", ownerToken: null },
       },
     ]);
   });
 
-  it("matches Rust camelCase wire contract and rejects unknown/snake_case fields fail-closed", () => {
-    const storeWire =
-      '{"allowEverything":false,"rules":[{"id":"rule-allow-git","effect":"allow","pattern":{"kind":"command","program":"git","argPatterns":["*"]}},{"id":"rule-deny-push","effect":"deny","pattern":{"kind":"command","program":"git","argPatterns":["push","*"]}},{"id":"rule-shortcut","effect":"allow","pattern":{"kind":"shortcut","pattern":"Weekly *"}}]}';
-    const parsedStore = parseActionRuleStoreWire(JSON.parse(storeWire));
-    expect(JSON.stringify(parsedStore)).toBe(storeWire);
-
-    const pushSpec = parseActionSpecWire(
-      JSON.parse('{"kind":"command","program":"git","args":["push","--force"]}'),
-    );
-    const statusSpec = parseActionSpecWire(
-      JSON.parse('{"kind":"command","program":"git","args":["status"]}'),
-    );
-    expect(evaluateActionWithStore(pushSpec, parsedStore)).toBe("blocked");
-    expect(evaluateActionWithStore(statusSpec, parsedStore)).toBe(
-      "allowedByRule",
-    );
-
-    const overlayWire =
-      '{"backgroundColor":"#1a2b3c","opacity":70,"alwaysOnTop":true,"clickThrough":false}';
-    const parsedOverlay = parseOverlaySettingsWire(JSON.parse(overlayWire));
-    expect(JSON.stringify(parsedOverlay)).toBe(overlayWire);
-
-    // Reject snake_case & unknown fields fail-closed.
-    expect(() =>
-      parseActionRuleStoreWire(
-        JSON.parse(
-          '{"allowEverything":false,"rules":[{"id":"r1","effect":"deny","pattern":{"kind":"command","program":"git","arg_patterns":["push","*"]}}]}',
-        ),
-      ),
-    ).toThrow(/unknown field/i);
-    expect(() =>
-      parseActionRuleStoreWire(
-        JSON.parse('{"allow_everything":true,"rules":[]}'),
-      ),
-    ).toThrow(/unknown field/i);
-    expect(() =>
-      parseActionSpecWire(
-        JSON.parse(
-          '{"kind":"command","program":"git","args":["status"],"shell":true}',
-        ),
-      ),
-    ).toThrow(/unknown field/i);
-    expect(() =>
-      parseOverlaySettingsWire(
-        JSON.parse(
-          '{"background_color":"#0d1117","opacity":100,"alwaysOnTop":false,"clickThrough":false}',
-        ),
-      ),
-    ).toThrow(/unknown field/i);
+  it("passes the page's owner link so offline work is kept under it", async () => {
+    saveStoredOwnerToken("owner-link");
+    const invoke = vi.fn(() => Promise.resolve(null));
+    try {
+      const bridge = createDesktopBridge({ invoke: invoke as DesktopTransport["invoke"] });
+      await bridge.getLocalLibrary();
+      await bridge.importMeetingHudFolder("/m", true);
+    } finally {
+      clearStoredOwnerToken();
+    }
+    expect(invoke.mock.calls).toEqual([
+      ["desktop_local_library", { ownerToken: "owner-link" }],
+      ["desktop_import_workspace", { folderPath: "/m", force: true, ownerToken: "owner-link" }],
+    ]);
   });
 });
 
@@ -439,19 +377,17 @@ describe("OverlaySettingsPanel", () => {
 describe("ActionsListModal", () => {
   it("groups actions, filters will ask, supports bulk allow, and displays rule coverage", () => {
     const onToggleOnlyWillAsk = vi.fn<(next: boolean) => void>();
-    const onBulkAllow = vi.fn();
+    const onAllow = vi.fn();
     const onDeleteRule = vi.fn();
 
     render(
       <ActionsListModal
-        open={true}
         inventory={SAMPLE_INVENTORY}
-        store={SAMPLE_STORE}
+        error={null}
         onlyWillAsk={false}
         onToggleOnlyWillAsk={onToggleOnlyWillAsk}
-        onAllowItem={vi.fn()}
         onBlockItem={vi.fn()}
-        onBulkAllow={onBulkAllow}
+        onAllow={onAllow}
         onDeleteRule={onDeleteRule}
         onSetAllowEverything={vi.fn()}
         onClose={vi.fn()}
@@ -468,7 +404,7 @@ describe("ActionsListModal", () => {
 
     fireEvent.click(screen.getByLabelText("Open Notes"));
     fireEvent.click(screen.getByRole("button", { name: "Allow selected (1)" }));
-    expect(onBulkAllow).toHaveBeenCalledTimes(1);
+    expect(onAllow).toHaveBeenCalledTimes(1);
 
     const deleteButtons = screen.getAllByRole("button", { name: "Delete" });
     const firstDelete = deleteButtons[0];
@@ -484,14 +420,12 @@ describe("ActionsListModal", () => {
 
     const { rerender } = render(
       <ActionsListModal
-        open={true}
         inventory={SAMPLE_INVENTORY}
-        store={SAMPLE_STORE}
+        error={null}
         onlyWillAsk={false}
         onToggleOnlyWillAsk={vi.fn()}
-        onAllowItem={vi.fn()}
         onBlockItem={vi.fn()}
-        onBulkAllow={vi.fn()}
+        onAllow={vi.fn()}
         onDeleteRule={vi.fn()}
         onSetAllowEverything={onSetAllowEverything}
         onClose={vi.fn()}
@@ -499,7 +433,7 @@ describe("ActionsListModal", () => {
     );
 
     expect(screen.queryByText("all actions allowed")).toBeNull();
-    fireEvent.click(screen.getByLabelText("Allow everything"));
+    fireEvent.click(screen.getByLabelText(/a meeting can then run any program on this computer/i));
     expect(onSetAllowEverything).not.toHaveBeenCalled();
 
     fireEvent.click(
@@ -509,14 +443,12 @@ describe("ActionsListModal", () => {
 
     rerender(
       <ActionsListModal
-        open={true}
-        inventory={SAMPLE_INVENTORY}
-        store={{ ...SAMPLE_STORE, allowEverything: true }}
+        inventory={{ ...SAMPLE_INVENTORY, allowEverything: true }}
+        error={null}
         onlyWillAsk={false}
         onToggleOnlyWillAsk={vi.fn()}
-        onAllowItem={vi.fn()}
         onBlockItem={vi.fn()}
-        onBulkAllow={vi.fn()}
+        onAllow={vi.fn()}
         onDeleteRule={vi.fn()}
         onSetAllowEverything={onSetAllowEverything}
         onClose={vi.fn()}
@@ -528,25 +460,17 @@ describe("ActionsListModal", () => {
 });
 
 describe("ActionConfirmDialog", () => {
-  it("shows exact command and wires all four confirmation buttons", () => {
+  it("shows exact command and offers no wildcard approval", () => {
     const onRunOnce = vi.fn();
     const onAlwaysAllowThis = vi.fn();
-    const onAlwaysAllowMatching = vi.fn<(pattern: string) => void>();
     const onDeny = vi.fn();
 
     render(
       <ActionConfirmDialog
-        open={true}
         label="Pull Repo"
-        spec={{
-          kind: "command",
-          program: "git",
-          args: ["pull", "origin", "main"],
-        }}
         displayCommand="git pull origin main"
         onRunOnce={onRunOnce}
         onAlwaysAllowThis={onAlwaysAllowThis}
-        onAlwaysAllowMatching={onAlwaysAllowMatching}
         onDeny={onDeny}
       />,
     );
@@ -559,14 +483,7 @@ describe("ActionConfirmDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Always allow this" }));
     expect(onAlwaysAllowThis).toHaveBeenCalledTimes(1);
 
-    const patternInput = screen.getByLabelText(
-      "Wildcard pattern for matching allow",
-    );
-    fireEvent.change(patternInput, { target: { value: "git pull *" } });
-    fireEvent.click(
-      screen.getByRole("button", { name: "Always allow matching…" }),
-    );
-    expect(onAlwaysAllowMatching).toHaveBeenCalledWith("git pull *");
+    expect(screen.queryByRole("textbox")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Don't allow" }));
     expect(onDeny).toHaveBeenCalledTimes(1);
@@ -593,18 +510,21 @@ function createMockDesktopBridge(
     ),
     desktopSignOut: vi.fn(() =>
       Promise.resolve({
-        host: "https://donewhen.example",
-        signedIn: false,
-        authAvailable: true,
+        status: "signedOut" as const,
+        session: { host: "https://donewhen.example", signedIn: false, authAvailable: true },
       }),
     ),
+    getUnassignedWork: vi.fn(() => Promise.resolve({ unsent: 0, canAssign: true })),
+    claimUnassignedWork: vi.fn(() => Promise.resolve()),
     desktopApiRequest: vi.fn(() =>
       Promise.resolve({ status: 200, contentType: "application/json", body: "{}" }),
     ),
     getDefaultSummaryPath: vi.fn((suggestedFilename: string) =>
       Promise.resolve(`/Users/test/Meetings/${suggestedFilename}`),
     ),
-    importMeetingHudFolder: vi.fn(() => Promise.resolve({})),
+    importMeetingHudFolder: vi.fn(() =>
+      Promise.resolve({ typesImported: 0, runsImported: 0, skippedConflicts: [], failures: [] }),
+    ),
     getPlatformCapabilities: vi.fn(() => Promise.resolve(SUPPORTED_CAPS)),
     setAlwaysOnTop: vi.fn(() => Promise.resolve()),
     snapRightQuarter: vi.fn(() => Promise.resolve()),
@@ -614,11 +534,24 @@ function createMockDesktopBridge(
       Promise.resolve(settings),
     ),
     resetOverlaySettings: vi.fn(() => Promise.resolve(SAMPLE_SETTINGS)),
-    getActionStore: vi.fn(() => Promise.resolve(SAMPLE_STORE)),
-    saveActionRule: vi.fn(() => Promise.resolve(SAMPLE_STORE)),
-    deleteActionRule: vi.fn(() => Promise.resolve(SAMPLE_STORE)),
-    setAllowEverything: vi.fn(() => Promise.resolve(SAMPLE_STORE)),
-    evaluateAction: vi.fn(() => Promise.resolve("willAsk" as const)),
+    describeAction: vi.fn(() =>
+      Promise.resolve({ decision: "willAsk" as const, displayCommand: "/usr/bin/git pull" }),
+    ),
+    getActionsInventory: vi.fn(() =>
+      Promise.resolve({
+        groups: [],
+        rules: [],
+        allowEverything: false,
+        totalActions: 0,
+        willAskCount: 0,
+        blockedCount: 0,
+        allowedCount: 0,
+      }),
+    ),
+    approveAction: vi.fn(() => Promise.resolve()),
+    blockAction: vi.fn(() => Promise.resolve()),
+    deleteActionRule: vi.fn(() => Promise.resolve()),
+    setAllowEverything: vi.fn(() => Promise.resolve()),
     runAction: vi.fn(() =>
       Promise.resolve({ exitCode: 0, stdout: "ok", stderr: "", success: true }),
     ),
@@ -627,6 +560,119 @@ function createMockDesktopBridge(
     ...overrides,
   };
 }
+
+function renderLibraryBar(bridge: DesktopBridge) {
+  const client = new MeetingHudApiClient({ fetchImpl: () => Promise.reject(new TypeError("Offline")) });
+  render(
+    <DesktopLibraryBar
+      bridge={bridge}
+      client={client}
+      typeIds={[]}
+      pendingCount={0}
+      onLibraryChanged={() => Promise.resolve()}
+    />,
+  );
+}
+
+describe("DesktopLibraryBar", () => {
+  it("asks before signing out with unsent work and deletes it only when told to", async () => {
+    const desktopSignOut = vi.fn<DesktopBridge["desktopSignOut"]>((discardUnsent) =>
+      Promise.resolve(
+        discardUnsent
+          ? { status: "signedOut", session: { host: "https://h", signedIn: false, authAvailable: true } }
+          : { status: "unsentWork", count: 2 },
+      ),
+    );
+    renderLibraryBar(createMockDesktopBridge({ desktopSignOut }));
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    await screen.findByText(/2 changes made here could not be sent/);
+    fireEvent.click(screen.getByRole("button", { name: "Stay signed in" }));
+    expect(desktopSignOut).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete and sign out" }));
+    await screen.findByText("Signed out.");
+    expect(desktopSignOut).toHaveBeenLastCalledWith(true);
+  });
+
+  it("sends the exact action to the shell when it is allowed from the Actions screen", async () => {
+    const approveAction = vi.fn(() => Promise.resolve());
+    const getActionsInventory = vi.fn(() => Promise.resolve(SAMPLE_INVENTORY));
+    renderLibraryBar(createMockDesktopBridge({ approveAction, getActionsInventory }));
+    fireEvent.click(screen.getByRole("button", { name: "Actions…" }));
+    const allow = await screen.findAllByRole("button", { name: "Allow" });
+    if (!allow[0]) throw new Error("Expected an Allow button");
+    fireEvent.click(allow[0]);
+    await waitFor(() => {
+      expect(getActionsInventory).toHaveBeenCalledTimes(2);
+    });
+    expect(approveAction).toHaveBeenCalledWith({
+      kind: "command",
+      program: "git",
+      args: ["pull", "origin", "main"],
+    });
+  });
+
+  it("lists skipped import conflicts and replaces them only when told to", async () => {
+    const importMeetingHudFolder = vi.fn<DesktopBridge["importMeetingHudFolder"]>((_path, force) =>
+      Promise.resolve({
+        typesImported: force ? 1 : 0,
+        runsImported: 0,
+        skippedConflicts: force ? [] : [{ item: "meeting type standup", reason: "changed on the server" }],
+        failures: [],
+      }),
+    );
+    renderLibraryBar(createMockDesktopBridge({ importMeetingHudFolder }));
+    fireEvent.click(screen.getByRole("button", { name: "Import workspace…" }));
+    fireEvent.change(screen.getByLabelText("Workspace folder path"), { target: { value: "/m" } });
+    fireEvent.click(screen.getByRole("button", { name: "Import folder" }));
+    await screen.findByText("meeting type standup: changed on the server");
+    fireEvent.click(screen.getByRole("button", { name: "Replace with the folder’s versions" }));
+    await screen.findByText("Imported 1 type and 0 runs.");
+    expect(importMeetingHudFolder.mock.calls).toEqual([
+      ["/m", false],
+      ["/m", true],
+    ]);
+  });
+
+  it("adds work without an account only after the person says it is theirs", async () => {
+    let unsent = 3;
+    const claimUnassignedWork = vi.fn(() => {
+      unsent = 0;
+      return Promise.resolve();
+    });
+    renderLibraryBar(
+      createMockDesktopBridge({
+        getUnassignedWork: () => Promise.resolve({ unsent, canAssign: true }),
+        claimUnassignedWork,
+      }),
+    );
+    await screen.findByText(/3 changes saved on this computer have no account/);
+    expect(claimUnassignedWork).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "They are mine, add them" }));
+    await waitFor(() => {
+      expect(screen.queryByText(/have no account/)).toBeNull();
+    });
+    expect(claimUnassignedWork).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers signing in again when the saved sign-in stopped working", async () => {
+    renderLibraryBar(
+      createMockDesktopBridge({
+        getDesktopSession: () =>
+          Promise.resolve({
+            host: "https://h",
+            signedIn: true,
+            authAvailable: true,
+            signInProblem: "your sign-in has expired",
+          }),
+      }),
+    );
+    await screen.findByText("your sign-in has expired");
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
+  });
+});
 
 describe("createTauriFetch", () => {
   it("intercepts relative /api/* and /.well-known/custd.json requests and handles 204/404/409", async () => {

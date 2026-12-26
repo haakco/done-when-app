@@ -20,11 +20,11 @@ import (
 )
 
 const (
-	requestIDHeader          = "X-Request-Id"
-	maxRequestIDLen          = 128
-	errorReportCloseTimeout  = 3 * time.Second
-	notificationSendTimeout  = 5 * time.Second
-	notificationSendScope    = "apps.notifications.send"
+	requestIDHeader         = "X-Request-Id"
+	maxRequestIDLen         = 128
+	errorReportCloseTimeout = 3 * time.Second
+	notificationSendTimeout = 5 * time.Second
+	notificationSendScope   = "apps.notifications.send"
 )
 
 var custdULIDPattern = regexp.MustCompile(`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`)
@@ -231,10 +231,11 @@ func sanitizePathForLog(rawPath string) string {
 	}
 	cleaned := path.Clean("/" + rawPath)
 	for _, prefix := range sensitivePathPrefixes {
-		if !strings.HasPrefix(cleaned, prefix) {
+		// Match any letter case: a mistyped link is not routed, but it still carries a working token.
+		if len(cleaned) < len(prefix) || !strings.EqualFold(cleaned[:len(prefix)], prefix) {
 			continue
 		}
-		rest := strings.TrimPrefix(cleaned, prefix)
+		rest := cleaned[len(prefix):]
 		if rest == "" {
 			return prefix
 		}

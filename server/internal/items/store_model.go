@@ -600,9 +600,12 @@ func (s *Store) resolveCounterForecastBound(
 	if target.Kind != KindMeasurementProject {
 		return BoundInputDTO{}, newProblem(400, CodeWrongKind, "Broken bound link", "counter_forecast source must reference a measurement project.")
 	}
-	run, err := s.GetLatestForecastRun(ctx, target.ID)
+	run, found, err := s.GetLatestForecastRun(ctx, target.ID)
 	if err != nil {
 		return BoundInputDTO{}, err
+	}
+	if !found {
+		return BoundInputDTO{}, newProblem(404, CodeNotFound, "No forecast yet", "The linked counter has no forecast yet. Run its forecast first.")
 	}
 	val, err := extractCounterForecastField(run, field, now)
 	if err != nil {
@@ -669,9 +672,12 @@ func (s *Store) resolveModelOutputBound(
 	if target.Kind != KindUncertaintyModel {
 		return BoundInputDTO{}, newProblem(400, CodeWrongKind, "Broken bound link", "model_output source must reference an uncertainty model.")
 	}
-	run, err := s.GetLatestModelRun(ctx, target.ID)
+	run, found, err := s.GetLatestModelRun(ctx, target.ID)
 	if err != nil {
 		return BoundInputDTO{}, err
+	}
+	if !found {
+		return BoundInputDTO{}, newProblem(404, CodeNotFound, "No model run yet", "The linked model has not run yet. Run it first.")
 	}
 	val, ok := extractModelOutputP50(run.Quantities, outputName)
 	if !ok {
@@ -733,7 +739,16 @@ func (s *Store) SaveModelRun(ctx context.Context, itemID, modelID int64, run Mod
 	if err != nil {
 		return ModelRunDTO{}, fmt.Errorf("marshal model run: %w", err)
 	}
-	_, err = s.pool.Exec(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ModelRunDTO{}, fmt.Errorf("begin save model run: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockItemTx(ctx, tx, itemID); err != nil {
+		return ModelRunDTO{}, err
+	}
+	_, err = tx.Exec(ctx, `
 		INSERT INTO dw_uncertainty_model_runs (
 			uuid, item_id, model_id, version_number, trigger, source_forecast_run_uuid,
 			seed, sample_count, result_json, created_at
@@ -743,28 +758,36 @@ func (s *Store) SaveModelRun(ctx context.Context, itemID, modelID int64, run Mod
 	if err != nil {
 		return ModelRunDTO{}, fmt.Errorf("insert model run: %w", err)
 	}
-	_ = s.touchItem(ctx, itemID, now)
+	if _, err := evaluateAlertsTx(ctx, tx, itemID, AlertEvent{ModelRun: &run}, now); err != nil {
+		return ModelRunDTO{}, err
+	}
+	if err := touchItemTx(ctx, tx, itemID, now); err != nil {
+		return ModelRunDTO{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ModelRunDTO{}, fmt.Errorf("commit model run: %w", err)
+	}
 	return run, nil
 }
 
-// GetLatestModelRun returns the newest model run for itemID.
-func (s *Store) GetLatestModelRun(ctx context.Context, itemID int64) (ModelRunDTO, error) {
+// GetLatestModelRun returns the newest model run for itemID. found is false when the model has not run yet.
+func (s *Store) GetLatestModelRun(ctx context.Context, itemID int64) (run ModelRunDTO, found bool, err error) {
 	var raw []byte
-	err := s.pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		SELECT result_json FROM dw_uncertainty_model_runs
 		WHERE item_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1
 	`, itemID).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ModelRunDTO{}, newProblem(404, CodeModelRunMissing, "No model run yet", "Run the model first.")
+		return ModelRunDTO{}, false, nil
 	}
 	if err != nil {
-		return ModelRunDTO{}, fmt.Errorf("get latest model run: %w", err)
+		return ModelRunDTO{}, false, fmt.Errorf("get latest model run: %w", err)
 	}
 	var out ModelRunDTO
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return ModelRunDTO{}, fmt.Errorf("decode model run: %w", err)
+		return ModelRunDTO{}, false, fmt.Errorf("decode model run: %w", err)
 	}
-	return out, nil
+	return out, true, nil
 }
 
 // GetModelRunByUUID returns a specific model run belonging to itemID.
@@ -778,7 +801,7 @@ func (s *Store) GetModelRunByUUID(ctx context.Context, itemID int64, runUUID str
 		WHERE item_id = $1 AND uuid = $2::uuid
 	`, itemID, runUUID).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ModelRunDTO{}, newProblem(404, CodeModelRunMissing, "Model run not found", "No matching model run for this item.")
+		return ModelRunDTO{}, newProblem(404, CodeNotFound, "Model run not found", "No matching model run for this item.")
 	}
 	if err != nil {
 		return ModelRunDTO{}, fmt.Errorf("get model run: %w", err)

@@ -340,10 +340,10 @@ func TestF20_RealPlanForecastDedupeAndAuth(t *testing.T) {
 	h := items.NewHandler(svc, items.HandlerConfig{
 		VerifyAccount: func(_ context.Context, tok string) (items.AccountIdentity, error) {
 			if tok == "acct-a" {
-				return items.AccountIdentity{PrincipalID: "user-a", Email: "a@example.com", EmailVerified: true}, nil
+				return items.AccountIdentity{PrincipalID: "user-a"}, nil
 			}
 			if tok == "acct-b" {
-				return items.AccountIdentity{PrincipalID: "user-b", Email: "b@example.com", EmailVerified: true}, nil
+				return items.AccountIdentity{PrincipalID: "user-b"}, nil
 			}
 			return items.AccountIdentity{}, items.ErrUserRefused
 		},
@@ -465,10 +465,10 @@ func TestF21_LiveBoundModelInputsResolveAndRefuseBadLinks(t *testing.T) {
 	h := items.NewHandler(svc, items.HandlerConfig{
 		VerifyAccount: func(_ context.Context, tok string) (items.AccountIdentity, error) {
 			if tok == "acct-a" {
-				return items.AccountIdentity{PrincipalID: "user-a", Email: "a@example.com", EmailVerified: true}, nil
+				return items.AccountIdentity{PrincipalID: "user-a"}, nil
 			}
 			if tok == "acct-b" {
-				return items.AccountIdentity{PrincipalID: "user-b", Email: "b@example.com", EmailVerified: true}, nil
+				return items.AccountIdentity{PrincipalID: "user-b"}, nil
 			}
 			return items.AccountIdentity{}, items.ErrUserRefused
 		},
@@ -760,7 +760,7 @@ func TestF23_InvalidInputsReturn400Never500(t *testing.T) {
 	h := items.NewHandler(svc, items.HandlerConfig{
 		VerifyAccount: func(_ context.Context, tok string) (items.AccountIdentity, error) {
 			if tok == "acct-a" {
-				return items.AccountIdentity{PrincipalID: "user-a", Email: "a@example.com", EmailVerified: true}, nil
+				return items.AccountIdentity{PrincipalID: "user-a"}, nil
 			}
 			return items.AccountIdentity{}, items.ErrUserRefused
 		},
@@ -852,7 +852,7 @@ func TestF24_EstimateStaleEvaluationAndAlertDispatch(t *testing.T) {
 	h := items.NewHandler(svc, items.HandlerConfig{
 		VerifyAccount: func(_ context.Context, tok string) (items.AccountIdentity, error) {
 			if tok == "acct-a" {
-				return items.AccountIdentity{PrincipalID: "user-a", Email: "a@example.com", EmailVerified: true}, nil
+				return items.AccountIdentity{PrincipalID: "user-a"}, nil
 			}
 			return items.AccountIdentity{}, items.ErrUserRefused
 		},
@@ -905,9 +905,13 @@ func TestF24_EstimateStaleEvaluationAndAlertDispatch(t *testing.T) {
 	}
 
 	// Evaluate at +8 days -> STALE! Triggers webhook delivery and marks outcome=sent.
-	triggered, err = svc.EvaluateStaleEstimateAlerts(t.Context(), svc.Now().Add(8*24*time.Hour))
+	env.nowNano.Store(env.svc.Now().Add(8 * 24 * time.Hour).UnixNano())
+	triggered, err = svc.EvaluateStaleEstimateAlerts(t.Context(), svc.Now())
 	if err != nil {
 		t.Fatalf("eval +8d: %v", err)
+	}
+	if _, err := svc.DeliverDueAlerts(t.Context()); err != nil {
+		t.Fatalf("deliver alerts: %v", err)
 	}
 	if triggered < 1 || received.Load() != 1 {
 		t.Fatalf("expected >=1 trigger and 1 webhook call at +8d, got triggered=%d received=%d", triggered, received.Load())
@@ -944,7 +948,7 @@ func TestF25_PruneOldRunsKeepsNewestAndRespectsLimits(t *testing.T) {
 			Status:      "ok",
 			Method:      items.ForecastMethodBayesian,
 			GeneratedAt: oldTime.Format(time.RFC3339Nano),
-		}, nil, oldTime); err != nil {
+		}, nil, items.AlertEvent{}, oldTime); err != nil {
 			t.Fatalf("save old run %d: %v", i, err)
 		}
 	}
@@ -955,7 +959,7 @@ func TestF25_PruneOldRunsKeepsNewestAndRespectsLimits(t *testing.T) {
 			Status:      "ok",
 			Method:      items.ForecastMethodBayesian,
 			GeneratedAt: recentTime.Format(time.RFC3339Nano),
-		}, nil, recentTime); err != nil {
+		}, nil, items.AlertEvent{}, recentTime); err != nil {
 			t.Fatalf("save recent run %d: %v", i, err)
 		}
 	}

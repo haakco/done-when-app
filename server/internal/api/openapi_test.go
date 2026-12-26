@@ -75,6 +75,11 @@ func TestOpenAPISpecContainsRequiredContracts(t *testing.T) {
 			t.Fatalf("missing schema %s", schemaName)
 		}
 	}
+	for _, schemaName := range []string{"UpsertNoteRequest", "UpsertRollCallRequest"} {
+		if _, ok := doc.Components.Schemas[schemaName].Properties["baseRevision"]; !ok {
+			t.Fatalf("%s missing baseRevision", schemaName)
+		}
+	}
 	saveTypeProps := doc.Components.Schemas["SaveMeetingTypeRequest"].Properties
 	if _, ok := saveTypeProps["expectedVersion"]; !ok {
 		t.Fatal("SaveMeetingTypeRequest missing expectedVersion")

@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router";
+import { ConfirmPanel } from "../ConfirmPanel";
 import {
   formatDuration,
   formatMinutes,
@@ -18,6 +19,7 @@ import {
   DONE_ROW_PATH,
   PACE_STATUS_LABEL,
   formatMachineAction,
+  getDonePath,
   getOpenCheckableLabels,
   getVisibleLeaves,
   isItemCheckable,
@@ -34,7 +36,8 @@ export interface HudAgendaProps {
   readonly readOnly: boolean;
   readonly isCompleted: boolean;
   readonly finishPending?: boolean;
-  readonly isFinishing?: boolean;
+  readonly unsentCount?: number;
+  readonly refusedCount?: number;
   readonly confirmingFinish?: boolean;
   readonly onSelectPath: (path: string) => void;
   readonly onToggleComplete: (path: string, nextCompleted: boolean) => void;
@@ -48,7 +51,7 @@ export interface HudAgendaProps {
   readonly onRequestFinish?: (() => void) | undefined;
   readonly onFinish?: (() => void) | undefined;
   readonly onConfirmFinish?: (() => void) | undefined;
-  readonly onCancelConfirmFinish?: (() => void) | undefined;
+  readonly onCancelConfirmFinish: () => void;
 }
 
 interface RatingRowsProps {
@@ -285,13 +288,13 @@ function LeafRow({
             </span>
           ) : null}
         </button>
-        {isActive && checkable && !readOnly && !isCompleted && onDoneAndNext ? (
+        {isActive && !readOnly && !isCompleted && onDoneAndNext ? (
           <button
             type="button"
             className="hud-chip hud-chip--select hud-done-next-btn"
             onClick={onDoneAndNext}
           >
-            Done, next
+            {getDonePath(section, item) ? "Done, next" : "Next"}
           </button>
         ) : null}
       </div>
@@ -327,6 +330,10 @@ function sectionClassName(
   return classes.join(" ");
 }
 
+function countChanges(count: number): string {
+  return count === 1 ? "1 change is" : `${count} changes are`;
+}
+
 export function HudAgenda({
   runId,
   template,
@@ -338,7 +345,8 @@ export function HudAgenda({
   readOnly,
   isCompleted,
   finishPending = false,
-  isFinishing = false,
+  unsentCount = 0,
+  refusedCount = 0,
   confirmingFinish = false,
   onSelectPath,
   onToggleComplete,
@@ -391,8 +399,8 @@ export function HudAgenda({
           : "hud-section-claim";
 
         const implicitCheckable =
-          visibleLeaves.length === 0 &&
           implicitLeaf !== undefined &&
+          (visibleLeaves.length === 0 || implicitLeaf.slug === "section") &&
           isItemCheckable(section, implicitLeaf);
         const implicitDone =
           implicitLeaf !== undefined && completedPaths.has(implicitLeaf.path);
@@ -535,50 +543,50 @@ export function HudAgenda({
               <span>Finish waiting to send. Editing is locked until synced.</span>
             </div>
           ) : confirmingFinish ? (
-            <div
+            <ConfirmPanel
               className="hud-done-confirm"
-              role="alertdialog"
-              aria-label="Confirm finish meeting"
+              label="Confirm finish meeting"
+              returnFocusId="hud-finish"
+              onCancel={onCancelConfirmFinish}
             >
               <span>
                 {openLabels.length > 0
                   ? `Still open (${openLabels.length}): ${openLabels.join(", ")}. Finish meeting anyway?`
                   : "Finish meeting and export summary?"}
-                <span className="hud-kbd-only"> Press Space/Enter again or confirm.</span>
+                {unsentCount > 0
+                  ? ` ${countChanges(unsentCount)} not saved yet. Finish when saved sends everything first, then finishes.`
+                  : ""}
+                {refusedCount > 0
+                  ? ` ${countChanges(refusedCount)} refused and will be missing from the summary. Keep going to retry or dismiss below.`
+                  : ""}
               </span>
               <div className="hud-done-confirm-actions">
                 <button
                   type="button"
                   className="hud-chip hud-chip--select"
-                  disabled={isFinishing}
                   onClick={onConfirmFinish ?? onFinish}
                 >
-                  {isFinishing ? "Finishing…" : "Confirm finish"}
+                  {unsentCount > 0 ? "Finish when saved" : "Confirm finish"}
                 </button>
                 <button
                   type="button"
                   className="hud-chip hud-chip--quiet"
-                  disabled={isFinishing}
                   onClick={onCancelConfirmFinish}
                 >
                   Keep going
                 </button>
               </div>
-            </div>
+            </ConfirmPanel>
           ) : (
             <button
+              id="hud-finish"
               type="button"
               className="hud-done-btn"
-              disabled={isFinishing}
               aria-current={doneActive ? "true" : undefined}
               onClick={onRequestFinish ?? onFinish}
             >
               <span className="hud-done-box" aria-hidden="true" />
-              <span>
-                {isFinishing
-                  ? "Saving meeting summary…"
-                  : "Done — export meeting summary"}
-              </span>
+              <span>Done — export meeting summary</span>
             </button>
           )}
         </div>

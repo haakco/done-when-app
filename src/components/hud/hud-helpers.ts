@@ -115,6 +115,16 @@ export function isItemCheckable(
   return checkableItems(section).some((entry) => entry.path === item.path);
 }
 
+/**
+ * The path that finishing `item` marks done. A section made only of discussion points is one
+ * checkbox, so its last point completes the section and the earlier ones only move on (null).
+ */
+export function getDonePath(section: MeetingSection, item: MeetingItem): string | null {
+  if (isItemCheckable(section, item)) return item.path;
+  const sectionBox = checkableItems(section).find((entry) => entry.slug === "section");
+  return sectionBox && getVisibleLeaves(section).at(-1)?.path === item.path ? sectionBox.path : null;
+}
+
 /** Returns display labels for all checkable sections/items that are not yet completed. */
 export function getOpenCheckableLabels(
   template: MeetingTemplate,

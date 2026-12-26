@@ -458,15 +458,9 @@ const PLAIN_ERRORS: Record<string, string> = {
   [APP_ITEM_ERROR_CODES.claimed]: "Someone else already keeps this item in their list.",
   [APP_ITEM_ERROR_CODES.userRefused]: "Your sign-in has ended. Sign in again.",
   [APP_ITEM_ERROR_CODES.signInRequired]: "Sign in first.",
-  [APP_ITEM_ERROR_CODES.userCheckUnavailable]: "Sign-in could not be checked just now. Try again in a moment.",
   [APP_ITEM_ERROR_CODES.unavailable]: "Done When cannot reach its data service. Reload the page to try again.",
   [APP_ITEM_ERROR_CODES.keyRefused]: "Done When cannot reach its data service. Reload the page to try again.",
-  [APP_ALERT_ERROR_CODES.noVerifiedEmail]:
-    "Verify your email address first: open the verification email from your sign-in, then come back and try again.",
-  [APP_ALERT_ERROR_CODES.emailCheckUnavailable]: "Your email address could not be checked just now. Try again in a moment.",
   [APP_ALERT_ERROR_CODES.limit]: "This item has as many alerts as it can take. Remove one to add another.",
-  [APP_ALERT_ERROR_CODES.ruleInvalid]: "That alert setting is not valid. Check the number and try again.",
-  [APP_ALERT_ERROR_CODES.deliveryUnavailable]: "Alerts cannot be delivered just now. Try again later.",
 };
 
 /** Plain words for a failed call, saying what to do next. Never shows a token. */
@@ -486,6 +480,7 @@ export function explainError(error: unknown): string {
     if (error.code === APP_ITEM_ERROR_CODES.invalid || error.status === 400 || error.status === 422) {
       return error.problem?.detail ?? "Done When could not accept that. Check the values and try again.";
     }
+    if (error.status === 503 && error.problem?.detail) return error.problem.detail;
     if (error.status === 429) return "Too many requests just now. Wait a moment and try again.";
   }
   return "Something went wrong. Try again in a moment.";

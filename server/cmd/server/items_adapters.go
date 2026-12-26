@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/haakco/done-when-app/server/internal/auth"
+	"github.com/haakco/done-when-app/server/internal/config"
 	"github.com/haakco/done-when-app/server/internal/forecast"
 	"github.com/haakco/done-when-app/server/internal/items"
 	"github.com/haakco/done-when-app/server/internal/modelcalc"
@@ -292,6 +293,23 @@ func marshalModelCalcOutput(res modelcalc.RunResult, outputs []string, bound []i
 		Information: iBytes,
 		BoundInputs: bound,
 	}, nil
+}
+
+func buildVerifiedEmailLookup(cfg config.Config) items.VerifiedEmailLookup {
+	if cfg.AuthIssuer == "" {
+		return nil
+	}
+	userinfo := auth.NewUserinfoClient(cfg.AuthIssuer, nil)
+	return func(ctx context.Context, account items.AccountIdentity) (string, error) {
+		email, err := userinfo.VerifiedEmail(ctx, account.AccessToken, account.PrincipalID)
+		if errors.Is(err, auth.ErrTokenRefused) {
+			return "", fmt.Errorf("%w: %w", items.ErrUserRefused, err)
+		}
+		if errors.Is(err, auth.ErrUserinfoUnavailable) {
+			return "", fmt.Errorf("%w: %w", items.ErrUserUnavailable, err)
+		}
+		return email, err
+	}
 }
 
 func buildAccountVerifier(verifier *auth.MultiAudienceVerifier) items.AccountVerifier {

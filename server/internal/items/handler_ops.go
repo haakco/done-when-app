@@ -195,9 +195,13 @@ func (h *Handler) handleLatestForecast(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	res, err := h.svc.Store().GetLatestForecastRun(r.Context(), access.ItemID)
+	res, found, err := h.svc.Store().GetLatestForecastRun(r.Context(), access.ItemID)
 	if err != nil {
 		h.writeErr(w, r, err)
+		return
+	}
+	if !found {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	writeConditionalJSON(w, r, computeETag(res), res)
@@ -321,9 +325,13 @@ func (h *Handler) handleLatestModelRun(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	res, err := h.svc.Store().GetLatestModelRun(r.Context(), access.ItemID)
+	res, found, err := h.svc.Store().GetLatestModelRun(r.Context(), access.ItemID)
 	if err != nil {
 		h.writeErr(w, r, err)
+		return
+	}
+	if !found {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	writeConditionalJSON(w, r, computeETag(res), res)

@@ -11,7 +11,8 @@ use custd_sdk::{
     ProjectEstimateCreate,
 };
 use done_when_client::{
-    APP_ITEM_KIND_PLAN, AppItemRead, AppPlanForecast, DoneWhenItemLink, DoneWhenItemsClient,
+    APP_ITEM_KIND_PLAN, AppItemRead, AppPlanForecast, ClientError, DoneWhenItemLink,
+    DoneWhenItemsClient, UnsentWork,
 };
 use serde::Serialize;
 
@@ -156,12 +157,10 @@ pub fn latest_forecast(
     let client = ctx.items_client()?;
     match resolved
         .link(&client)
-        .latest_forecast(&AppReadOptions::default())
+        .latest_forecast(&AppReadOptions::default())?
     {
-        Ok(Conditional::Modified { value, .. }) => Ok(Some(value)),
-        Ok(Conditional::NotModified) => Ok(None),
-        Err(error) if error.http_status() == Some(404) => Ok(None),
-        Err(error) => Err(error.into()),
+        Some(Conditional::Modified { value, .. }) => Ok(Some(value)),
+        Some(Conditional::NotModified) | None => Ok(None),
     }
 }
 
@@ -172,8 +171,11 @@ pub fn show_model_run(ctx: &Context, reference: &str) -> CliResult<AppModelRun> 
         .link(&client)
         .latest_model_run(&AppReadOptions::default())?
     {
-        Conditional::Modified { value, .. } => Ok(value),
-        Conditional::NotModified => Err(CliError::Fetch(
+        Some(Conditional::Modified { value, .. }) => Ok(value),
+        None => Err(CliError::Fetch(
+            "this model has not been run yet".to_owned(),
+        )),
+        Some(Conditional::NotModified) => Err(CliError::Fetch(
             "unexpected 304 without If-None-Match".to_owned(),
         )),
     }
@@ -1102,6 +1104,22 @@ fn require_dashboard(read: &AppItemRead) -> CliResult<()> {
 
 // ---- Delete item (F69) ----
 
+/// Asks a yes/no question; anything but yes, including no input at all, means no.
+pub(crate) fn confirm(
+    question: &str,
+    input: &mut dyn std::io::BufRead,
+    prompt: &mut dyn std::io::Write,
+) -> CliResult<bool> {
+    write!(prompt, "{question} [y/N]: ")?;
+    prompt.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 /// Deletes any Done When item (counter, project, plan, model, dashboard) via
 /// `DELETE /api/v1/app/item`, asking for confirmation unless `yes` is true.
 pub fn delete_item(
@@ -1115,18 +1133,13 @@ pub fn delete_item(
     let kind = item_kind(&read);
     let report = item_report(&read, kind, resolved.stored.as_ref(), None);
     if !yes {
-        write!(
-            prompt,
-            "Delete {} {:?} ({})? [y/N]: ",
+        let question = format!(
+            "Delete {} {:?} ({})?",
             kind.label(),
             report.name,
             report.item_uuid
-        )?;
-        prompt.flush()?;
-        let mut answer = String::new();
-        input.read_line(&mut answer)?;
-        let confirmed = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-        if !confirmed {
+        );
+        if !confirm(&question, input, prompt)? {
             return Err(CliError::Usage(
                 "deletion cancelled; pass --yes to skip confirmation".to_owned(),
             ));
@@ -1149,44 +1162,32 @@ pub fn delete_item(
 // ---- Sign-in / Sign-out ----
 
 pub fn login(ctx: &Context, prompt: &mut dyn std::io::Write) -> CliResult<LoginReport> {
-    let session = ctx.native_sign_in()?;
-    let client_id = session.registration().client_id.clone();
-    session.sign_in(|url| {
+    ctx.sign_in(|url| {
         let _ = writeln!(
             prompt,
             "Open this URL in your local browser to sign in:\n{url}"
         );
         let _ = prompt.flush();
     })?;
-    ctx.record_session_client_id(&client_id);
     Ok(LoginReport {
         host: ctx.host.clone(),
     })
 }
 
-/// Signs out of the active account on `ctx.host`. Refuses when unsent offline outbox
-/// entries exist for this account unless `force` is true; removes the account's local
-/// SQLite cache DB so local state never leaks to the next account.
+/// Signs the account out of `ctx.host` and removes its local copy, so nothing leaks to the next
+/// account. Refuses while that account has unsent changes unless `force` is set.
 pub fn sign_out(ctx: &Context, force: bool) -> CliResult<SignOutReport> {
-    let db_path = ctx.meeting_db_path();
-    let mut discarded_ops = 0usize;
-    if db_path.is_file() {
-        let store = done_when_client::LocalStore::open(&db_path)?;
-        let pending = store.pending_outbox_count()?;
-        let parked = store.parked_outbox_count()?;
-        let unsent = pending + parked;
-        drop(store);
-        if unsent > 0 && !force {
-            return Err(CliError::Usage(format!(
-                "cannot sign out: {pending} pending and {parked} parked offline change(s) have not synced yet; run `done-when meeting sync` first or pass `--force` to discard them"
-            )));
-        }
-        discarded_ops = unsent;
-    }
-    ctx.clear_sign_in_credentials()?;
-    if db_path.is_file() {
-        done_when_client::LocalStore::remove_db_files(&db_path)?;
-    }
+    let unsent_work = if force {
+        UnsentWork::Discard
+    } else {
+        UnsentWork::Keep
+    };
+    let discarded_ops = ctx.sign_out(unsent_work).map_err(|err| match err {
+        CliError::Client(ClientError::UnsentWork(unsent)) => CliError::Usage(format!(
+            "cannot sign out: {unsent} offline change(s) of the signed-in account have not reached the server; run `done-when meeting sync` first (without --owner-token), or pass `--force` to discard them"
+        )),
+        other => other,
+    })?;
     Ok(SignOutReport {
         host: ctx.host.clone(),
         signed_out: true,

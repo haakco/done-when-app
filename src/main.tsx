@@ -79,7 +79,8 @@ const tree = (
   </StrictMode>
 );
 
-if (dehydratedState !== undefined && root.hasChildNodes()) {
+// Without data the server sent only a placeholder, which may differ from this browser's: nothing to hydrate.
+if (dehydratedState?.queries.length && root.hasChildNodes()) {
   hydrateRoot(root, tree);
 } else {
   createRoot(root).render(tree);

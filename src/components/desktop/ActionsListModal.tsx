@@ -1,22 +1,18 @@
 import { useEffect, useId, useState } from "react";
 import {
-  formatPatternLabel,
   type ActionDecision,
   type ActionInventoryItem,
-  type ActionRuleStore,
   type ActionsInventory,
 } from "./desktop-bridge";
 import "./desktop.css";
 
 export interface ActionsListModalProps {
-  readonly open: boolean;
   readonly inventory: ActionsInventory;
-  readonly store: ActionRuleStore;
+  readonly error: string | null;
   readonly onlyWillAsk: boolean;
   readonly onToggleOnlyWillAsk: (next: boolean) => void;
-  readonly onAllowItem: (item: ActionInventoryItem) => void;
+  readonly onAllow: (items: readonly ActionInventoryItem[]) => void;
   readonly onBlockItem: (item: ActionInventoryItem) => void;
-  readonly onBulkAllow: (items: readonly ActionInventoryItem[]) => void;
   readonly onDeleteRule: (ruleId: string) => void;
   readonly onSetAllowEverything: (enabled: boolean) => void;
   readonly onClose: () => void;
@@ -50,14 +46,12 @@ function decisionBadge(decision: ActionDecision): {
 }
 
 export function ActionsListModal({
-  open,
   inventory,
-  store,
+  error,
   onlyWillAsk,
   onToggleOnlyWillAsk,
-  onAllowItem,
+  onAllow,
   onBlockItem,
-  onBulkAllow,
   onDeleteRule,
   onSetAllowEverything,
   onClose,
@@ -71,9 +65,6 @@ export function ActionsListModal({
   const [confirmingAllowAll, setConfirmingAllowAll] = useState(false);
 
   useEffect(() => {
-    if (!open) {
-      return;
-    }
     function handleKeyDown(event: KeyboardEvent): void {
       if (event.key === "Escape") {
         onClose();
@@ -83,16 +74,7 @@ export function ActionsListModal({
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [open, onClose]);
-
-  if (!open) {
-    return null;
-  }
-
-  const coverageById = new Map<string, number>();
-  for (const entry of inventory.ruleCoverage) {
-    coverageById.set(entry.ruleId, entry.matchedCount);
-  }
+  }, [onClose]);
 
   const visibleItems: ActionInventoryItem[] = [];
   for (const group of inventory.groups) {
@@ -141,7 +123,7 @@ export function ActionsListModal({
             <h2 id={headingId} className="desktop-panel-title">
               Actions
             </h2>
-            {store.allowEverything ? (
+            {inventory.allowEverything ? (
               <span className="desktop-badge desktop-badge--ask">
                 all actions allowed
               </span>
@@ -171,12 +153,15 @@ export function ActionsListModal({
               id={allowAllId}
               type="checkbox"
               className="desktop-checkbox"
-              checked={store.allowEverything}
+              checked={inventory.allowEverything}
               onChange={(event) => {
                 handleAllowEverythingToggle(event.target.checked);
               }}
             />
-            <span>Allow everything</span>
+            <span>
+              Allow everything (a meeting can then run any program on this
+              computer)
+            </span>
           </label>
 
           <button
@@ -184,7 +169,7 @@ export function ActionsListModal({
             className="desktop-btn desktop-btn--allow"
             disabled={selectedItems.length === 0}
             onClick={() => {
-              onBulkAllow(selectedItems);
+              onAllow(selectedItems);
               setSelectedKeys(new Set());
             }}
           >
@@ -192,11 +177,19 @@ export function ActionsListModal({
           </button>
         </div>
 
+        {error ? (
+          <p className="desktop-library-error" role="alert">
+            {error}
+          </p>
+        ) : null}
+
         {confirmingAllowAll ? (
           <div className="desktop-confirm-banner" role="alert">
             <span>
-              Allow every non-blocked action on this device without prompting?
-              Deny rules still block actions.
+              Every meeting you open, including ones other people wrote, can
+              then run any program on this computer without asking. Blocked
+              actions stay blocked, and commands recognised as a shell or script
+              still ask, but that check can be got around.
             </span>
             <div className="desktop-btn-row">
               <button
@@ -249,7 +242,7 @@ export function ActionsListModal({
                                   toggleSelection(key);
                                 }}
                               />
-                              <span>{item.label}</span>
+                              <span>{item.sectionTitle}</span>
                             </label>
                             <span className={badge.className}>
                               {badge.label}
@@ -263,7 +256,7 @@ export function ActionsListModal({
                               type="button"
                               className="desktop-btn desktop-btn--allow"
                               onClick={() => {
-                                onAllowItem(item);
+                                onAllow([item]);
                               }}
                             >
                               Allow
@@ -290,16 +283,14 @@ export function ActionsListModal({
 
         <section className="desktop-group">
           <h3 className="desktop-group-title">Saved rules</h3>
-          {store.rules.length === 0 ? (
-            <p className="desktop-muted">No saved device-local rules.</p>
+          {inventory.rules.length === 0 ? (
+            <p className="desktop-muted">No saved rules on this computer.</p>
           ) : (
             <ul className="desktop-list">
-              {store.rules.map((rule) => {
-                const count = coverageById.get(rule.id) ?? 0;
-                return (
-                  <li key={rule.id} className="desktop-action-row">
+              {inventory.rules.map((rule) => (
+                  <li key={rule.ruleId} className="desktop-action-row">
                     <div className="desktop-action-top">
-                      <span>{formatPatternLabel(rule.pattern)}</span>
+                      <span>{rule.display}</span>
                       <div className="desktop-btn-row">
                         <span
                           className={
@@ -311,13 +302,14 @@ export function ActionsListModal({
                           {rule.effect}
                         </span>
                         <span className="desktop-muted">
-                          {count} {count === 1 ? "button" : "buttons"}
+                          {rule.matchedCount}{" "}
+                          {rule.matchedCount === 1 ? "button" : "buttons"}
                         </span>
                         <button
                           type="button"
                           className="desktop-btn desktop-btn--danger"
                           onClick={() => {
-                            onDeleteRule(rule.id);
+                            onDeleteRule(rule.ruleId);
                           }}
                         >
                           Delete
@@ -325,8 +317,7 @@ export function ActionsListModal({
                       </div>
                     </div>
                   </li>
-                );
-              })}
+              ))}
             </ul>
           )}
         </section>

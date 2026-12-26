@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
+import { ConfirmPanel } from "../components/ConfirmPanel";
 import { CopyButton } from "../components/CopyButton";
 import {
   createDesktopBridge,
@@ -409,6 +410,7 @@ function MeetingSummaryPageContent({
             {createShareLink.isPending ? "Creating link…" : "Share live view"}
           </button>
           <button
+            id="delete-meeting-run"
             type="button"
             className="button button--danger"
             onClick={() => { setConfirmDelete(true); }}
@@ -432,7 +434,12 @@ function MeetingSummaryPageContent({
       ) : null}
 
       {confirmDelete ? (
-        <div className="meeting-confirm" role="alertdialog" aria-label="Confirm delete meeting run">
+        <ConfirmPanel
+          className="meeting-confirm"
+          label="Confirm delete meeting run"
+          returnFocusId="delete-meeting-run"
+          onCancel={() => { setConfirmDelete(false); }}
+        >
           <p>Delete this meeting run permanently?</p>
           <div className="button-row">
             <button
@@ -452,7 +459,7 @@ function MeetingSummaryPageContent({
             </button>
           </div>
           {deleteError ? <p className="field__error">{deleteError}</p> : null}
-        </div>
+        </ConfirmPanel>
       ) : null}
 
       <section

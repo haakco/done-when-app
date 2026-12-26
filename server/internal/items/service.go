@@ -32,6 +32,8 @@ const (
 	defaultModelCalcPerKeyMax = 2
 	defaultModelCalcTimeout   = 5 * time.Second
 	defaultRetryAfterSeconds  = 2
+	planForecastMaxWait       = 3 * time.Second
+	planForecastRetryInterval = 100 * time.Millisecond
 )
 
 // Service enforces Done When item access control, validation, forecasting, model runs, and alerts.
@@ -45,6 +47,7 @@ type Service struct {
 	alertMu          sync.RWMutex
 	alertDispatcher  AlertDispatcher
 	alertWorker      *alertWorker
+	verifiedEmail    VerifiedEmailLookup
 	logger           *slog.Logger
 }
 
@@ -53,17 +56,16 @@ func NewService(store *Store, forecaster Forecaster, modelCalc ModelCalculator, 
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	svc := &Service{
+	return &Service{
 		store:            store,
 		forecaster:       forecaster,
 		modelCalc:        modelCalc,
 		now:              nowFn,
 		limiter:          newModelCalcLimiter(defaultModelCalcGlobalMax, defaultModelCalcPerKeyMax),
 		modelCalcTimeout: defaultModelCalcTimeout,
+		alertWorker:      newAlertWorker(),
 		logger:           slog.Default(),
 	}
-	svc.alertWorker = newAlertWorker(svc)
-	return svc
 }
 
 // SetModelCalcLimits configures the global and per-link/item concurrency caps and per-request timeout.
@@ -88,20 +90,9 @@ func (s *Service) getAlertDispatcher() AlertDispatcher {
 	return d
 }
 
-// DrainAlerts waits until all currently queued asynchronous alert deliveries finish or ctx expires.
-func (s *Service) DrainAlerts(ctx context.Context) error {
-	if s.alertWorker == nil {
-		return nil
-	}
-	return s.alertWorker.drain(ctx)
-}
-
-// CloseAlertWorker drains remaining alert deliveries and stops background worker goroutines.
-func (s *Service) CloseAlertWorker(ctx context.Context) error {
-	if s.alertWorker == nil {
-		return nil
-	}
-	return s.alertWorker.close(ctx)
+// SetVerifiedEmailLookup configures how email alerts find the signed-in user's verified address.
+func (s *Service) SetVerifiedEmailLookup(lookup VerifiedEmailLookup) {
+	s.verifiedEmail = lookup
 }
 
 // SetLogger configures the structured logger used for operational alert/service diagnostics.
@@ -389,16 +380,18 @@ func (s *Service) UpdateSettings(ctx context.Context, access AccessContext, req 
 		return ItemReadDTO{}, err
 	}
 	if access.Kind == KindMeasurementProject && req.Project != nil && req.Project.DeliveryTargetDate != nil && s.forecaster != nil {
-		s.recomputeLatestForecastIfPresent(ctx, access)
+		if err := s.recomputeLatestForecastIfPresent(ctx, access); err != nil {
+			s.logger.Warn("forecast_recompute_after_date_change_failed", "item_uuid", access.ItemUUID, "err", err)
+		}
 	}
 	read, _, err := s.ReadItem(ctx, access)
 	return read, err
 }
 
-func (s *Service) recomputeLatestForecastIfPresent(ctx context.Context, access AccessContext) {
-	prev, err := s.store.GetLatestForecastRun(ctx, access.ItemID)
-	if err != nil {
-		return
+func (s *Service) recomputeLatestForecastIfPresent(ctx context.Context, access AccessContext) error {
+	prev, found, err := s.store.GetLatestForecastRun(ctx, access.ItemID)
+	if err != nil || !found {
+		return err
 	}
 	seed := prev.Seed
 	samples := prev.SampleCount
@@ -410,9 +403,8 @@ func (s *Service) recomputeLatestForecastIfPresent(ctx context.Context, access A
 	if samples > 0 {
 		req.SampleCount = &samples
 	}
-	if _, err := s.RunForecast(ctx, access, req); err != nil {
-		s.logger.Warn("forecast_recompute_after_date_change_failed", "item_uuid", access.ItemUUID, "err", err)
-	}
+	_, err = s.RunForecast(ctx, access, req)
+	return err
 }
 
 // DeleteItem deletes an item of any kind.
@@ -420,18 +412,21 @@ func (s *Service) DeleteItem(ctx context.Context, access AccessContext) error {
 	return s.store.DeleteItem(ctx, access.ItemID)
 }
 
-// DeleteMeasurement removes a measurement observation and refreshes or invalidates the latest forecast.
+// DeleteMeasurement removes a measurement observation and refreshes the latest forecast. When the
+// forecast cannot be refreshed, the ones that may include the deleted value are removed instead.
 func (s *Service) DeleteMeasurement(ctx context.Context, access AccessContext, obsUUID string) error {
-	now := s.Now()
-	if err := s.store.DeleteMeasurement(ctx, access.ItemID, obsUUID, now); err != nil {
+	savedAt, err := s.store.DeleteMeasurement(ctx, access.ItemID, obsUUID, s.Now())
+	if err != nil {
 		return err
 	}
 	if s.forecaster != nil {
-		s.recomputeLatestForecastIfPresent(ctx, access)
-	} else {
-		_ = s.store.DeleteCurrentRunForecasts(ctx, access.ItemID)
+		err := s.recomputeLatestForecastIfPresent(ctx, access)
+		if err == nil {
+			return nil
+		}
+		s.logger.Warn("forecast_recompute_after_delete_failed", "item_uuid", access.ItemUUID, "err", err)
 	}
-	return nil
+	return s.store.DeleteForecastsSince(context.WithoutCancel(ctx), access.ItemID, savedAt)
 }
 
 // CompleteProject marks a measurement project completed and evaluates target_reached alerts.
@@ -440,7 +435,7 @@ func (s *Service) CompleteProject(ctx context.Context, access AccessContext, com
 	if err := s.store.SetProjectStatus(ctx, access.ItemID, "completed", &completedAt, now); err != nil {
 		return ItemReadDTO{}, err
 	}
-	s.evaluateAndDispatchAlerts(ctx, access.ItemID, AlertEvent{TargetReached: true}, now)
+	s.wakeAlertWorker()
 	read, _, err := s.ReadItem(ctx, access)
 	return read, err
 }
@@ -465,13 +460,10 @@ func (s *Service) ReopenProject(ctx context.Context, access AccessContext) (Item
 
 // CreateEstimate stores a delivery estimate and resets any estimate_stale alert rules.
 func (s *Service) CreateEstimate(ctx context.Context, access AccessContext, req CreateEstimateRequest) (ProjectEstimateDTO, error) {
-	now := s.Now()
-	est, err := s.store.CreateEstimate(ctx, access.ItemID, req, now)
+	est, err := s.store.CreateEstimate(ctx, access.ItemID, req, s.Now())
 	if err != nil {
 		return ProjectEstimateDTO{}, err
 	}
-	age := 0
-	s.evaluateAndDispatchAlerts(ctx, access.ItemID, AlertEvent{EstimateAgeDays: &age}, now)
 	return est, nil
 }
 
@@ -485,15 +477,31 @@ func (s *Service) UpdatePlan(ctx context.Context, access AccessContext, req Plan
 }
 
 // PlanForecast computes (or returns cached) real Monte Carlo forecast for a plan.
+// Only a calculation takes a concurrency slot. A viewer who finds the slots busy waits briefly,
+// because another viewer of the same plan is usually computing the result they need.
 func (s *Service) PlanForecast(ctx context.Context, access AccessContext) (PlanForecastDTO, error) {
-	release, err := s.acquireModelCalcSlot(access)
-	if err != nil {
-		return PlanForecastDTO{}, err
+	deadline := time.Now().Add(planForecastMaxWait)
+	for {
+		cached, ok, err := s.store.CachedPlanForecast(ctx, access, s.Now())
+		if err != nil || ok {
+			return cached, err
+		}
+		release, err := s.acquireModelCalcSlot(access)
+		if err == nil {
+			defer release()
+			calcCtx, cancel := context.WithTimeout(ctx, s.modelCalcTimeout)
+			defer cancel()
+			return s.store.ComputeAndStorePlanForecast(calcCtx, access, s.Now())
+		}
+		if time.Now().After(deadline) {
+			return PlanForecastDTO{}, err
+		}
+		select {
+		case <-ctx.Done():
+			return PlanForecastDTO{}, ctx.Err()
+		case <-time.After(planForecastRetryInterval):
+		}
 	}
-	defer release()
-	calcCtx, cancel := context.WithTimeout(ctx, s.modelCalcTimeout)
-	defer cancel()
-	return s.store.ComputeAndStorePlanForecast(calcCtx, access, s.Now())
 }
 
 // AddCollectionEntry resolves the pasted token and appends it to a link_collection item.
@@ -515,15 +523,14 @@ func (s *Service) AddCollectionEntry(ctx context.Context, access AccessContext, 
 	return s.store.AddCollectionEntry(ctx, access.ItemID, targetLink.ID, now)
 }
 
-// AddMeasurements inserts rows and evaluates target_reached alerts.
+// AddMeasurements inserts rows; reaching the target records target_reached alerts in the same save.
 func (s *Service) AddMeasurements(ctx context.Context, access AccessContext, rows []MeasurementRowRequest) (MeasurementBulkResponseDTO, error) {
-	now := s.Now()
-	resp, err := s.store.AddMeasurements(ctx, access.ItemID, rows, now)
+	resp, err := s.store.AddMeasurements(ctx, access.ItemID, rows, s.Now())
 	if err != nil {
 		return MeasurementBulkResponseDTO{}, err
 	}
 	if resp.CompletedTargetUUID != "" {
-		s.evaluateAndDispatchAlerts(ctx, access.ItemID, AlertEvent{TargetReached: true}, now)
+		s.wakeAlertWorker()
 	}
 	return resp, nil
 }
@@ -559,13 +566,13 @@ func (s *Service) AddMeasurementsCSV(ctx context.Context, access AccessContext, 
 		}
 		rowIdx := dataIdx
 		dataIdx++
-		if len(rec) < 2 {
+		if len(rec) < 2 || !isEmptyCSVRecord(rec[2:]) {
 			rejectedResults = append(rejectedResults, MeasurementResultDTO{
 				RowIndex: rowIdx,
 				Success:  false,
 				Status:   400,
 				Title:    "Invalid CSV row",
-				Detail:   fmt.Sprintf("row %d: expected at least 2 columns (observedAt,value)", rowIdx),
+				Detail:   fmt.Sprintf("row %d: expected 2 columns (observedAt,value), got %d; put quotes around a number that contains commas", rowIdx, len(rec)),
 			})
 			continue
 		}
@@ -670,8 +677,10 @@ func isCSVHeaderRow(rec []string) bool {
 	if _, err := parseCSVNumber(c1); err == nil {
 		return false
 	}
-	// Treat first row as header when both columns contain letters (e.g. "observedAt,value" or "date,count").
-	return strings.ContainsAny(c0, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") &&
+	// A header names its columns: letters in both and no digits. A mistyped first data row such as
+	// "1 Dec 2026,12kg" has digits, so it is reported as rejected instead of being skipped.
+	return !strings.ContainsAny(c0+c1, "0123456789") &&
+		strings.ContainsAny(c0, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") &&
 		strings.ContainsAny(c1, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
 }
 
@@ -708,15 +717,16 @@ func (s *Service) RunForecast(ctx context.Context, access AccessContext, req Run
 	if err != nil {
 		return ForecastRunDTO{}, translateForecastErr(err)
 	}
-	stored, err := s.store.SaveForecastRun(ctx, access.ItemID, projID, run, in.ForecastFrom, now)
+	stored, err := s.store.SaveForecastRun(ctx, access.ItemID, projID, run, in.ForecastFrom, forecastAlertEvent(run, in.TargetDate), now)
 	if err != nil {
 		return ForecastRunDTO{}, err
 	}
-	s.evaluateForecastAlerts(ctx, access.ItemID, stored, in.TargetDate, now)
+	s.wakeAlertWorker()
 	return stored, nil
 }
 
-func (s *Service) evaluateForecastAlerts(ctx context.Context, itemID int64, run ForecastRunDTO, targetDate *time.Time, now time.Time) {
+// forecastAlertEvent reads the alert inputs a stored forecast provides.
+func forecastAlertEvent(run ForecastRunDTO, targetDate *time.Time) AlertEvent {
 	var parsed struct {
 		DeadlineProbability *float64 `json:"deadlineProbability"`
 		CompletionInterval  *struct {
@@ -724,7 +734,7 @@ func (s *Service) evaluateForecastAlerts(ctx context.Context, itemID int64, run 
 		} `json:"completionInterval"`
 	}
 	if len(run.Counter) == 0 || json.Unmarshal(run.Counter, &parsed) != nil {
-		return
+		return AlertEvent{}
 	}
 	ev := AlertEvent{DeadlineProbability: parsed.DeadlineProbability}
 	if targetDate != nil && parsed.CompletionInterval != nil && parsed.CompletionInterval.Upper != "" {
@@ -733,7 +743,7 @@ func (s *Service) evaluateForecastAlerts(ctx context.Context, itemID int64, run 
 			ev.MovedInsideTarget = &inside
 		}
 	}
-	s.evaluateAndDispatchAlerts(ctx, itemID, ev, now)
+	return ev
 }
 
 // CopyModel copies a model version into a brand-new uncertainty_model item,
@@ -830,7 +840,7 @@ func (s *Service) RunModel(ctx context.Context, access AccessContext, req ModelR
 	if err != nil {
 		return ModelRunDTO{}, err
 	}
-	s.evaluateAndDispatchAlerts(ctx, access.ItemID, AlertEvent{ModelRun: &stored}, now)
+	s.wakeAlertWorker()
 	return stored, nil
 }
 
@@ -926,10 +936,33 @@ func (s *Service) SubscribeAlertEmail(ctx context.Context, access AccessContext)
 	if d == nil || !d.ChannelEnabled(AlertChannelEmail) {
 		return AlertSubscriptionDTO{}, newProblem(http.StatusServiceUnavailable, CodeAlertChannelUnavail, "Email alerts unavailable", "Email alert delivery is not configured on this server.")
 	}
-	return s.store.UpsertAlertSubscription(ctx, access.ItemID, *access.Account, s.Now())
+	email, err := s.lookupVerifiedEmail(ctx, *access.Account)
+	if err != nil {
+		return AlertSubscriptionDTO{}, err
+	}
+	return s.store.UpsertAlertSubscription(ctx, access.ItemID, access.Account.PrincipalID, email, s.Now())
 }
 
-// EvaluateStaleEstimateAlerts sweeps all live items with estimate_stale rules and dispatches newly crossed alerts.
+func (s *Service) lookupVerifiedEmail(ctx context.Context, account AccountIdentity) (string, error) {
+	if s.verifiedEmail == nil || account.AccessToken == "" {
+		return "", newProblem(503, CodeUserCheckUnavail, "Sign-in unavailable", "Your email address could not be checked right now.")
+	}
+	email, err := s.verifiedEmail(ctx, account)
+	switch {
+	case errors.Is(err, ErrUserUnavailable):
+		return "", newProblem(503, CodeUserCheckUnavail, "Sign-in unavailable", "Your email address could not be checked right now.")
+	case errors.Is(err, ErrUserRefused):
+		return "", newProblem(401, CodeUserRefused, "Sign-in refused", "Your sign-in token was refused.")
+	case err != nil:
+		return "", err
+	case email == "":
+		return "", newProblem(422, CodeAlertNoVerifiedMail, "Verified email required", "Email alerts need a verified email address on your account. Verify it, then sign in again.")
+	}
+	return email, nil
+}
+
+// EvaluateStaleEstimateAlerts sweeps all live items with estimate_stale rules and returns how many
+// deliveries the newly stale ones recorded.
 func (s *Service) EvaluateStaleEstimateAlerts(ctx context.Context, now time.Time) (int, error) {
 	if now.IsZero() {
 		now = s.Now()
@@ -939,33 +972,18 @@ func (s *Service) EvaluateStaleEstimateAlerts(ctx context.Context, now time.Time
 		return 0, err
 	}
 	triggered := 0
-	var sweepWG sync.WaitGroup
 	for _, c := range candidates {
-		age := c.AgeDays
-		jobs, err := s.store.EvaluateAlerts(ctx, c.ItemID, AlertEvent{EstimateAgeDays: &age}, now.UTC())
+		recorded, err := s.store.EvaluateAlerts(ctx, c.ItemID, AlertEvent{EstimateAgeDays: &c.AgeDays}, now.UTC())
 		if err != nil {
 			s.logger.Error("evaluate_stale_estimate_alert_failed", "item_id", c.ItemID, "err", err)
 			continue
 		}
-		triggered += len(jobs)
-		if len(jobs) > 0 && s.getAlertDispatcher() != nil {
-			s.alertWorker.enqueue(jobs, now.UTC(), &sweepWG)
-		}
+		triggered += recorded
 	}
-	sweepWG.Wait()
+	if triggered > 0 {
+		s.wakeAlertWorker()
+	}
 	return triggered, nil
-}
-
-func (s *Service) evaluateAndDispatchAlerts(ctx context.Context, itemID int64, ev AlertEvent, now time.Time) {
-	jobs, err := s.store.EvaluateAlerts(ctx, itemID, ev, now)
-	if err != nil {
-		s.logger.Error("evaluate_alerts_failed", "item_id", itemID, "err", err)
-		return
-	}
-	if len(jobs) == 0 || s.getAlertDispatcher() == nil {
-		return
-	}
-	s.alertWorker.enqueue(jobs, now, nil)
 }
 
 // ExpireIdle deletes expired items and returns the count removed.

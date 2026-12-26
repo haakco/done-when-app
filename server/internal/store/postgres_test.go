@@ -3,7 +3,6 @@ package store_test
 import (
 	"context"
 	"errors"
-	"os"
 	"sync"
 	"testing"
 	"time"
@@ -15,15 +14,13 @@ import (
 	"github.com/haakco/done-when-app/server/internal/model"
 	"github.com/haakco/done-when-app/server/internal/service"
 	"github.com/haakco/done-when-app/server/internal/store"
+	"github.com/haakco/done-when-app/server/internal/testdb"
 	"github.com/haakco/done-when-app/server/migrations"
 )
 
 func openTestStore(t *testing.T) (*store.Store, *pgxpool.Pool) {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
+	dsn := testdb.URL(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
@@ -169,15 +166,15 @@ func TestPostgresTenantIsolationAndLifecycle(t *testing.T) {
 		t.Fatalf("old share hash must be invalidated after rotate, got %v", err)
 	}
 
-	// Revision-guarded note writes return *store.NoteConflictError on stale revisions.
-	n1, _, err := st.UpsertNote(ctx, acctA, service.UpsertNoteParams{ID: "n-" + suffix, RunID: r2ID, Kind: model.NoteKindItem, Body: "v2", Revision: 2, Now: now})
-	if err != nil || n1.Body != "v2" {
-		t.Fatalf("insert note v2: %+v err=%v", n1, err)
+	// A note write not based on the stored revision returns *store.NoteConflictError.
+	n1, _, err := st.UpsertNote(ctx, acctA, service.UpsertNoteParams{ID: "n-" + suffix, RunID: r2ID, Kind: model.NoteKindItem, Body: "v1", Now: now})
+	if err != nil || n1.Body != "v1" {
+		t.Fatalf("insert note v1: %+v err=%v", n1, err)
 	}
-	_, _, err = st.UpsertNote(ctx, acctA, service.UpsertNoteParams{ID: "n-" + suffix, RunID: r2ID, Kind: model.NoteKindItem, Body: "v1", Revision: 1, Now: now})
+	_, _, err = st.UpsertNote(ctx, acctA, service.UpsertNoteParams{ID: "n-" + suffix, RunID: r2ID, Kind: model.NoteKindItem, Body: "stale", Now: now})
 	var noteConflict *store.NoteConflictError
-	if !errors.As(err, &noteConflict) || !errors.Is(err, model.ErrConflict) || noteConflict.Current.Body != "v2" || noteConflict.Current.Revision != 2 {
-		t.Fatalf("expected *store.NoteConflictError carrying v2, got err=%v", err)
+	if !errors.As(err, &noteConflict) || !errors.Is(err, model.ErrConflict) || noteConflict.Current.Body != "v1" || noteConflict.Current.Revision != 1 {
+		t.Fatalf("expected *store.NoteConflictError carrying v1, got err=%v", err)
 	}
 
 	// Ratings set & clear.
@@ -354,19 +351,19 @@ func TestPostgresNotesDoNotCollideAcrossRunsOrOwners(t *testing.T) {
 	sharedNoteID := "note-check-in"
 
 	nA1, _, err := st.UpsertNote(ctx, ownerA, service.UpsertNoteParams{
-		ID: sharedNoteID, RunID: runA1, Path: &path, Kind: model.NoteKindItem, Body: "Owner A run 1", Revision: 1, Now: now,
+		ID: sharedNoteID, RunID: runA1, Path: &path, Kind: model.NoteKindItem, Body: "Owner A run 1", Now: now,
 	})
 	if err != nil || nA1.Body != "Owner A run 1" {
 		t.Fatalf("save note on runA1: %+v err=%v", nA1, err)
 	}
 	nA2, _, err := st.UpsertNote(ctx, ownerA, service.UpsertNoteParams{
-		ID: sharedNoteID, RunID: runA2, Path: &path, Kind: model.NoteKindItem, Body: "Owner A run 2", Revision: 1, Now: now,
+		ID: sharedNoteID, RunID: runA2, Path: &path, Kind: model.NoteKindItem, Body: "Owner A run 2", Now: now,
 	})
 	if err != nil || nA2.Body != "Owner A run 2" {
 		t.Fatalf("save same note id on runA2: %+v err=%v", nA2, err)
 	}
 	nB1, _, err := st.UpsertNote(ctx, ownerB, service.UpsertNoteParams{
-		ID: sharedNoteID, RunID: runB1, Path: &path, Kind: model.NoteKindItem, Body: "Owner B run 1", Revision: 1, Now: now,
+		ID: sharedNoteID, RunID: runB1, Path: &path, Kind: model.NoteKindItem, Body: "Owner B run 1", Now: now,
 	})
 	if err != nil || nB1.Body != "Owner B run 1" {
 		t.Fatalf("save same note id on runB1: %+v err=%v", nB1, err)
@@ -665,21 +662,19 @@ func TestPostgresSaveMeetingTypeOptimisticConcurrencyAndRollCallConflict(t *test
 		t.Fatalf("create run: %v", err)
 	}
 	if _, _, err := st.UpsertRollCall(ctx, owner, service.UpsertRollCallParams{
-		RunID:    runID,
-		Data:     model.RollCallData{Original: []string{"Alice", "Bob"}, Present: []string{"Alice", "Bob"}, Additional: []string{}},
-		Revision: 2,
-		Now:      now,
+		RunID: runID,
+		Data:  model.RollCallData{Original: []string{"Alice", "Bob"}, Present: []string{"Alice", "Bob"}, Additional: []string{}},
+		Now:   now,
 	}); err != nil {
-		t.Fatalf("upsert roll call rev 2: %v", err)
+		t.Fatalf("upsert first roll call: %v", err)
 	}
 	_, _, err := st.UpsertRollCall(ctx, owner, service.UpsertRollCallParams{
-		RunID:    runID,
-		Data:     model.RollCallData{Original: []string{"Alice"}, Present: []string{"Alice"}, Additional: []string{}},
-		Revision: 2,
-		Now:      now,
+		RunID: runID,
+		Data:  model.RollCallData{Original: []string{"Alice"}, Present: []string{"Alice"}, Additional: []string{}},
+		Now:   now,
 	})
 	var rcConflict *store.RollCallConflictError
-	if !errors.As(err, &rcConflict) || !errors.Is(err, model.ErrConflict) || rcConflict.Current.Revision != 2 || len(rcConflict.Current.Data.Present) != 2 {
-		t.Fatalf("expected *store.RollCallConflictError with rev 2, got %v", err)
+	if !errors.As(err, &rcConflict) || !errors.Is(err, model.ErrConflict) || rcConflict.Current.Revision != 1 || len(rcConflict.Current.Data.Present) != 2 {
+		t.Fatalf("expected *store.RollCallConflictError with rev 1, got %v", err)
 	}
 }

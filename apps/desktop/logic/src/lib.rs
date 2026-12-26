@@ -8,13 +8,11 @@ pub mod desktop_host;
 pub mod overlay;
 
 pub use actions::{
-    ActionDecision, ActionEffect, ActionError, ActionExecutionResult, ActionInventoryItem,
-    ActionPattern, ActionRule, ActionRuleCoverage, ActionRuleStore, ActionSectionGroup, ActionSpec,
-    ActionTypeGroup, ActionsInventory, actions_inventory, authorize_action_execution,
-    evaluate_action, exact_pattern_for_spec, execute_action, execute_command, execute_shortcut,
-    is_restricted_command, is_shell_interpreter, load_action_rule_store, parse_rule_pattern,
-    restricted_interpreter_name, save_action_rule_store, set_allow_everything_checked,
-    suggest_allow_pattern, validate_action_spec,
+    ActionDecision, ActionDescription, ActionEffect, ActionError, ActionExecutionResult,
+    ActionInventoryItem, ActionRule, ActionRuleStore, ActionRuleSummary, ActionSectionGroup,
+    ActionSource, ActionSpec, ActionTypeGroup, ActionsInventory, BlockedTarget, actions_inventory,
+    approve_action, authorize_action_execution, block_action, describe_action, evaluate_action,
+    execute_action, load_action_rule_store, save_action_rule_store, set_allow_everything_checked,
 };
 pub use desktop_host::{
     DesktopConfig, DesktopHostError, load_desktop_config, normalize_desktop_host,

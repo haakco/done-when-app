@@ -844,6 +844,17 @@
   border-top: var(--hud-rule);
 }
 
+.hud-meeting-moved {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--hud-space-3);
+  padding: var(--hud-space-2) var(--hud-space-5);
+  border-bottom: var(--hud-rule);
+  color: var(--hud-amber);
+  font-size: var(--hud-text-xs);
+}
+
 .hud-panel {
   background: var(--hud-surface);
   display: flex;
@@ -945,6 +956,7 @@
 .hud-spinoff-input {
   flex: 1 1 auto;
   min-width: 0;
+  min-height: 44px;
   background: var(--hud-bg);
   color: var(--hud-text);
   border: 0;
@@ -1218,8 +1230,7 @@
 
 /* F65: Hide keyboard-only shortcut hints on touch/coarse-pointer screens. */
 @media (hover: none), (pointer: coarse) {
-  .hud-hints,
-  .hud-kbd-only {
+  .hud-hints {
     display: none;
   }
 }

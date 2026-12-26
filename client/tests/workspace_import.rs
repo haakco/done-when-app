@@ -4,7 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use chrono_tz::UTC;
-use done_when_client::{MeetingApiClient, import_workspace};
+use done_when_client::import::{ImportOptions, import_workspace_with_options};
+use done_when_client::{MeetingApiClient, RatingUpdate, UpdateRatingsRequest, import_workspace};
 use done_when_core::{materialize_participants, parse_meeting_yaml};
 use rusqlite::{Connection, params};
 use support::MockServer;
@@ -479,7 +480,7 @@ sections:
     assert_eq!(second.types_imported, 0);
     assert_eq!(second.types_skipped, 1);
     assert_eq!(second.skipped_conflicts.len(), 1);
-    assert_eq!(second.skipped_conflicts[0].item, "standup");
+    assert_eq!(second.skipped_conflicts[0].item, "meeting type standup");
     assert_eq!(server.write_requests(), 0);
 
     let on_server = api.get_meeting_type("standup").expect("get standup");
@@ -501,4 +502,76 @@ sections:
 
     let after_force = api.get_meeting_type("standup").expect("get after force");
     assert_eq!(after_force.meeting_type.title, "Standup (YAML Wins)");
+}
+
+#[test]
+fn reimport_leaves_a_type_deleted_on_the_server_deleted_unless_forced() {
+    let dir = TempDir::new("import-deleted-type");
+    let meetings = dir.path().join("meetings");
+    fs::create_dir_all(&meetings).expect("create meetings dir");
+    fs::write(meetings.join("standup.yaml"), STANDUP_YAML).expect("write standup.yaml");
+    let server = MockServer::start();
+    let api = MeetingApiClient::new(
+        server.base_url(),
+        None,
+        Some("owner-token-del-123456".into()),
+    );
+    import_workspace(dir.path(), &api, UTC).expect("first import");
+    api.delete_meeting_type("standup")
+        .expect("delete on server");
+
+    server.reset_write_requests();
+    let second = import_workspace(dir.path(), &api, UTC).expect("second import");
+    assert_eq!(second.skipped_conflicts.len(), 1, "{second:?}");
+    assert_eq!(server.write_requests(), 0);
+    assert!(api.get_meeting_type("standup").is_err());
+}
+
+#[test]
+fn reimport_keeps_a_rating_changed_on_the_server_unless_forced() {
+    let dir = TempDir::new("import-ratings");
+    let meetings = dir.path().join("meetings");
+    fs::create_dir_all(&meetings).expect("create meetings dir");
+    fs::write(meetings.join("standup.yaml"), STANDUP_YAML).expect("write standup.yaml");
+    let conn = Connection::open(dir.path().join("meeting-hud.db")).expect("create legacy db");
+    conn.execute_batch(LEGACY_SCHEMA_SQL)
+        .expect("apply legacy schema");
+    conn.execute_batch(
+        "INSERT INTO meeting_runs (id, template_id, template_hash, started_at, duration_minutes)
+         VALUES ('run-1', 'standup', 'none', '2026-12-19T14:00:00.000Z', 20);
+         INSERT INTO run_ratings VALUES ('run-1', 'pulse/score', 'Alex', 4);",
+    )
+    .expect("seed run");
+
+    let server = MockServer::start();
+    let api = MeetingApiClient::new(
+        server.base_url(),
+        None,
+        Some("owner-token-ratings-123456".into()),
+    );
+    let score = || api.get_run("run-1", None).expect("run").ratings[0].score;
+    let first = import_workspace(dir.path(), &api, UTC).expect("first import");
+    assert_eq!((first.runs_imported, score()), (1, 4), "{first:?}");
+
+    api.update_ratings(
+        "run-1",
+        &UpdateRatingsRequest {
+            ratings: vec![RatingUpdate {
+                path: "pulse/score".into(),
+                participant: "Alex".into(),
+                score: Some(9),
+            }],
+        },
+    )
+    .expect("rate on the web");
+    let second = import_workspace(dir.path(), &api, UTC).expect("second import");
+    assert_eq!(second.skipped_conflicts.len(), 1, "{second:?}");
+    assert_eq!(score(), 9);
+
+    let options = ImportOptions {
+        force: true,
+        state_path: None,
+    };
+    import_workspace_with_options(dir.path(), &api, UTC, &options).expect("forced import");
+    assert_eq!(score(), 4);
 }
