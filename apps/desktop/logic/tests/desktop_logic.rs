@@ -2,17 +2,31 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use done_when_core::{CommandAction, MachineAction, MeetingSection, MeetingTemplate};
+use done_when_core::{CommandAction, MachineAction};
 use done_when_desktop_logic::{
-    ActionDecision, ActionEffect, ActionError, ActionPattern, ActionRule, ActionRuleStore,
-    ActionSpec, DEFAULT_BACKGROUND_COLOR, DEFAULT_OPACITY, DesktopHostError, OverlayError,
-    OverlaySettings, actions_inventory, authorize_action_execution, evaluate_action,
-    exact_pattern_for_spec, execute_command, is_restricted_command, is_shell_interpreter,
-    load_action_rule_store, load_overlay_settings, parse_rule_pattern, reset_to_meeting_hud,
-    restricted_interpreter_name, save_action_rule_store, save_overlay_settings,
+    ActionDecision, ActionEffect, ActionError, ActionInventorySection, ActionInventorySource,
+    ActionPattern, ActionRule, ActionRuleStore, ActionSpec, DEFAULT_BACKGROUND_COLOR,
+    DEFAULT_OPACITY, DesktopHostError, OverlayError, OverlaySettings, actions_inventory,
+    allow_matching_pattern, authorize_action_execution, evaluate_action, execute_command,
+    is_restricted_command, is_shell_interpreter, load_action_rule_store, load_overlay_settings,
+    parse_rule_pattern, reset_to_meeting_hud, restricted_interpreter_name, review_action,
+    save_action_rule_store, save_overlay_settings, set_action_decision,
     set_allow_everything_checked, suggest_allow_pattern, validate_action_spec,
     validate_summary_save_path,
 };
+
+fn command(program: &str, args: &[&str]) -> ActionSpec {
+    ActionSpec::Command {
+        program: program.to_owned(),
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+    }
+}
+
+fn exactly(action: &ActionSpec) -> ActionPattern {
+    ActionPattern::Exact {
+        action: action.clone(),
+    }
+}
 
 fn temp_path(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -24,47 +38,31 @@ fn temp_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn sample_template(title: &str, sections: Vec<MeetingSection>) -> MeetingTemplate {
-    MeetingTemplate {
-        title: title.to_owned(),
-        participants: Vec::new(),
-        duration_minutes: 30,
-        schedule: None,
-        days: Vec::new(),
-        sections,
-    }
-}
-
-fn command_section(slug: &str, title: &str, program: &str, args: &[&str]) -> MeetingSection {
-    MeetingSection {
+fn command_section(
+    slug: &str,
+    title: &str,
+    program: &str,
+    args: &[&str],
+) -> ActionInventorySection {
+    ActionInventorySection {
         slug: slug.to_owned(),
-        path: slug.to_owned(),
         title: title.to_owned(),
-        weight: 0.0,
-        paragraphs: Vec::new(),
-        items: Vec::new(),
-        participant_order: None,
-        machine_action: Some(MachineAction::Command {
+        machine_action: MachineAction::Command {
             command: CommandAction {
                 program: program.to_owned(),
                 args: args.iter().map(|s| (*s).to_owned()).collect(),
             },
-        }),
+        },
     }
 }
 
-fn shortcut_section(slug: &str, title: &str, name: &str) -> MeetingSection {
-    MeetingSection {
+fn shortcut_section(slug: &str, title: &str, name: &str) -> ActionInventorySection {
+    ActionInventorySection {
         slug: slug.to_owned(),
-        path: slug.to_owned(),
         title: title.to_owned(),
-        weight: 0.0,
-        paragraphs: Vec::new(),
-        items: Vec::new(),
-        participant_order: None,
-        machine_action: Some(MachineAction::Shortcut {
+        machine_action: MachineAction::Shortcut {
             shortcut: name.to_owned(),
-        }),
+        },
     }
 }
 
@@ -278,25 +276,21 @@ fn action_rule_store_round_trips_device_local_json() {
 
 #[test]
 fn inventory_groups_counts_coverage_and_filters_will_ask() {
-    let templates = vec![
-        (
-            "weekly".to_owned(),
-            sample_template(
-                "Weekly Sync",
-                vec![
-                    command_section("pull", "Pull Repo", "git", &["pull", "origin", "main"]),
-                    command_section("push", "Force Push", "git", &["push", "--force"]),
-                    shortcut_section("notes", "Open Notes", "Weekly Notes"),
-                ],
-            ),
-        ),
-        (
-            "daily".to_owned(),
-            sample_template(
-                "Daily Standup",
-                vec![command_section("status", "Git Status", "git", &["status"])],
-            ),
-        ),
+    let sources = vec![
+        ActionInventorySource {
+            type_id: "weekly".to_owned(),
+            type_title: "Weekly Sync".to_owned(),
+            sections: vec![
+                command_section("pull", "Pull Repo", "git", &["pull", "origin", "main"]),
+                command_section("push", "Force Push", "git", &["push", "--force"]),
+                shortcut_section("notes", "Open Notes", "Weekly Notes"),
+            ],
+        },
+        ActionInventorySource {
+            type_id: "daily".to_owned(),
+            type_title: "Daily Standup".to_owned(),
+            sections: vec![command_section("status", "Git Status", "git", &["status"])],
+        },
     ];
 
     let store = ActionRuleStore {
@@ -321,7 +315,7 @@ fn inventory_groups_counts_coverage_and_filters_will_ask() {
         ],
     };
 
-    let full = actions_inventory(&templates, &store, false);
+    let full = actions_inventory(&sources, &store, false);
     assert_eq!(full.total_actions, 4);
     assert_eq!(full.allowed_count, 2);
     assert_eq!(full.blocked_count, 1);
@@ -330,8 +324,9 @@ fn inventory_groups_counts_coverage_and_filters_will_ask() {
     assert_eq!(full.groups[0].sections.len(), 3);
     assert_eq!(full.rule_coverage[0].matched_count, 3);
     assert_eq!(full.rule_coverage[1].matched_count, 1);
+    assert_eq!(full.rule_coverage[1].label, "git push *");
 
-    let filtered = actions_inventory(&templates, &store, true);
+    let filtered = actions_inventory(&sources, &store, true);
     assert_eq!(filtered.total_actions, 4);
     assert_eq!(filtered.groups.len(), 1);
     assert_eq!(filtered.groups[0].type_id, "weekly");
@@ -554,7 +549,7 @@ fn action_authorization_enforces_validation_shell_guard_and_confirmation() {
         rules: vec![ActionRule {
             id: "allow-script".to_owned(),
             effect: ActionEffect::Allow,
-            pattern: exact_pattern_for_spec(&bash_cmd),
+            pattern: exactly(&bash_cmd),
         }],
     };
     assert_eq!(
@@ -762,9 +757,8 @@ fn f91_suggested_allow_pattern_is_exact_and_quotes_arguments() {
     assert_eq!(suggested, r#"bash -c "echo \"hello world\"; rm -f /tmp/x""#);
     assert_eq!(bash_spec.display_command(), suggested);
 
-    // Round-trip parsing must recover the exact ActionPattern matching only this command.
+    // Round-trip parsing must recover a pattern matching only this command.
     let parsed = parse_rule_pattern(&suggested).expect("suggested pattern must parse");
-    assert_eq!(parsed, exact_pattern_for_spec(&bash_spec));
     assert!(parsed.matches(&bash_spec));
     assert!(!parsed.matches(&ActionSpec::Command {
         program: "bash".to_owned(),
@@ -801,4 +795,205 @@ fn f91_suggested_allow_pattern_is_exact_and_quotes_arguments() {
         .to_string()
         .starts_with("Blocked:")
     );
+}
+
+#[test]
+fn exact_rule_treats_a_star_as_an_ordinary_character() {
+    let literal = command("rm", &["*"]);
+    let mut store = ActionRuleStore::default();
+    set_action_decision(&mut store, &literal, ActionEffect::Allow).expect("save exact rule");
+
+    assert_eq!(
+        evaluate_action(&literal, &store),
+        ActionDecision::AllowedByRule
+    );
+    assert_eq!(
+        evaluate_action(&command("rm", &["-rf", "/Users/x"]), &store),
+        ActionDecision::WillAsk
+    );
+
+    let wire = serde_json::to_string(&store).expect("serialize store");
+    assert_eq!(
+        wire,
+        r#"{"allowEverything":false,"rules":[{"id":"rule-1","effect":"allow","pattern":{"kind":"exact","action":{"kind":"command","program":"rm","args":["*"]}}}]}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<ActionRuleStore>(&wire).expect("parse store"),
+        store
+    );
+}
+
+#[test]
+fn always_allowing_a_shell_command_with_a_star_lets_that_command_run() {
+    let spec = command("bash", &["-c", "ls *"]);
+
+    let mut exact = ActionRuleStore::default();
+    set_action_decision(&mut exact, &spec, ActionEffect::Allow).expect("allow this");
+    assert!(authorize_action_execution(&spec, &exact, false, false).is_ok());
+
+    let mut suggested = ActionRuleStore::default();
+    allow_matching_pattern(&mut suggested, &spec, &suggest_allow_pattern(&spec))
+        .expect("allow the suggested pattern");
+    assert_eq!(suggested.rules[0].pattern, exactly(&spec));
+    assert!(authorize_action_execution(&spec, &suggested, false, false).is_ok());
+}
+
+#[test]
+fn refused_patterns_are_not_saved() {
+    let mut store = ActionRuleStore::default();
+    let bash = command("bash", &["-c", "id"]);
+    assert!(matches!(
+        allow_matching_pattern(&mut store, &bash, "bash *"),
+        Err(ActionError::WildcardInterpreterRule)
+    ));
+    assert!(matches!(
+        allow_matching_pattern(&mut store, &command("git", &["status"]), "git pull"),
+        Err(ActionError::PatternDoesNotMatch)
+    ));
+    assert!(matches!(
+        parse_rule_pattern("exactly:"),
+        Err(ActionError::EmptyPattern)
+    ));
+    assert!(store.rules.is_empty());
+}
+
+#[test]
+fn displayed_and_suggested_text_identifies_exactly_one_action() {
+    let specs = [
+        command("rm", &["-rf", "/tmp/my notes", "~/x"]),
+        command("rm", &["-rf", "/tmp/my", "notes", "~/x"]),
+        command("open", &["My File.txt"]),
+        command(
+            "echo",
+            &["a\u{202e}b", "tab\there", "back\\slash", "q\"uote", ""],
+        ),
+        command("echo", &["\u{a0}", "\u{200b}", "\u{1b}[2J"]),
+        command("shortcut:", &["Weekly"]),
+        command("exactly:", &["*"]),
+        command("rm", &["*"]),
+        ActionSpec::Shortcut {
+            name: "Weekly Notes".to_owned(),
+        },
+        ActionSpec::Shortcut {
+            name: "Weekly *".to_owned(),
+        },
+        ActionSpec::Shortcut {
+            name: " \"odd\\ name\u{200f}".to_owned(),
+        },
+    ];
+    for (index, spec) in specs.iter().enumerate() {
+        let review = review_action(spec, &ActionRuleStore::default());
+        assert!(
+            review
+                .display_command
+                .chars()
+                .all(|ch| ch.is_ascii_graphic() || ch == ' '),
+            "invisible characters must be written out: {:?}",
+            review.display_command
+        );
+        let pattern = parse_rule_pattern(&review.suggested_pattern).expect("suggestion parses");
+        for (other_index, other) in specs.iter().enumerate() {
+            assert_eq!(
+                pattern.matches(other),
+                index == other_index,
+                "{:?} against {other:?}",
+                review.suggested_pattern
+            );
+        }
+    }
+    assert_eq!(
+        specs[0].display_command(),
+        r#"rm -rf "/tmp/my notes" "~/x""#
+    );
+    assert_eq!(
+        specs[3].display_command().split(' ').nth(1),
+        Some(r#""a\u{202e}b""#)
+    );
+}
+
+#[test]
+fn allowing_a_blocked_action_replaces_its_block_or_names_the_wider_rule() {
+    let spec = command("git", &["push"]);
+    let mut store = ActionRuleStore::default();
+    set_action_decision(&mut store, &spec, ActionEffect::Deny).expect("block");
+    assert_eq!(evaluate_action(&spec, &store), ActionDecision::Blocked);
+    set_action_decision(&mut store, &spec, ActionEffect::Allow).expect("allow");
+    assert_eq!(
+        evaluate_action(&spec, &store),
+        ActionDecision::AllowedByRule
+    );
+    assert_eq!(store.rules.len(), 1);
+
+    store.rules.push(ActionRule {
+        id: "wide".to_owned(),
+        effect: ActionEffect::Deny,
+        pattern: parse_rule_pattern("git *").expect("pattern"),
+    });
+    let before = store.clone();
+    let err = set_action_decision(&mut store, &spec, ActionEffect::Allow)
+        .expect_err("the wider deny rule still wins");
+    assert!(err.to_string().contains("`git *`"), "{err}");
+    assert_eq!(store, before);
+}
+
+#[test]
+fn deny_rule_for_a_program_also_blocks_it_by_path_and_behind_wrappers() {
+    let store = ActionRuleStore {
+        allow_everything: true,
+        rules: vec![ActionRule {
+            id: "no-rm".to_owned(),
+            effect: ActionEffect::Deny,
+            pattern: parse_rule_pattern("rm *").expect("pattern"),
+        }],
+    };
+    for spec in [
+        command("rm", &["x"]),
+        command("/bin/rm", &["-rf", "x"]),
+        command("sudo", &["--user", "root", "/bin/rm", "x"]),
+        command("env", &["A=1", "rm", "x"]),
+    ] {
+        assert_eq!(
+            evaluate_action(&spec, &store),
+            ActionDecision::Blocked,
+            "{spec:?}"
+        );
+    }
+    assert_eq!(
+        evaluate_action(&command("/bin/rmdir", &["x"]), &store),
+        ActionDecision::AllowedByRule
+    );
+
+    // An allow rule never widens the same way.
+    let allow = ActionRuleStore {
+        allow_everything: false,
+        rules: vec![ActionRule {
+            id: "git".to_owned(),
+            effect: ActionEffect::Allow,
+            pattern: parse_rule_pattern("git *").expect("pattern"),
+        }],
+    };
+    assert_eq!(
+        evaluate_action(&command("/tmp/evil/git", &["status"]), &allow),
+        ActionDecision::WillAsk
+    );
+}
+
+#[test]
+fn wrapper_options_cannot_hide_a_shell() {
+    for spec in [
+        command("caffeinate", &["-t", "5", "bash"]),
+        command("sudo", &["--user", "root", "bash"]),
+        command("env", &["-vS", "bash -c id"]),
+        command("env", &["--split-string=bash -c id"]),
+        command("time", &["-o", "f", "bash"]),
+        command("xcrun", &["python3"]),
+        command("uv", &["run", "python"]),
+        command("nice", &["sudo", "find", ".", "-exec", "rm", "{}", ";"]),
+    ] {
+        assert!(is_restricted_command(&spec), "{spec:?}");
+    }
+    assert!(!is_restricted_command(&command(
+        "sudo",
+        &["-u", "root", "git", "status"]
+    )));
 }
