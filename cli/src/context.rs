@@ -22,6 +22,7 @@ pub struct Context {
     pub host: String,
     pub config_dir: PathBuf,
     api_url: Option<String>,
+    realtime_url: Option<String>,
     owner_token: Option<String>,
     token_store: Arc<dyn TokenStore>,
     session: Arc<ClientSession>,
@@ -46,6 +47,7 @@ impl Context {
             host,
             config_dir,
             api_url: None,
+            realtime_url: None,
             owner_token: None,
             token_store,
             session,
@@ -58,6 +60,9 @@ impl Context {
                 .with_identity_file(self.config_dir.join(SESSION_IDENTITIES_FILE));
         if let Some(ref url) = self.api_url {
             session = session.with_api_base_url(url.clone());
+        }
+        if let Some(ref url) = self.realtime_url {
+            session = session.with_realtime_base_url(url.clone());
         }
         if let Some(ref tok) = self.owner_token {
             session = session.with_owner_token(tok.clone());
@@ -73,6 +78,33 @@ impl Context {
         self.api_url = cleaned;
         self.rebuild_session();
         self
+    }
+
+    /// Override the Custd realtime base URL (or full WebSocket URL).
+    pub fn with_realtime_url(mut self, realtime_url: Option<String>) -> Self {
+        let cleaned = realtime_url
+            .map(|u| u.trim().trim_end_matches('/').to_owned())
+            .filter(|u| !u.is_empty());
+        self.realtime_url = cleaned;
+        self.rebuild_session();
+        self
+    }
+
+    /// Base URL for Done When's `/api/v1/*` HTTP API.
+    pub fn api_base_url(&self) -> &str {
+        self.session.api_base_url()
+    }
+
+    /// Resolve the Custd realtime WebSocket URL (`ws://` or `wss://.../api/v1/realtime`)
+    /// from explicit overrides, env vars (`DONE_WHEN_REALTIME_BASE_URL` / `CUSTD_API_URL`),
+    /// or `/.well-known/custd.json` `apiBaseUrl`.
+    pub fn realtime_ws_url(&self) -> CliResult<String> {
+        self.session.realtime_ws_url().map_err(Into::into)
+    }
+
+    /// Anonymous HTTP client for public `/api/v1/share/*` endpoints (no owner credentials).
+    pub fn public_meeting_api_client(&self) -> MeetingApiClient {
+        MeetingApiClient::new(self.session.api_base_url(), None, None)
     }
 
     /// Attach an owner-link capability token for Meeting HUD API requests.

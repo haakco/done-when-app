@@ -827,7 +827,12 @@ function MeetingHudPageContent({
     };
   }, [desktopBridge, query.isError, runId]);
 
-  const channel = useChannel<RunSnapshotDto>(runId ? `run.${runId}` : null, {
+  const effectiveSnapshot = query.data ?? localSnapshot;
+  const isFinished = Boolean(effectiveSnapshot?.run.completedAt);
+  const channelName =
+    runId && effectiveSnapshot && !isFinished ? `run.${runId}` : null;
+
+  const channel = useChannel<RunSnapshotDto>(channelName, {
     load: async () => {
       const snapshot = await client.getRun(runId ?? "");
       queryClient.setQueryData(meetingQueryKeys.run(runId ?? ""), snapshot);
@@ -858,8 +863,6 @@ function MeetingHudPageContent({
       </div>
     );
   }
-
-  const effectiveSnapshot = query.data ?? localSnapshot;
 
   if (query.isPending && !effectiveSnapshot) {
     return (

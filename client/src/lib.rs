@@ -21,10 +21,10 @@ pub use dto::{
     FinishRunResponse, FinishSummary, ImportMeetingTypeItem, ImportMeetingTypesRequest,
     ImportMeetingTypesResponse, LibraryTypeSummary, LibraryView, MeetingRun, MeetingType,
     MeetingTypeListResponse, MeetingTypeResponse, MeetingTypeSummary, NoteResponse,
-    OwnerLinkResponse, RatingUpdate, RatingsResponse, RollCallData, RollCallResponse, RunNote,
-    RunRating, RunResponse, RunRollCall, RunSnapshot, RunSummary, SaveMeetingTypeRequest,
-    ShareLinkResponse, StatusResponse, TimingEvent, UpdateBoundsRequest, UpdateRatingsRequest,
-    UpsertNoteRequest, UpsertRollCallRequest,
+    OwnerLinkResponse, RatingUpdate, RatingsResponse, RealtimeGrantResponse, RollCallData,
+    RollCallResponse, RunNote, RunRating, RunResponse, RunRollCall, RunSnapshot, RunSummary,
+    SaveMeetingTypeRequest, ShareLinkResponse, StatusResponse, TimingEvent, UpdateBoundsRequest,
+    UpdateRatingsRequest, UpsertNoteRequest, UpsertRollCallRequest,
 };
 pub use error::{ClientError, ClientResult};
 pub use http_proxy::{RawHttpHeader, RawHttpRequest, RawHttpResponse};
@@ -39,6 +39,7 @@ pub use items_api::{
 };
 pub use local_store::{LocalRunSnapshot, LocalStore, OutboxOp, OutboxOpKind, UnassignedWork};
 pub use session::{
-    ClientSession, DEFAULT_HOST, UnsentWork, account_identity_from_token, fetch_card,
+    CUSTD_API_URL_ENV, ClientSession, DEFAULT_HOST, REALTIME_BASE_URL_ENV, UnsentWork,
+    account_identity_from_token, derive_realtime_ws_url, fetch_card,
 };
 pub use sync::{FlushReport, SyncClient};

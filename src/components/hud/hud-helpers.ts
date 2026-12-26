@@ -283,8 +283,11 @@ export function computeSyncStatus(options: {
   if (options.isSaving) {
     return { kind: "saving", label: "Saving…" };
   }
-  if (options.channelStatus === "checking") {
-    return { kind: "polling", label: "Checking every few seconds" };
+  if (options.isStale || options.channelStatus === "error") {
+    return { kind: "stale", label: "Stale — retrying" };
   }
-  return { kind: "live", label: "Live" };
+  if (options.channelStatus === "live") {
+    return { kind: "live", label: "Live" };
+  }
+  return { kind: "polling", label: "Checking every few seconds" };
 }

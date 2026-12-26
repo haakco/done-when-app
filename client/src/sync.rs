@@ -10,9 +10,10 @@ use sha2::{Digest, Sha256};
 use crate::api::MeetingApiClient;
 use crate::dto::{
     AppendEventItem, AppendEventsRequest, CreateRunRequest, FinishRunRequest, FinishSummary,
-    LibraryView, MeetingRun, MeetingType, MeetingTypeSummary, RatingUpdate, RollCallData, RunNote,
-    RunRating, RunRollCall, RunSnapshot, RunSummary, SaveMeetingTypeRequest, TimingEvent,
-    UpdateBoundsRequest, UpdateRatingsRequest, UpsertNoteRequest, UpsertRollCallRequest,
+    LibraryView, MeetingRun, MeetingType, MeetingTypeSummary, RatingUpdate, RealtimeGrantResponse,
+    RollCallData, RunNote, RunRating, RunRollCall, RunSnapshot, RunSummary, SaveMeetingTypeRequest,
+    TimingEvent, UpdateBoundsRequest, UpdateRatingsRequest, UpsertNoteRequest,
+    UpsertRollCallRequest,
 };
 use crate::error::{ClientError, ClientResult};
 use crate::local_store::{
@@ -1062,6 +1063,10 @@ impl SyncClient {
 
     pub fn list_local_runs(&self) -> ClientResult<Vec<MeetingRun>> {
         self.store.list_runs()
+    }
+
+    pub fn create_run_realtime_grant(&self, run_id: &str) -> ClientResult<RealtimeGrantResponse> {
+        self.api.create_run_realtime_grant(run_id)
     }
 }
 

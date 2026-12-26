@@ -1,4 +1,4 @@
-import { type SubmitEvent, useMemo, useState } from "react";
+import { type SubmitEvent, useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { ConfirmPanel } from "../components/ConfirmPanel";
 import { WithMeetingClient } from "../components/hud/use-meeting-session-client";
@@ -177,6 +177,12 @@ function MeetingTypePageContent({
   const isDirty =
     baseType !== null &&
     (titleDraft !== baseType.title || yamlDraft !== baseType.yamlContent);
+  useEffect(() => {
+    if (!isDirty) return undefined;
+    const warnBeforeLeaving = (event: BeforeUnloadEvent): void => { event.preventDefault(); };
+    window.addEventListener("beforeunload", warnBeforeLeaving);
+    return () => { window.removeEventListener("beforeunload", warnBeforeLeaving); };
+  }, [isDirty]);
   const serverChanged =
     serverType !== undefined &&
     baseType !== null &&

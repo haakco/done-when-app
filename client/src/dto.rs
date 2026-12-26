@@ -381,6 +381,28 @@ pub struct ShareLinkResponse {
     pub server_time: DateTime<Utc>,
 }
 
+/// Response from `POST /api/v1/meeting-runs/{id}/realtime-grant` and
+/// `POST /api/v1/share/{token}/realtime-grant`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RealtimeGrantResponse {
+    #[serde(default)]
+    pub channel: String,
+    pub token: String,
+    pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_time: Option<DateTime<Utc>>,
+}
+
+impl From<RealtimeGrantResponse> for custd_sdk::AppRealtimeGrant {
+    fn from(grant: RealtimeGrantResponse) -> Self {
+        Self {
+            token: grant.token,
+            expires_at: grant.expires_at,
+        }
+    }
+}
+
 /// Full readable projection of a meeting run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

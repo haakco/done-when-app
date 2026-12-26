@@ -140,6 +140,8 @@ pub enum MeetingCommand {
     Start(MeetingStartArgs),
     /// Open the interactive Ratatui HUD for a meeting run.
     Run(MeetingRunArgs),
+    /// Stream live updates for a meeting run or public share link.
+    Follow(MeetingFollowArgs),
     /// Finish a meeting run and record its elapsed summary.
     Finish(MeetingFinishArgs),
     /// Render the Markdown summary for a meeting run.
@@ -210,6 +212,36 @@ pub struct MeetingRunArgs {
     /// Run ID to open (defaults to the current/latest run).
     pub run_id: Option<String>,
     /// IANA timezone used for display (default system local timezone).
+    #[arg(long)]
+    pub tz: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct MeetingFollowArgs {
+    /// Run ID to follow (defaults to the current/latest run unless --share is set).
+    #[arg(conflicts_with = "share")]
+    pub run_id: Option<String>,
+    /// Public share token or URL (`/meet/<token>`) to follow without owner credentials.
+    #[arg(long, conflicts_with = "run_id")]
+    pub share: Option<String>,
+    /// Disable WebSocket push and force polling fallback.
+    #[arg(long)]
+    pub no_push: bool,
+    /// Print the current run state once and exit.
+    #[arg(long)]
+    pub once: bool,
+    /// Exit automatically once the run is completed (`completedAt` is set).
+    #[arg(long)]
+    pub until_finished: bool,
+    /// Fallback polling interval in seconds (default 2).
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value = "2",
+        value_parser = crate::meeting_live::parse_poll_interval
+    )]
+    pub poll_interval: Duration,
+    /// IANA timezone used for wall-clock times (default UTC).
     #[arg(long)]
     pub tz: Option<String>,
 }
@@ -510,6 +542,21 @@ fn dispatch_meeting(
         MeetingCommand::Run(args) => {
             crate::meeting_tui::run(ctx, args.run_id.as_deref(), args.tz.as_deref())
         }
+        MeetingCommand::Follow(args) => crate::meeting_live::follow_run(
+            ctx,
+            &crate::meeting_live::MeetingFollowOptions {
+                run_id: args.run_id,
+                share: args.share,
+                no_push: args.no_push,
+                once: args.once,
+                until_finished: args.until_finished,
+                poll_interval: args.poll_interval,
+                tz: args.tz,
+            },
+            json,
+            out,
+            err,
+        ),
         MeetingCommand::Finish(args) => {
             let report = crate::meeting::finish_run(ctx, args.run_id.as_deref())?;
             print(out, json, &report)?;

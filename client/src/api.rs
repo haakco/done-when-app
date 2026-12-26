@@ -14,9 +14,10 @@ use crate::dto::{
     AppendEventsRequest, AppendEventsResponse, ClaimOwnerLinkResponse, CreateRunRequest,
     CreateRunResponse, ErrorResponse, FinishRunRequest, FinishRunResponse,
     ImportMeetingTypesRequest, ImportMeetingTypesResponse, LibraryView, MeetingTypeListResponse,
-    MeetingTypeResponse, NoteResponse, OwnerLinkResponse, RatingsResponse, RollCallResponse,
-    RunNote, RunResponse, RunRollCall, RunSnapshot, SaveMeetingTypeRequest, ShareLinkResponse,
-    UpdateBoundsRequest, UpdateRatingsRequest, UpsertNoteRequest, UpsertRollCallRequest,
+    MeetingTypeResponse, NoteResponse, OwnerLinkResponse, RatingsResponse, RealtimeGrantResponse,
+    RollCallResponse, RunNote, RunResponse, RunRollCall, RunSnapshot, SaveMeetingTypeRequest,
+    ShareLinkResponse, UpdateBoundsRequest, UpdateRatingsRequest, UpsertNoteRequest,
+    UpsertRollCallRequest,
 };
 use crate::error::{ClientError, ClientResult};
 use crate::session::ClientSession;
@@ -318,6 +319,18 @@ impl MeetingApiClient {
         Ok(resp)
     }
 
+    pub fn create_run_realtime_grant(&self, run_id: &str) -> ClientResult<RealtimeGrantResponse> {
+        let path = format!(
+            "/api/v1/meeting-runs/{}/realtime-grant",
+            encode_segment(run_id)
+        );
+        let resp: RealtimeGrantResponse = self.post_empty(&path, AuthMode::Owner)?;
+        if let Some(server_time) = resp.server_time {
+            self.record_server_time(server_time);
+        }
+        Ok(resp)
+    }
+
     pub fn delete_run(&self, run_id: &str) -> ClientResult<()> {
         let path = format!("/api/v1/meeting-runs/{}", encode_segment(run_id));
         self.delete_empty(&path, AuthMode::Owner)
@@ -330,6 +343,21 @@ impl MeetingApiClient {
         }
         let resp: RunSnapshot = self.get_json(&path, AuthMode::None)?;
         self.record_server_time(resp.server_time);
+        Ok(resp)
+    }
+
+    pub fn create_shared_run_realtime_grant(
+        &self,
+        share_token: &str,
+    ) -> ClientResult<RealtimeGrantResponse> {
+        let path = format!(
+            "/api/v1/share/{}/realtime-grant",
+            encode_segment(share_token)
+        );
+        let resp: RealtimeGrantResponse = self.post_empty(&path, AuthMode::None)?;
+        if let Some(server_time) = resp.server_time {
+            self.record_server_time(server_time);
+        }
         Ok(resp)
     }
 

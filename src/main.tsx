@@ -1,4 +1,3 @@
-import type { AppWebSocket, AppWebSocketFactory } from "@haakco/custd-sdk";
 import { CustdHostedAppProvider } from "@haakco/custd-react";
 import { HydrationBoundary, QueryClient, QueryClientProvider, type DehydratedState } from "@tanstack/react-query";
 import { StrictMode, type ReactNode } from "react";
@@ -6,6 +5,7 @@ import { createRoot, hydrateRoot } from "react-dom/client";
 import { BrowserRouter, useNavigate } from "react-router";
 import { App } from "./App";
 import {
+  createDesktopWebSocketFactory,
   createTauriFetch,
   isTauriDesktop,
 } from "./components/desktop/desktop-bridge";
@@ -31,69 +31,11 @@ const queryClient = new QueryClient({
 
 // One session per browser, not per tab: a member who signed in stays signed in when Done When opens in
 // another tab or after the browser restarts. Sign-out clears it for every tab.
-const desktopWebSocket: AppWebSocketFactory | null =
-  typeof WebSocket === "function"
-    ? (url: string): AppWebSocket => {
-        const ws = new WebSocket(url);
-        let onopen: AppWebSocket["onopen"] = null;
-        let onmessage: AppWebSocket["onmessage"] = null;
-        let onclose: AppWebSocket["onclose"] = null;
-        let onerror: AppWebSocket["onerror"] = null;
-        ws.onopen = (ev) => {
-          onopen?.(ev);
-        };
-        ws.onmessage = (ev) => {
-          onmessage?.({ data: ev.data });
-        };
-        ws.onclose = (ev) => {
-          onclose?.({ code: ev.code });
-        };
-        ws.onerror = (ev) => {
-          onerror?.(ev);
-        };
-        return {
-          get readyState() {
-            return ws.readyState;
-          },
-          get onopen() {
-            return onopen;
-          },
-          set onopen(handler) {
-            onopen = handler;
-          },
-          get onmessage() {
-            return onmessage;
-          },
-          set onmessage(handler) {
-            onmessage = handler;
-          },
-          get onclose() {
-            return onclose;
-          },
-          set onclose(handler) {
-            onclose = handler;
-          },
-          get onerror() {
-            return onerror;
-          },
-          set onerror(handler) {
-            onerror = handler;
-          },
-          send: (data: string) => {
-            ws.send(data);
-          },
-          close: (code?: number, reason?: string) => {
-            ws.close(code, reason);
-          },
-        };
-      }
-    : null;
-
 const HOSTED_APP_OPTIONS = isTauriDesktop()
   ? {
       signInStorage: window.localStorage,
       fetch: createTauriFetch(),
-      webSocket: desktopWebSocket,
+      webSocket: createDesktopWebSocketFactory(),
     }
   : { signInStorage: window.localStorage };
 

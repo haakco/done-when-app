@@ -561,10 +561,14 @@ describe("F96, F98, F99, F100, F101 page-level guarantees", () => {
     const editor = await screen.findByLabelText<HTMLTextAreaElement>("YAML definition");
     expect(editor.value).toContain("Weekly v1");
 
+    const leavingIsHeldBack = (): boolean => !window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+    expect(leavingIsHeldBack()).toBe(false);
+
     // User makes a dirty edit
     const editedYaml = QUICK_CREATE_YAML.replace("Quick Sync", "My Unsaved Edit");
     fireEvent.change(editor, { target: { value: editedYaml } });
     expect(editor.value).toContain("My Unsaved Edit");
+    expect(leavingIsHeldBack()).toBe(true);
 
     // Background refetch brings version 2 -> dirty YAML MUST NOT be overwritten!
     remoteVersion = 2;

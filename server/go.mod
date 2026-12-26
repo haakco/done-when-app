@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/google/uuid v1.6.0
-	github.com/haakco/custd-sdk-go/v3 v3.200.0
+	github.com/haakco/custd-sdk-go/v3 v3.203.0
 	github.com/jackc/pgx/v5 v5.13.0
 	gopkg.in/yaml.v3 v3.0.1
 )

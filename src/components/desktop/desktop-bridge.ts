@@ -1,3 +1,4 @@
+import type { AppWebSocket, AppWebSocketFactory } from "@haakco/custd-sdk";
 import type {
   FinishSummary,
   MachineAction,
@@ -597,6 +598,74 @@ export function createTauriFetch(
       status: res.status,
       headers: responseHeaders,
     });
+  };
+}
+
+export type DesktopWebSocketLike = AppWebSocket | WebSocket;
+
+export type DesktopWebSocketConstructor = new (url: string) => DesktopWebSocketLike;
+
+export function createDesktopWebSocketFactory(
+  WebSocketCtor: DesktopWebSocketConstructor | null | undefined = typeof WebSocket === "function"
+    ? WebSocket
+    : undefined,
+): AppWebSocketFactory | null {
+  if (typeof WebSocketCtor !== "function") {
+    return null;
+  }
+  return (url: string): AppWebSocket => {
+    const ws = new WebSocketCtor(url);
+    let onopen: AppWebSocket["onopen"] = null;
+    let onmessage: AppWebSocket["onmessage"] = null;
+    let onclose: AppWebSocket["onclose"] = null;
+    let onerror: AppWebSocket["onerror"] = null;
+    ws.onopen = (ev: unknown) => {
+      onopen?.(ev);
+    };
+    ws.onmessage = (ev: { data: unknown }) => {
+      onmessage?.({ data: ev.data });
+    };
+    ws.onclose = (ev: { code: number }) => {
+      onclose?.({ code: ev.code });
+    };
+    ws.onerror = (ev: unknown) => {
+      onerror?.(ev);
+    };
+    return {
+      get readyState() {
+        return ws.readyState;
+      },
+      get onopen() {
+        return onopen;
+      },
+      set onopen(handler) {
+        onopen = handler;
+      },
+      get onmessage() {
+        return onmessage;
+      },
+      set onmessage(handler) {
+        onmessage = handler;
+      },
+      get onclose() {
+        return onclose;
+      },
+      set onclose(handler) {
+        onclose = handler;
+      },
+      get onerror() {
+        return onerror;
+      },
+      set onerror(handler) {
+        onerror = handler;
+      },
+      send: (data: string) => {
+        ws.send(data);
+      },
+      close: (code?: number, reason?: string) => {
+        ws.close(code, reason);
+      },
+    };
   };
 }
 

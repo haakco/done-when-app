@@ -18,6 +18,10 @@ use crate::local_store::{LocalStore, UnassignedWork};
 
 /// The production environment of the Done When app.
 pub const DEFAULT_HOST: &str = "https://done-when.custd.dev";
+/// Environment variable overriding the Custd realtime API base URL (or full WebSocket URL).
+pub const REALTIME_BASE_URL_ENV: &str = "DONE_WHEN_REALTIME_BASE_URL";
+/// Secondary environment variable overriding the Custd API base URL used for realtime discovery.
+pub const CUSTD_API_URL_ENV: &str = "CUSTD_API_URL";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CARD_BYTES: u64 = 4 << 20;
 /// `email` lets the server read the verified address that alerts are sent to.
@@ -61,6 +65,7 @@ pub struct ClientSession {
     pub host: String,
     token_store: Arc<dyn TokenStore>,
     api_base_url: Option<String>,
+    realtime_base_url: Option<String>,
     owner_token: Option<String>,
     discovery: OnceLock<HostedAppDiscovery>,
     /// One instance per session, because it lets only one caller refresh at a time.
@@ -74,6 +79,7 @@ impl fmt::Debug for ClientSession {
         f.debug_struct("ClientSession")
             .field("host", &self.host)
             .field("api_base_url", &self.api_base_url)
+            .field("realtime_base_url", &self.realtime_base_url)
             .field("has_owner_token", &self.owner_token.is_some())
             .field("has_discovery", &self.discovery.get().is_some())
             .finish()
@@ -90,6 +96,7 @@ impl ClientSession {
             host: normalize_origin(&host.into()),
             token_store,
             api_base_url: None,
+            realtime_base_url: None,
             owner_token: None,
             discovery: OnceLock::new(),
             native: OnceLock::new(),
@@ -108,6 +115,16 @@ impl ClientSession {
     pub fn with_api_base_url(mut self, base_url: impl Into<String>) -> Self {
         let normalized = normalize_origin(&base_url.into());
         self.api_base_url = if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        };
+        self
+    }
+
+    pub fn with_realtime_base_url(mut self, base_url: impl Into<String>) -> Self {
+        let normalized = normalize_origin(&base_url.into());
+        self.realtime_base_url = if normalized.is_empty() {
             None
         } else {
             Some(normalized)
@@ -141,6 +158,43 @@ impl ClientSession {
         }
         let discovery = read_hosted_app_discovery(&self.host)?;
         Ok(self.discovery.get_or_init(|| discovery))
+    }
+
+    /// Resolve the Custd API base URL for realtime WebSocket connections.
+    ///
+    /// Precedence:
+    /// 1. Explicit `with_realtime_base_url(...)` override
+    /// 2. `DONE_WHEN_REALTIME_BASE_URL` env var
+    /// 3. `CUSTD_API_URL` env var
+    /// 4. `apiBaseUrl` from `/.well-known/custd.json` discovery document
+    pub fn realtime_base_url(&self) -> ClientResult<String> {
+        let env_override =
+            resolve_realtime_env_override(self.realtime_base_url.as_deref(), |key| {
+                std::env::var(key).ok()
+            });
+        if let Some(url) = env_override {
+            return Ok(url);
+        }
+        let discovered_api_base = if let Some(api_base) = self.api_base_url.as_deref()
+            && self.host == DEFAULT_HOST
+            && api_base != self.host
+        {
+            read_hosted_app_discovery(api_base)?.api_base_url
+        } else {
+            self.discovery()?.api_base_url.clone()
+        };
+        let normalized = normalize_origin(&discovered_api_base);
+        if normalized.is_empty() {
+            return Err(ClientError::InvalidInput(
+                "discovery document is missing apiBaseUrl".into(),
+            ));
+        }
+        Ok(normalized)
+    }
+
+    /// Derive the Custd realtime WebSocket URL (`ws://` or `wss://.../api/v1/realtime`).
+    pub fn realtime_ws_url(&self) -> ClientResult<String> {
+        derive_realtime_ws_url(&self.realtime_base_url()?)
     }
 
     /// Signs in through the system browser: `announce` gets the address to open. Always asks
@@ -555,6 +609,95 @@ pub fn fetch_card(url: &str) -> ClientResult<Vec<u8>> {
         .map_err(|e| ClientError::Network(format!("GET {url}: {e}")))
 }
 
+fn resolve_realtime_env_override<F>(explicit: Option<&str>, mut lookup_env: F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(url) = explicit {
+        let normalized = normalize_origin(url);
+        if !normalized.is_empty() {
+            return Some(normalized);
+        }
+    }
+    for key in [REALTIME_BASE_URL_ENV, CUSTD_API_URL_ENV] {
+        if let Some(raw) = lookup_env(key) {
+            let normalized = normalize_origin(&raw);
+            if !normalized.is_empty() {
+                return Some(normalized);
+            }
+        }
+    }
+    None
+}
+
 fn normalize_origin(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_owned()
+}
+
+/// Convert a Custd API base URL (e.g. `https://custd.com` or `http://127.0.0.1:8080`) or a
+/// full realtime URL (`ws://.../api/v1/realtime`) into a canonical WebSocket URL.
+pub fn derive_realtime_ws_url(base_url: &str) -> ClientResult<String> {
+    let trimmed = normalize_origin(base_url);
+    if trimmed.is_empty() {
+        return Err(ClientError::InvalidInput(
+            "realtime base URL cannot be empty".into(),
+        ));
+    }
+    let origin = trimmed
+        .strip_suffix(custd_sdk::APP_REALTIME_PATH)
+        .unwrap_or(&trimmed);
+    Ok(custd_sdk::app_realtime_url(origin)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_realtime_ws_url_from_http_https_and_ws_inputs() {
+        assert_eq!(
+            derive_realtime_ws_url("https://custd.com/").unwrap(),
+            "wss://custd.com/api/v1/realtime"
+        );
+        assert_eq!(
+            derive_realtime_ws_url("http://127.0.0.1:8080").unwrap(),
+            "ws://127.0.0.1:8080/api/v1/realtime"
+        );
+        assert_eq!(
+            derive_realtime_ws_url("wss://custd.com/api/v1/realtime").unwrap(),
+            "wss://custd.com/api/v1/realtime"
+        );
+        assert_eq!(
+            derive_realtime_ws_url("ws://127.0.0.1:9000/api/v1/realtime/").unwrap(),
+            "ws://127.0.0.1:9000/api/v1/realtime"
+        );
+        assert!(derive_realtime_ws_url("").is_err());
+    }
+
+    #[test]
+    fn realtime_env_override_precedence_prefers_explicit_then_done_when_then_custd() {
+        assert_eq!(
+            resolve_realtime_env_override(Some("https://explicit.test/"), |_| {
+                Some("https://env.test".into())
+            }),
+            Some("https://explicit.test".into())
+        );
+        assert_eq!(
+            resolve_realtime_env_override(None, |k| match k {
+                REALTIME_BASE_URL_ENV => Some("https://dw-rt.test/".into()),
+                CUSTD_API_URL_ENV => Some("https://custd-api.test/".into()),
+                _ => None,
+            }),
+            Some("https://dw-rt.test".into())
+        );
+        assert_eq!(
+            resolve_realtime_env_override(None, |k| match k {
+                REALTIME_BASE_URL_ENV => Some("   ".into()),
+                CUSTD_API_URL_ENV => Some("https://custd-api.test/".into()),
+                _ => None,
+            }),
+            Some("https://custd-api.test".into())
+        );
+        assert_eq!(resolve_realtime_env_override(None, |_| None), None);
+    }
 }

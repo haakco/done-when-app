@@ -2,6 +2,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
+import type { AppWebSocket } from "@haakco/custd-sdk";
+import {
+  HOSTED_APP_STATUSES,
+  startHostedApp,
+  watchChannel,
+  type AppChannelChangeEvent,
+  type AppChannelWatchMode,
+} from "@haakco/custd-sdk/browser";
 import {
   MeetingHudApiClient,
   clearStoredOwnerToken,
@@ -11,6 +19,7 @@ import {
 import { MeetingSummaryPage } from "../../pages/MeetingSummaryPage";
 import {
   createDesktopBridge,
+  createDesktopWebSocketFactory,
   createTauriFetch,
   isTauriDesktop,
   type ActionsInventory,
@@ -875,5 +884,214 @@ describe("MeetingSummaryPage desktop file export", () => {
     await waitFor(() => {
       expect(revealInFileManager).toHaveBeenCalledWith(savedPath);
     });
+  });
+});
+
+class FakeDesktopWebSocket implements AppWebSocket {
+  static instances: FakeDesktopWebSocket[] = [];
+  readyState = 0;
+  onopen: ((event: unknown) => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onclose: ((event: { code: number }) => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+  readonly sent: string[] = [];
+  closedWith: { code?: number | undefined; reason?: string | undefined } | null = null;
+
+  constructor(readonly url: string) {
+    FakeDesktopWebSocket.instances.push(this);
+  }
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  close(code?: number, reason?: string): void {
+    this.readyState = 3;
+    this.closedWith = { code, reason };
+    this.onclose?.({ code: code ?? 1000 });
+  }
+
+  simulateOpen(): void {
+    this.readyState = 1;
+    this.onopen?.({});
+  }
+
+  simulateMessage(payload: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+
+  simulateDrop(code = 1006): void {
+    this.readyState = 3;
+    this.onerror?.(new Event("error"));
+    this.onclose?.({ code });
+  }
+}
+
+describe("createDesktopWebSocketFactory and desktop realtime push/polling", () => {
+  afterEach(() => {
+    FakeDesktopWebSocket.instances = [];
+    vi.useRealTimers();
+  });
+
+  it("returns null when no WebSocket constructor is available", () => {
+    expect(createDesktopWebSocketFactory(null)).toBeNull();
+  });
+
+  it("connects desktop realtime push via WebSocket and falls back cleanly to polling when socket fails/closes", async () => {
+    const transport: DesktopTransport = {
+      invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd !== "desktop_api_request") {
+          return Promise.reject(new Error(`Unexpected desktop command ${cmd}`));
+        }
+        const req = args?.["request"] as { method: string; path: string };
+        if (req.method === "GET" && req.path === "/.well-known/custd.json") {
+          const res: DesktopApiResponse = {
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              apiBaseUrl: "https://donewhen.example",
+              host: "donewhen.example",
+              siteUuid: "00000000-0000-4000-8000-000000000001",
+              browserKey: "site_pk_desktop",
+              environment: "test",
+              capabilities: ["app_data"],
+            }),
+          };
+          return Promise.resolve(res) as Promise<T>;
+        }
+        if (
+          req.method === "POST" &&
+          req.path === "/api/v1/meeting-runs/run-desk-1/realtime-grant"
+        ) {
+          const res: DesktopApiResponse = {
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              channel: "run.run-desk-1",
+              token: "desk-grant-1",
+              expiresAt: new Date(Date.now() + 60_000).toISOString(),
+              serverTime: new Date().toISOString(),
+            }),
+          };
+          return Promise.resolve(res) as Promise<T>;
+        }
+        return Promise.reject(
+          new Error(`Unexpected desktop API request ${req.method} ${req.path}`),
+        );
+      },
+    };
+
+    const tauriFetch = createTauriFetch(transport);
+    const webSocket = createDesktopWebSocketFactory(FakeDesktopWebSocket);
+    expect(webSocket).not.toBeNull();
+
+    const started = await startHostedApp({
+      discoveryUrl: "/.well-known/custd.json",
+      fetch: tauriFetch,
+      webSocket,
+    });
+    expect(started.status).toBe(HOSTED_APP_STATUSES.ready);
+    if (started.status !== HOSTED_APP_STATUSES.ready) {
+      throw new Error("Expected hosted app to start");
+    }
+    const pushChannel = started.app.pushChannel;
+    expect(pushChannel).toBeDefined();
+    if (!pushChannel) {
+      throw new Error("Expected desktop pushChannel to be initialized");
+    }
+
+    const modes: AppChannelWatchMode[] = [];
+    const changes: AppChannelChangeEvent[] = [];
+    const client = new MeetingHudApiClient({ fetchImpl: tauriFetch });
+
+    const handle = watchChannel({
+      channel: "run.run-desk-1",
+      pushChannel,
+      pollIntervalMs: 50,
+      safetyPollIntervalMs: 60_000,
+      random: () => 0.5,
+      getGrant: async () => {
+        const grant = await client.createRunRealtimeGrant("run-desk-1");
+        return { token: grant.token, expiresAt: grant.expiresAt };
+      },
+      onStateChange: (state) => {
+        modes.push(state.mode);
+      },
+      onChange: (event) => {
+        changes.push(event);
+      },
+    });
+
+    try {
+      await waitFor(() => {
+        expect(FakeDesktopWebSocket.instances).toHaveLength(1);
+      });
+      const ws = FakeDesktopWebSocket.instances[0];
+      if (!ws) throw new Error("Expected desktop WebSocket instance");
+      expect(ws.url).toBe("wss://donewhen.example/api/v1/realtime");
+
+      // Handshake: grant via Tauri fetch -> open -> grant-only hello -> ready -> subscribe -> subscribed -> live
+      ws.simulateOpen();
+      expect(JSON.parse(ws.sent[0] ?? "{}")).toEqual({
+        type: "hello",
+        mode: "app",
+        grant: "desk-grant-1",
+      });
+
+      ws.simulateMessage({ type: "ready" });
+      await waitFor(() => {
+        expect(ws.sent).toHaveLength(2);
+      });
+      const subFrame = JSON.parse(ws.sent[1] ?? "{}") as {
+        type: string;
+        subscription: string;
+        channel: string;
+        grant: string;
+      };
+      expect(subFrame).toMatchObject({
+        type: "subscribe",
+        channel: "run.run-desk-1",
+        grant: "desk-grant-1",
+      });
+
+      ws.simulateMessage({
+        type: "subscribed",
+        subscription: subFrame.subscription,
+        channel: "run.run-desk-1",
+        revision: 1,
+      });
+      expect(handle.getState().mode).toBe("live");
+      expect(modes).toContain("live");
+
+      // Push notification triggers immediate reload with pushed reason
+      ws.simulateMessage({
+        type: "channel.changed",
+        subscription: subFrame.subscription,
+        channel: "run.run-desk-1",
+        revision: 2,
+      });
+      await waitFor(() => {
+        expect(
+          changes.some(
+            (ev) => ev.reason === "pushed" && ev.revision === 2,
+          ),
+        ).toBe(true);
+      });
+
+      // Socket error/close drops cleanly to polling fallback and polls for updates
+      const pollCountBeforeDrop = changes.filter((ev) => ev.reason === "poll").length;
+      ws.simulateDrop(1006);
+      expect(handle.getState().mode).toBe("polling");
+      expect(modes.at(-1)).toBe("polling");
+
+      await waitFor(() => {
+        expect(
+          changes.filter((ev) => ev.reason === "poll").length,
+        ).toBeGreaterThanOrEqual(pollCountBeforeDrop + 2);
+      });
+    } finally {
+      handle.stop();
+      started.app.stop();
+    }
   });
 });
