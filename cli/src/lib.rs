@@ -7,6 +7,7 @@ pub mod error;
 pub mod links;
 pub mod mcp;
 pub mod meeting;
+pub mod meeting_live;
 pub mod meeting_tui;
 pub mod operations;
 pub mod ops;
