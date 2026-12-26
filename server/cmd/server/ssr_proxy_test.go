@@ -336,3 +336,48 @@ func TestSSRProxyServesStaticSPAShellWhenConfiguredAndSSRDown(t *testing.T) {
 		t.Fatalf("static fallback missing X-Robots-Tag=noindex, got %q", rec.Header().Get("X-Robots-Tag"))
 	}
 }
+
+func TestSSRProxyStripsSSRHostNoIndexOnPublicRoutesOnly(t *testing.T) {
+	t.Parallel()
+
+	// Simulates done-when-ssr behind Hosting Varnish returning X-Robots-Tag: noindex
+	// for every page served from the internal SSR hostname.
+	ssrUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("X-Robots-Tag", "noindex")
+		if r.URL.Path == "/missing" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, "<html>not found</html>")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "<html>ok</html>")
+	}))
+	t.Cleanup(ssrUpstream.Close)
+
+	ssrProxy, err := buildSSRProxyHandler(ssrUpstream.URL, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("buildSSRProxyHandler: %v", err)
+	}
+	handler := buildRootHandlerWithSSR(http.NewServeMux(), http.NewServeMux(), ssrProxy, slog.New(slog.NewTextHandler(io.Discard, nil)), noopErrorReporter{})
+
+	for _, tc := range []struct {
+		path       string
+		wantRobots string
+	}{
+		{"/", ""},
+		{"/examples/plan", ""},
+		{"/help/forecasting", ""},
+		{"/mine", "noindex"},
+		{"/meet", "noindex"},
+		{"/meet/share/tok-123", "noindex"},
+		{"/missing", "noindex"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "https://done-when.custd.dev"+tc.path, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if got := rec.Header().Get("X-Robots-Tag"); got != tc.wantRobots {
+			t.Errorf("GET %s X-Robots-Tag = %q, want %q", tc.path, got, tc.wantRobots)
+		}
+	}
+}

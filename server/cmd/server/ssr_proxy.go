@@ -125,6 +125,12 @@ func buildSSRProxyHandlerWithOptions(rawUpstream string, logger *slog.Logger, ra
 			if isSSRFallbackStatus(resp.StatusCode) {
 				return fmt.Errorf("ssr upstream returned status %d", resp.StatusCode)
 			}
+			// done-when-ssr marks responses noindex on its internal hostname (and Varnish
+			// caches that response across hosts); strip noindex on indexable 200 public
+			// routes when served from the canonical done-when server.
+			if resp.StatusCode == http.StatusOK && resp.Request != nil && !isFallbackNoIndexPath(resp.Request.URL.Path) {
+				resp.Header.Del("X-Robots-Tag")
+			}
 			if resp.Body != nil && resp.Request != nil {
 				reqCtx := resp.Request.Context()
 				resp.Body = &abortTrackingReadCloser{
