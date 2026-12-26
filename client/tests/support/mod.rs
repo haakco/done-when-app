@@ -116,6 +116,7 @@ struct ServerState {
     next_create_conflict: bool,
     fail_routes: HashMap<(String, String), (u16, String, String)>,
     required_bearer: Option<String>,
+    last_auth_headers: Vec<(Option<String>, Option<String>)>,
 }
 
 impl ServerState {
@@ -228,6 +229,14 @@ impl MockServer {
             .lock()
             .expect("lock state")
             .get_run_queries
+            .clone()
+    }
+
+    pub fn last_auth_headers(&self) -> Vec<(Option<String>, Option<String>)> {
+        self.state
+            .lock()
+            .expect("lock state")
+            .last_auth_headers
             .clone()
     }
 }
@@ -387,6 +396,14 @@ fn handle_connection(
         writes.fetch_add(1, Ordering::SeqCst);
     }
 
+    {
+        let mut st = state.lock().expect("lock state");
+        st.last_auth_headers.push((
+            req.headers.get("authorization").cloned(),
+            req.headers.get(OWNER_TOKEN_HEADER).cloned(),
+        ));
+    }
+
     if !require_auth(&req) {
         write_err(
             &mut stream,
@@ -514,6 +531,21 @@ fn handle_connection(
                     server_time: st.now(),
                 },
             );
+        }
+        ("GET", ["api", "v1", "meeting-types", id]) => {
+            let st = state.lock().expect("lock state");
+            match st.types.get(*id) {
+                Some(t) if t.deleted_at.is_none() => write_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &MeetingTypeResponse {
+                        meeting_type: t.clone(),
+                        server_time: st.now(),
+                    },
+                ),
+                _ => write_err(&mut stream, 404, "Not Found", "not_found", "not found"),
+            }
         }
         ("PUT", ["api", "v1", "meeting-types", id]) => {
             let Ok(body) = serde_json::from_slice::<SaveMeetingTypeBody>(&req.body) else {

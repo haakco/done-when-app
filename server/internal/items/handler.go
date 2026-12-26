@@ -2,6 +2,7 @@ package items
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -35,6 +36,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/app/items", h.handleListMyItems)
 	mux.HandleFunc("GET /api/v1/app/item", h.handleReadItem)
 	mux.HandleFunc("PATCH /api/v1/app/item", h.handleUpdateSettings)
+	mux.HandleFunc("DELETE /api/v1/app/item", h.handleDeleteItem)
 	mux.HandleFunc("POST /api/v1/app/item/claim", h.handleClaimItem)
 
 	mux.HandleFunc("POST /api/v1/app/item/links/{linkUuid}/rotate", h.handleRotateLink)
@@ -45,6 +47,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/app/item/measurements", h.handleListMeasurements)
 	mux.HandleFunc("POST /api/v1/app/item/measurements", h.handleAddMeasurements)
 	mux.HandleFunc("POST /api/v1/app/item/measurements/csv", h.handleAddMeasurementsCSV)
+	mux.HandleFunc("DELETE /api/v1/app/item/measurements/{observationUuid}", h.handleDeleteMeasurement)
 	mux.HandleFunc("GET /api/v1/app/item/runs", h.handleListRuns)
 	mux.HandleFunc("POST /api/v1/app/item/runs", h.handleCreateRun)
 	mux.HandleFunc("POST /api/v1/app/item/estimates", h.handleCreateEstimate)
@@ -132,7 +135,46 @@ func (h *Handler) verifyAccountToken(r *http.Request, token string) (AccountIden
 	if err != nil {
 		return AccountIdentity{}, newProblem(401, CodeUserRefused, "Sign-in refused", "Your sign-in token was refused.")
 	}
-	return acc, nil
+	return enrichAccountIdentityFromVerifiedJWT(acc, token), nil
+}
+
+// enrichAccountIdentityFromVerifiedJWT extracts verified email claims from a JWT payload
+// (supporting both top-level OIDC claims and Custd Hydra's nested "ext" claim object)
+// ONLY after VerifyAccount has cryptographically verified the token signature and issuer.
+func enrichAccountIdentityFromVerifiedJWT(acc AccountIdentity, verifiedToken string) AccountIdentity {
+	if acc.Email != "" {
+		return acc
+	}
+	parts := strings.Split(verifiedToken, ".")
+	if len(parts) != 3 {
+		return acc
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return acc
+	}
+	var claims struct {
+		Email         string `json:"email"`
+		EmailVerified bool   `json:"email_verified"`
+		Ext           *struct {
+			Email         string `json:"email"`
+			EmailVerified bool   `json:"email_verified"`
+		} `json:"ext"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return acc
+	}
+	email := strings.TrimSpace(claims.Email)
+	verified := claims.EmailVerified
+	if email == "" && claims.Ext != nil {
+		email = strings.TrimSpace(claims.Ext.Email)
+		verified = claims.Ext.EmailVerified
+	}
+	if email != "" {
+		acc.Email = email
+		acc.EmailVerified = verified
+	}
+	return acc
 }
 
 func (h *Handler) requireAccess(w http.ResponseWriter, r *http.Request, requireWrite bool) (AccessContext, bool) {
@@ -209,6 +251,18 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSONResponse(w, http.StatusOK, res)
+}
+
+func (h *Handler) handleDeleteItem(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.requireAccess(w, r, true)
+	if !ok {
+		return
+	}
+	if err := h.svc.DeleteItem(r.Context(), access); err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) handleClaimItem(w http.ResponseWriter, r *http.Request) {

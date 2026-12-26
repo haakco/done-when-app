@@ -26,10 +26,18 @@ import (
 // realForecaster wraps forecast.Run for realistic Postgres integration tests.
 type realForecaster struct{}
 
-func (realForecaster) RunForecast(_ context.Context, in items.ForecastInput) (items.ForecastRunDTO, error) {
+func (realForecaster) RunForecast(ctx context.Context, in items.ForecastInput) (items.ForecastRunDTO, error) {
 	obs := make([]forecast.Observation, 0, len(in.Observations))
 	for _, o := range in.Observations {
 		obs = append(obs, forecast.Observation{ObservedAt: o.ObservedAt, Value: o.Value})
+	}
+	var priorRuns [][]forecast.Observation
+	for _, pr := range in.PriorRuns {
+		runObs := make([]forecast.Observation, 0, len(pr))
+		for _, o := range pr {
+			runObs = append(runObs, forecast.Observation{ObservedAt: o.ObservedAt, Value: o.Value})
+		}
+		priorRuns = append(priorRuns, runObs)
 	}
 	dir := in.CompletionDirection
 	if dir == "" && in.ProjectKind == forecast.KindRunwayForecast {
@@ -43,12 +51,13 @@ func (realForecaster) RunForecast(_ context.Context, in items.ForecastInput) (it
 	if sims <= 0 {
 		sims = 500
 	}
-	res, err := forecast.Run(forecast.ProjectInput{
+	res, err := forecast.RunContext(ctx, forecast.ProjectInput{
 		Kind:           in.ProjectKind,
 		Method:         method,
 		ForecastFrom:   in.ForecastFrom,
 		DeliveryTarget: in.TargetDate,
 		Observations:   obs,
+		PriorRuns:      priorRuns,
 		Target:         forecast.Target{Value: in.TargetValue, Direction: dir},
 		Seed:           in.Seed,
 		Simulations:    sims,
@@ -68,6 +77,10 @@ func (realForecaster) RunForecast(_ context.Context, in items.ForecastInput) (it
 	}
 	var counterRaw json.RawMessage
 	if res.ArrivalHistogram != nil {
+		bins := make([]items.ForecastHistogramBinDTO, 0, len(res.ArrivalHistogram.Bins))
+		for _, b := range res.ArrivalHistogram.Bins {
+			bins = append(bins, items.ForecastHistogramBinDTO{Start: b.Start, End: b.End, Count: b.Count})
+		}
 		counter := items.ForecastCounterDTO{
 			DeadlineProbability: res.ProbabilityOnTime,
 			Rate: items.ForecastRateDTO{
@@ -76,7 +89,13 @@ func (realForecaster) RunForecast(_ context.Context, in items.ForecastInput) (it
 				PerMinute: res.RatePerDay / (24 * 60),
 				PerSecond: res.RatePerDay / (24 * 3600),
 			},
-			PooledRunCount: 1,
+			PooledRunCount: max(1, in.PooledRuns),
+			Detail: items.ForecastDetailDTO{
+				ArrivalHistogram: items.ForecastHistogramDTO{
+					Bins:       bins,
+					NeverCount: res.ArrivalHistogram.NeverCount,
+				},
+			},
 		}
 		if res.CompletionInterval != nil {
 			counter.CompletionInterval = &items.ForecastIntervalDTO{
@@ -826,7 +845,8 @@ func TestF24_EstimateStaleEvaluationAndAlertDispatch(t *testing.T) {
 	}))
 	defer webhookSrv.Close()
 
-	dispatcher := items.NewHTTPAlertDispatcher(webhookSrv.Client(), nil, slog.Default())
+	env.store.AllowInsecureWebhooksForTest(true)
+	dispatcher := items.NewHTTPAlertDispatcherForTest(webhookSrv.Client(), nil, slog.Default())
 	svc := items.NewService(env.store, fakeForecaster{}, fakeModelCalc{}, env.svc.Now)
 	svc.SetAlertDispatcher(dispatcher)
 	h := items.NewHandler(svc, items.HandlerConfig{

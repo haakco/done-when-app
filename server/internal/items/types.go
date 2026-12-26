@@ -99,6 +99,7 @@ const (
 	MaxAlertDeliveriesList   = 100
 	DefaultPageLimit         = 200
 	MaxPageLimit             = 1000
+	MaxMeasurementAbsValue   = 1e12
 )
 
 // UserTokenHeader carries the signed-in user's access token beside a link token.
@@ -162,6 +163,7 @@ type ForecastInput struct {
 	SampleCount         int
 	ForecastFrom        *time.Time
 	Observations        []ObservationInput
+	PriorRuns           [][]ObservationInput
 	PooledRuns          int
 	Now                 time.Time
 }
@@ -284,18 +286,21 @@ type MeasurementRunMetaDTO struct {
 
 // MeasurementProjectDTO mirrors AppMeasurementProject.
 type MeasurementProjectDTO struct {
-	ProjectUUID string                 `json:"projectUuid"`
-	ProjectCode string                 `json:"projectCode"`
-	Kind        string                 `json:"kind"`
-	Status      string                 `json:"status"`
-	Name        string                 `json:"name"`
-	Description string                 `json:"description"`
-	Series      []MeasurementSeriesDTO `json:"series,omitempty"`
-	Target      *MeasurementTargetDTO  `json:"target,omitempty"`
-	Delivery    MeasurementDeliveryDTO `json:"delivery"`
-	Run         MeasurementRunMetaDTO  `json:"run"`
-	CreatedAt   string                 `json:"createdAt"`
-	UpdatedAt   string                 `json:"updatedAt"`
+	ProjectUUID     string                 `json:"projectUuid"`
+	ProjectCode     string                 `json:"projectCode"`
+	Kind            string                 `json:"kind"`
+	Status          string                 `json:"status"`
+	Name            string                 `json:"name"`
+	Description     string                 `json:"description"`
+	StartValue      *float64               `json:"startValue,omitempty"`
+	StartedAt       string                 `json:"startedAt,omitempty"`
+	ProgressPercent *float64               `json:"progressPercent,omitempty"`
+	Series          []MeasurementSeriesDTO `json:"series,omitempty"`
+	Target          *MeasurementTargetDTO  `json:"target,omitempty"`
+	Delivery        MeasurementDeliveryDTO `json:"delivery"`
+	Run             MeasurementRunMetaDTO  `json:"run"`
+	CreatedAt       string                 `json:"createdAt"`
+	UpdatedAt       string                 `json:"updatedAt"`
 }
 
 // ProjectEstimateDTO mirrors AppProjectEstimate.
@@ -343,6 +348,7 @@ type PlanPartDTO struct {
 	ItemUUID      string   `json:"itemUuid"`
 	Required      bool     `json:"required"`
 	Prerequisites []string `json:"prerequisites"`
+	Missing       bool     `json:"missing,omitempty"`
 }
 
 // PlanDTO mirrors AppPlan.
@@ -445,9 +451,12 @@ type ItemMeasurementPageDTO struct {
 
 // CounterProgressDTO mirrors AppItemCounterProgress.
 type CounterProgressDTO struct {
-	Current     *float64 `json:"current,omitempty"`
-	Percent     *float64 `json:"percent,omitempty"`
-	ForecastP50 string   `json:"forecastP50,omitempty"`
+	Start           *float64 `json:"start,omitempty"`
+	Current         *float64 `json:"current,omitempty"`
+	Target          *float64 `json:"target,omitempty"`
+	Percent         *float64 `json:"percent,omitempty"`
+	ProgressPercent *float64 `json:"progressPercent,omitempty"`
+	ForecastP50     string   `json:"forecastP50,omitempty"`
 }
 
 // ModelPreviewDTO mirrors AppModelPreview.
@@ -474,9 +483,10 @@ type ItemReadDTO struct {
 
 // ItemCreatedDTO mirrors AppItemCreated.
 type ItemCreatedDTO struct {
-	Item       ItemReadDTO `json:"item"`
-	OwnerToken string      `json:"ownerToken"`
-	ShareToken string      `json:"shareToken"`
+	Item           ItemReadDTO `json:"item"`
+	OwnerToken     string      `json:"ownerToken"`
+	ShareToken     string      `json:"shareToken"`
+	RelinkRequired []string    `json:"relinkRequired,omitempty"`
 }
 
 // ItemLinkRotatedDTO mirrors AppItemLinkRotated.
@@ -783,11 +793,13 @@ type CreateItemRequest struct {
 
 // CreateMeasurementRequest mirrors AppMeasurementProjectCreate.
 type CreateMeasurementRequest struct {
-	Kind        string                 `json:"kind"`
-	Name        string                 `json:"name"`
-	Description string                 `json:"description,omitempty"`
-	Series      []CreateSeriesRequest  `json:"series"`
-	Target      CreateTargetRequest    `json:"target"`
+	Kind        string                `json:"kind"`
+	Name        string                `json:"name"`
+	Description string                `json:"description,omitempty"`
+	StartValue  *float64              `json:"startValue,omitempty"`
+	StartedAt   string                `json:"startedAt,omitempty"`
+	Series      []CreateSeriesRequest `json:"series"`
+	Target      CreateTargetRequest   `json:"target"`
 }
 
 // CreateSeriesRequest mirrors AppMeasurementSeriesCreate.
@@ -826,13 +838,15 @@ type UpdateSettingsRequest struct {
 
 // UpdateProjectRequest mirrors AppProjectUpdateRequest.
 type UpdateProjectRequest struct {
-	Name               *string `json:"name,omitempty"`
-	Description        *string `json:"description,omitempty"`
-	Status             *string `json:"status,omitempty"`
-	DefinitionOfDone   *string `json:"definitionOfDone,omitempty"`
-	DeliveryTargetDate *string `json:"deliveryTargetDate,omitempty"`
-	ForecastMethod     *string `json:"forecastMethod,omitempty"`
-	RunSimilar         *bool   `json:"runSimilar,omitempty"`
+	Name               *string  `json:"name,omitempty"`
+	Description        *string  `json:"description,omitempty"`
+	Status             *string  `json:"status,omitempty"`
+	DefinitionOfDone   *string  `json:"definitionOfDone,omitempty"`
+	DeliveryTargetDate *string  `json:"deliveryTargetDate,omitempty"`
+	ForecastMethod     *string  `json:"forecastMethod,omitempty"`
+	RunSimilar         *bool    `json:"runSimilar,omitempty"`
+	StartValue         *float64 `json:"startValue,omitempty"`
+	StartedAt          *string  `json:"startedAt,omitempty"`
 }
 
 // MeasurementRowRequest mirrors AppMeasurementRow.
@@ -875,9 +889,11 @@ type MeasurementCSVRequest struct {
 
 // CreateRunRequest mirrors AppRunCreateRequest.
 type CreateRunRequest struct {
-	ProjectCode string `json:"projectCode"`
-	Name        string `json:"name,omitempty"`
-	TargetDate  string `json:"targetDate,omitempty"`
+	ProjectCode string   `json:"projectCode"`
+	Name        string   `json:"name,omitempty"`
+	TargetDate  string   `json:"targetDate,omitempty"`
+	StartValue  *float64 `json:"startValue,omitempty"`
+	StartedAt   string   `json:"startedAt,omitempty"`
 }
 
 // CreateEstimateRequest mirrors AppEstimateCreateRequest.

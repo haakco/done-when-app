@@ -18,15 +18,51 @@ type querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
+// NoteConflictError reports that a note write used a stale revision (<= stored revision)
+// and carries the authoritative current note.
+type NoteConflictError struct {
+	Current   model.RunNote
+	ChangeSeq int64
+}
+
+func (e *NoteConflictError) Error() string {
+	return fmt.Sprintf("note revision conflict: current revision is %d", e.Current.Revision)
+}
+
+func (e *NoteConflictError) Unwrap() error {
+	return model.ErrConflict
+}
+
+// RollCallConflictError reports that a roll-call write used a stale revision (<= stored revision)
+// and carries the authoritative current roll call.
+type RollCallConflictError struct {
+	Current   model.RunRollCall
+	ChangeSeq int64
+}
+
+func (e *RollCallConflictError) Error() string {
+	return fmt.Sprintf("roll call revision conflict: current revision is %d", e.Current.Revision)
+}
+
+func (e *RollCallConflictError) Unwrap() error {
+	return model.ErrConflict
+}
+
 // AppendEvents inserts new timing events atomically with monotonic server-assigned seqs.
 // Existing event IDs on the same run are returned unchanged without duplicating rows.
 func (s *Store) AppendEvents(ctx context.Context, owner model.Owner, runID string, events []service.EventBatchItem, now time.Time) ([]model.TimingEvent, int64, error) {
+	if err := s.prepareLinkOwnerWrite(ctx, owner); err != nil {
+		return nil, 0, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, 0, fmt.Errorf("store: begin append events: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockActiveLinkOwnerForWriteTx(ctx, tx, owner); err != nil {
+		return nil, 0, err
+	}
 	changeSeq, err := lockOpenRun(ctx, tx, owner, runID)
 	if err != nil {
 		return nil, 0, err
@@ -179,19 +215,30 @@ func loadEventByID(ctx context.Context, tx pgx.Tx, id string) (model.TimingEvent
 }
 
 // UpsertNote saves a note only when params.Revision strictly exceeds the stored revision.
+// Stale revisions return *NoteConflictError with the authoritative current note.
 func (s *Store) UpsertNote(ctx context.Context, owner model.Owner, params service.UpsertNoteParams) (model.RunNote, int64, error) {
+	if err := s.prepareLinkOwnerWrite(ctx, owner); err != nil {
+		return model.RunNote{}, 0, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return model.RunNote{}, 0, fmt.Errorf("store: begin upsert note: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockActiveLinkOwnerForWriteTx(ctx, tx, owner); err != nil {
+		return model.RunNote{}, 0, err
+	}
 	changeSeq, err := lockOpenRun(ctx, tx, owner, params.RunID)
 	if err != nil {
 		return model.RunNote{}, 0, err
 	}
 	note, wrote, err := upsertNoteTx(ctx, tx, params)
 	if err != nil {
+		var conflictErr *NoteConflictError
+		if errors.As(err, &conflictErr) {
+			conflictErr.ChangeSeq = changeSeq
+		}
 		return model.RunNote{}, 0, err
 	}
 	if wrote {
@@ -222,7 +269,7 @@ func upsertNoteTx(ctx context.Context, tx pgx.Tx, params service.UpsertNoteParam
 		return model.RunNote{}, false, fmt.Errorf("store: lock note: %w", err)
 	}
 	if params.Revision <= existing.Revision {
-		return existing, false, nil
+		return existing, false, &NoteConflictError{Current: existing}
 	}
 	var updated model.RunNote
 	err = tx.QueryRow(ctx, `
@@ -254,6 +301,19 @@ func insertNoteTx(ctx context.Context, tx pgx.Tx, params service.UpsertNoteParam
 		RETURNING id, run_id, path, kind, body, revision, created_at, updated_at`,
 		params.ID, params.RunID, params.Path, params.Kind, params.Body, params.Revision, params.Now, params.Now,
 	).Scan(&note.ID, &note.RunID, &note.Path, &note.Kind, &note.Body, &note.Revision, &note.CreatedAt, &note.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		var existing model.RunNote
+		loadErr := tx.QueryRow(ctx, `
+			SELECT id, run_id, path, kind, body, revision, created_at, updated_at
+			FROM meeting_run_notes
+			WHERE run_id = $1 AND id = $2`,
+			params.RunID, params.ID,
+		).Scan(&existing.ID, &existing.RunID, &existing.Path, &existing.Kind, &existing.Body, &existing.Revision, &existing.CreatedAt, &existing.UpdatedAt)
+		if loadErr != nil {
+			return model.RunNote{}, false, fmt.Errorf("store: reload conflicting note: %w", loadErr)
+		}
+		return existing, false, &NoteConflictError{Current: existing}
+	}
 	if err != nil {
 		return model.RunNote{}, false, fmt.Errorf("store: insert note: %w", err)
 	}
@@ -261,19 +321,30 @@ func insertNoteTx(ctx context.Context, tx pgx.Tx, params service.UpsertNoteParam
 }
 
 // UpsertRollCall saves roll call data only when params.Revision strictly exceeds the stored revision.
+// Stale revisions return *RollCallConflictError with the authoritative current roll call.
 func (s *Store) UpsertRollCall(ctx context.Context, owner model.Owner, params service.UpsertRollCallParams) (model.RunRollCall, int64, error) {
+	if err := s.prepareLinkOwnerWrite(ctx, owner); err != nil {
+		return model.RunRollCall{}, 0, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return model.RunRollCall{}, 0, fmt.Errorf("store: begin upsert roll call: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockActiveLinkOwnerForWriteTx(ctx, tx, owner); err != nil {
+		return model.RunRollCall{}, 0, err
+	}
 	changeSeq, err := lockOpenRun(ctx, tx, owner, params.RunID)
 	if err != nil {
 		return model.RunRollCall{}, 0, err
 	}
 	rc, wrote, err := upsertRollCallTx(ctx, tx, params)
 	if err != nil {
+		var conflictErr *RollCallConflictError
+		if errors.As(err, &conflictErr) {
+			conflictErr.ChangeSeq = changeSeq
+		}
 		return model.RunRollCall{}, 0, err
 	}
 	if wrote {
@@ -294,7 +365,7 @@ func upsertRollCallTx(ctx context.Context, tx pgx.Tx, params service.UpsertRollC
 		return model.RunRollCall{}, false, err
 	}
 	if found && params.Revision <= existing.Revision {
-		return existing, false, nil
+		return existing, false, &RollCallConflictError{Current: existing}
 	}
 	raw, err := json.Marshal(params.Data)
 	if err != nil {
@@ -342,12 +413,18 @@ func loadRollCallForUpdate(ctx context.Context, tx pgx.Tx, runID string) (model.
 
 // UpdateRatings upserts scores (1..10) and deletes entries where Score is nil atomically.
 func (s *Store) UpdateRatings(ctx context.Context, owner model.Owner, runID string, updates []model.RatingUpdate, now time.Time) ([]model.RunRating, int64, error) {
+	if err := s.prepareLinkOwnerWrite(ctx, owner); err != nil {
+		return nil, 0, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, 0, fmt.Errorf("store: begin update ratings: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockActiveLinkOwnerForWriteTx(ctx, tx, owner); err != nil {
+		return nil, 0, err
+	}
 	if _, err := lockOpenRun(ctx, tx, owner, runID); err != nil {
 		return nil, 0, err
 	}

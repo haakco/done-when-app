@@ -227,12 +227,57 @@ impl LocalStore {
     }
 
     /// Open (or create) the isolated local SQLite database for `(host, owner_key)`.
+    /// On first open of a new scoped path, migrates a legacy `<data_dir>/meetings.db`
+    /// (and its `-wal`/`-shm` sidecars) if present, preserving `0600` permissions.
     pub fn open_scoped(
         data_dir: impl AsRef<Path>,
         host: &str,
         owner_key: &str,
     ) -> ClientResult<Self> {
-        Self::open(Self::scoped_db_path(data_dir, host, owner_key))
+        let data_dir = data_dir.as_ref();
+        let target_path = Self::scoped_db_path(data_dir, host, owner_key);
+        let legacy_path = data_dir.join("meetings.db");
+        Self::migrate_legacy_db(&legacy_path, &target_path)?;
+        Self::open(target_path)
+    }
+
+    /// Migrates a legacy SQLite database file (and optional `-wal` / `-shm` sidecars) to
+    /// `target_path` if `legacy_path` exists and `target_path` does not yet exist.
+    pub fn migrate_legacy_db(legacy_path: &Path, target_path: &Path) -> ClientResult<bool> {
+        if legacy_path == target_path || target_path.exists() || !legacy_path.is_file() {
+            return Ok(false);
+        }
+        if let Some(parent) = target_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_private_dir(parent)?;
+        }
+        move_file_preserving_data(legacy_path, target_path)?;
+        for suffix in ["-wal", "-shm"] {
+            let legacy_sidecar = sidecar_path(legacy_path, suffix);
+            if legacy_sidecar.is_file() {
+                let target_sidecar = sidecar_path(target_path, suffix);
+                move_file_preserving_data(&legacy_sidecar, &target_sidecar)?;
+            }
+        }
+        tighten_db_permissions(target_path)?;
+        Ok(true)
+    }
+
+    /// Removes a local SQLite database file and its `-wal`/`-shm` sidecars if present.
+    pub fn remove_db_files(path: &Path) -> ClientResult<()> {
+        for candidate in [
+            path.to_path_buf(),
+            sidecar_path(path, "-wal"),
+            sidecar_path(path, "-shm"),
+        ] {
+            if let Err(err) = fs::remove_file(&candidate)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
+        }
+        Ok(())
     }
 
     /// Open (or create) the local SQLite database at `path` with WAL mode enabled.
@@ -368,6 +413,15 @@ impl LocalStore {
 
     pub fn upsert_meeting_type(&self, mt: &MeetingType) -> ClientResult<()> {
         upsert_meeting_type_conn(&self.conn, mt)
+    }
+
+    /// Upsert a server meeting type only if no pending/parked local outbox mutation exists for it.
+    pub fn upsert_meeting_type_if_clean(&self, mt: &MeetingType) -> ClientResult<bool> {
+        if self.has_unsent_meeting_type_op(&mt.id)? {
+            return Ok(false);
+        }
+        upsert_meeting_type_conn(&self.conn, mt)?;
+        Ok(true)
     }
 
     pub fn mark_meeting_type_deleted(&self, id: &str, now: DateTime<Utc>) -> ClientResult<()> {
@@ -609,6 +663,15 @@ impl LocalStore {
         Ok(usize::try_from(count.max(0)).unwrap_or(0))
     }
 
+    pub fn unsent_outbox_count(&self) -> ClientResult<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM outbox_ops WHERE status IN ('pending', 'parked')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count.max(0)).unwrap_or(0))
+    }
+
     pub fn has_pending_op(&self, run_id: &str, kind: OutboxOpKind) -> ClientResult<bool> {
         let exists: Option<i64> = self
             .conn
@@ -619,6 +682,104 @@ impl LocalStore {
             )
             .optional()?;
         Ok(exists.is_some())
+    }
+
+    /// Returns true if any `pending` or `parked` outbox entry matches `(run_id, kind)`.
+    pub fn has_unsent_op(&self, run_id: &str, kind: OutboxOpKind) -> ClientResult<bool> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM outbox_ops
+                 WHERE run_id = ?1 AND op_kind = ?2 AND status IN ('pending', 'parked')
+                 LIMIT 1",
+                params![run_id, kind.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    /// Returns true if any `pending` or `parked` outbox entry after `after_seq` matches `(run_id, kind)`.
+    pub fn has_unsent_op_after(
+        &self,
+        run_id: &str,
+        kind: OutboxOpKind,
+        after_seq: i64,
+    ) -> ClientResult<bool> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM outbox_ops
+                 WHERE run_id = ?1 AND op_kind = ?2 AND seq > ?3 AND status IN ('pending', 'parked')
+                 LIMIT 1",
+                params![run_id, kind.as_str(), after_seq],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    /// Returns true if any `pending` or `parked` `UpsertNote` targets `(run_id, note_id)`.
+    pub fn has_unsent_note_op(
+        &self,
+        run_id: &str,
+        note_id: &str,
+        after_seq: Option<i64>,
+    ) -> ClientResult<bool> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, payload_json FROM outbox_ops
+             WHERE run_id = ?1 AND op_kind = 'upsert_note' AND status IN ('pending', 'parked')",
+        )?;
+        let rows = stmt.query_map(params![run_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (seq, payload) = row?;
+            if let Some(min_seq) = after_seq
+                && seq <= min_seq
+            {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload)
+                && val.get("note_id").and_then(|v| v.as_str()) == Some(note_id)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns true if any `pending` or `parked` meeting-type save/delete targets `type_id`.
+    pub fn has_unsent_meeting_type_op(&self, type_id: &str) -> ClientResult<bool> {
+        self.has_unsent_meeting_type_op_after(type_id, None)
+    }
+
+    /// Returns true if any `pending` or `parked` meeting-type save/delete (optionally after `after_seq`) targets `type_id`.
+    pub fn has_unsent_meeting_type_op_after(
+        &self,
+        type_id: &str,
+        after_seq: Option<i64>,
+    ) -> ClientResult<bool> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, payload_json FROM outbox_ops
+             WHERE op_kind IN ('save_meeting_type', 'delete_meeting_type')
+               AND status IN ('pending', 'parked')",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (seq, payload) = row?;
+            if let Some(min_seq) = after_seq
+                && seq <= min_seq
+            {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload)
+                && val.get("id").and_then(|v| v.as_str()) == Some(type_id)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn list_outbox_ops(&self) -> ClientResult<Vec<OutboxOp>> {
@@ -1090,15 +1251,29 @@ fn ensure_private_file(_path: &Path) -> ClientResult<()> {
     Ok(())
 }
 
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    PathBuf::from(sidecar)
+}
+
+fn move_file_preserving_data(src: &Path, dst: &Path) -> ClientResult<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dst)?;
+            fs::remove_file(src)?;
+            Ok(())
+        }
+    }
+}
+
 #[cfg(unix)]
 fn tighten_db_permissions(path: &Path) -> ClientResult<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    let base = path.as_os_str();
     for suffix in ["-wal", "-shm"] {
-        let mut sidecar = base.to_os_string();
-        sidecar.push(suffix);
-        let sidecar_path = PathBuf::from(sidecar);
+        let sidecar_path = sidecar_path(path, suffix);
         if let Err(err) = fs::set_permissions(&sidecar_path, fs::Permissions::from_mode(0o600))
             && err.kind() != std::io::ErrorKind::NotFound
         {

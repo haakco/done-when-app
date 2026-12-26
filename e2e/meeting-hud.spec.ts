@@ -1202,8 +1202,10 @@ test.describe("Meeting HUD Milestones W1a–W6 (real SSR server)", () => {
       await page.reload();
       await expect(page.locator("textarea.hud-notes-textarea")).toHaveValue("Offline note survived");
 
-      // W5: Finish run -> Summary page
+      // W5: Finish run -> Confirm finish -> Summary page (F66)
       await page.getByRole("button", { name: /Done — export meeting summary/ }).click();
+      await expect(page.getByRole("alertdialog", { name: "Confirm finish meeting" })).toBeVisible();
+      await page.getByRole("button", { name: "Confirm finish" }).click();
       await expect(page).toHaveURL(new RegExp(`/meet/summary/${runId}$`));
       await expect(page.getByRole("heading", { level: 1, name: /Finished/ })).toBeVisible();
 
@@ -1257,6 +1259,7 @@ test.describe("Meeting HUD Milestones W1a–W6 (real SSR server)", () => {
       await expect(viewerPage.locator(".hud-sync-status")).toHaveAttribute("data-sync-status", "polling");
       await expect(viewerPage.locator(".hud-sync-status")).toHaveText("Checking every few seconds");
 
+      await expect(viewerPage.getByRole("button", { name: "Delete run" })).toHaveCount(0);
       await expect(viewerPage.getByRole("button", { name: "Cancel" })).toHaveCount(0);
       await expect(viewerPage.getByRole("button", { name: /Done/ })).toHaveCount(0);
       await expect(viewerPage.getByRole("button", { name: "Roll call" })).toHaveCount(0);

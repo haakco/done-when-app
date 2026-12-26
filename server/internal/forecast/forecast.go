@@ -3,6 +3,7 @@
 package forecast
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -70,14 +71,24 @@ const (
 	PosteriorLinePoints = 25
 	// MaxHorizonDays bounds forward arrival search (10 years).
 	MaxHorizonDays = 3650
+	// MaxAbsValue bounds numeric observations and targets to prevent floating-point overflow.
+	MaxAbsValue = 1e12
 
 	daysPerWeek            = 7
+	secondsPerDay          = 86400
 	weakPriorPrecision     = 1e-6
 	weakNoisePrior         = 1e-3
 	seasonalPriorPrecision = 0.01
 	minRegressionScale     = 1e-12
 	neverFractionWarning   = 0.05
 	hoursPerDay            = 24.0
+	ctxCheckInterval       = 64
+)
+
+// Observation date bounds accepted by the forecaster.
+var (
+	MinObservationTime = time.Date(1970, time.January, 1, 0, 0, 0, 0, time.UTC)
+	MaxObservationTime = time.Date(2100, time.January, 1, 23, 59, 59, 999999999, time.UTC)
 )
 
 // Typed errors returned by Run.
@@ -87,6 +98,8 @@ var (
 	ErrInvalidDirection   = errors.New("forecast: invalid target direction")
 	ErrInvalidSimulations = errors.New("forecast: simulations must be between 1 and 10000")
 	ErrNonFiniteValue     = errors.New("forecast: values must be finite numbers")
+	ErrValueOutOfRange    = errors.New("forecast: values must be within [-1e12, 1e12]")
+	ErrInvalidDateRange   = errors.New("forecast: dates must be between 1970-01-01 and 2100-01-01")
 )
 
 var validMethods = map[string]bool{
@@ -113,14 +126,15 @@ type Target struct {
 
 // ProjectInput is the typed input to Run.
 type ProjectInput struct {
-	Kind           string        `json:"kind"`
-	Method         string        `json:"method"`
-	ForecastFrom   *time.Time    `json:"forecastFrom,omitempty"`
-	DeliveryTarget *time.Time    `json:"deliveryTarget,omitempty"`
-	Observations   []Observation `json:"observations"`
-	Target         Target        `json:"target"`
-	Seed           int64         `json:"seed"`
-	Simulations    int           `json:"simulations"`
+	Kind           string          `json:"kind"`
+	Method         string          `json:"method"`
+	ForecastFrom   *time.Time      `json:"forecastFrom,omitempty"`
+	DeliveryTarget *time.Time      `json:"deliveryTarget,omitempty"`
+	Observations   []Observation   `json:"observations"`
+	PriorRuns      [][]Observation `json:"priorRuns,omitempty"`
+	Target         Target          `json:"target"`
+	Seed           int64           `json:"seed"`
+	Simulations    int             `json:"simulations"`
 }
 
 // Warning carries a canonical warning code and human-readable message.
@@ -208,6 +222,7 @@ type normalizedInput struct {
 	forecastFrom   *time.Time
 	deliveryTarget *time.Time
 	observations   []Observation
+	priorRuns      [][]Observation
 	truncated      bool
 	targetValue    float64
 	seed           int64
@@ -216,12 +231,20 @@ type normalizedInput struct {
 
 // Run computes a deterministic seeded forecast for a project's observations.
 func Run(input ProjectInput) (RunResult, error) {
+	return RunContext(context.Background(), input)
+}
+
+// RunContext computes a deterministic seeded forecast, stopping promptly if ctx is canceled.
+func RunContext(ctx context.Context, input ProjectInput) (RunResult, error) {
+	if err := ctx.Err(); err != nil {
+		return RunResult{}, err
+	}
 	norm, err := normalizeInput(input)
 	if err != nil {
 		return RunResult{}, err
 	}
 	result := baseResult(norm)
-	if len(norm.observations) < MinObservations {
+	if !hasEnoughObservations(norm) {
 		result.Status = StatusInsufficientData
 		result.Warnings = sparseWarnings()
 		return result, nil
@@ -230,7 +253,7 @@ func Run(input ProjectInput) (RunResult, error) {
 	if result.RemainingWork == 0 {
 		return completedResult(result, norm, anchor), nil
 	}
-	draws, ratePerDay, lines, err := runSimulation(norm, anchor)
+	draws, ratePerDay, lines, err := runSimulation(ctx, norm, anchor)
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -238,6 +261,20 @@ func Run(input ProjectInput) (RunResult, error) {
 	result.PosteriorLines = lines
 	summariseDraws(&result, anchor.ObservedAt, draws, norm.deliveryTarget)
 	return result, nil
+}
+
+func hasEnoughObservations(norm normalizedInput) bool {
+	if len(norm.observations) == 0 {
+		return false
+	}
+	if len(norm.priorRuns) == 0 {
+		return len(norm.observations) >= MinObservations
+	}
+	total := len(norm.observations)
+	for _, pr := range norm.priorRuns {
+		total += len(pr)
+	}
+	return total >= MinObservations
 }
 
 func normalizeInput(input ProjectInput) (normalizedInput, error) {
@@ -262,7 +299,17 @@ func normalizeInput(input ProjectInput) (normalizedInput, error) {
 	if isInvalidFloat(input.Target.Value) {
 		return normalizedInput{}, fmt.Errorf("%w: target value", ErrNonFiniteValue)
 	}
+	if math.Abs(input.Target.Value) > MaxAbsValue {
+		return normalizedInput{}, fmt.Errorf("%w: target value", ErrValueOutOfRange)
+	}
+	if input.ForecastFrom != nil && !isValidObservationTime(*input.ForecastFrom) {
+		return normalizedInput{}, fmt.Errorf("%w: forecastFrom", ErrInvalidDateRange)
+	}
 	obs, truncated, err := filterAndSortObservations(input.Observations, input.ForecastFrom)
+	if err != nil {
+		return normalizedInput{}, err
+	}
+	priorRuns, err := normalizePriorRuns(input.PriorRuns)
 	if err != nil {
 		return normalizedInput{}, err
 	}
@@ -277,6 +324,7 @@ func normalizeInput(input ProjectInput) (normalizedInput, error) {
 		forecastFrom:   input.ForecastFrom,
 		deliveryTarget: input.DeliveryTarget,
 		observations:   obs,
+		priorRuns:      priorRuns,
 		truncated:      truncated,
 		targetValue:    input.Target.Value,
 		seed:           input.Seed,
@@ -319,6 +367,12 @@ func filterAndSortObservations(raw []Observation, from *time.Time) ([]Observatio
 		if isInvalidFloat(point.Value) {
 			return nil, false, fmt.Errorf("%w: observation value", ErrNonFiniteValue)
 		}
+		if math.Abs(point.Value) > MaxAbsValue {
+			return nil, false, fmt.Errorf("%w: observation value", ErrValueOutOfRange)
+		}
+		if !isValidObservationTime(point.ObservedAt) {
+			return nil, false, fmt.Errorf("%w: observation time %s", ErrInvalidDateRange, point.ObservedAt.UTC().Format(time.RFC3339))
+		}
 		if from != nil && point.ObservedAt.Before(*from) {
 			continue
 		}
@@ -333,6 +387,28 @@ func filterAndSortObservations(raw []Observation, from *time.Time) ([]Observatio
 		truncated = true
 	}
 	return obs, truncated, nil
+}
+
+func normalizePriorRuns(rawRuns [][]Observation) ([][]Observation, error) {
+	if len(rawRuns) == 0 {
+		return nil, nil
+	}
+	out := make([][]Observation, 0, len(rawRuns))
+	for _, raw := range rawRuns {
+		obs, _, err := filterAndSortObservations(raw, nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(obs) >= 2 {
+			out = append(out, obs)
+		}
+	}
+	return out, nil
+}
+
+func isValidObservationTime(t time.Time) bool {
+	u := t.UTC()
+	return !u.Before(MinObservationTime) && !u.After(MaxObservationTime)
 }
 
 func baseResult(norm normalizedInput) RunResult {
@@ -381,17 +457,17 @@ func completedResult(result RunResult, norm normalizedInput, anchor Observation)
 	return result
 }
 
-func runSimulation(norm normalizedInput, anchor Observation) ([]float64, float64, []PosteriorLine, error) {
+func runSimulation(ctx context.Context, norm normalizedInput, anchor Observation) ([]float64, float64, []PosteriorLine, error) {
 	rng := newSeededRNG(norm.seed)
 	if norm.method == MethodBayesianLinear || norm.method == MethodSeasonal7Day {
-		return simulateRegression(norm, anchor, rng)
+		return simulateRegression(ctx, norm, anchor, rng)
 	}
-	return simulateRateDraws(norm, anchor, rng)
+	return simulateRateDraws(ctx, norm, anchor, rng)
 }
 
-func simulateRegression(norm normalizedInput, anchor Observation, rng *rand.Rand) ([]float64, float64, []PosteriorLine, error) {
+func simulateRegression(ctx context.Context, norm normalizedInput, anchor Observation, rng *rand.Rand) ([]float64, float64, []PosteriorLine, error) {
 	model := newCounterModel(norm.method)
-	features, values := buildRegressionRows(model, norm.observations)
+	features, values := buildRegressionRows(model, norm.observations, norm.priorRuns)
 	posterior, err := fitModelPosterior(model, features, values)
 	if err != nil {
 		return nil, 0, nil, err
@@ -400,7 +476,10 @@ func simulateRegression(norm normalizedInput, anchor Observation, rng *rand.Rand
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	draws, kept := sampleRegressionArrivals(model, posterior, factor, anchor, norm, rng)
+	draws, kept, err := sampleRegressionArrivals(ctx, model, posterior, factor, anchor, norm, rng)
+	if err != nil {
+		return nil, 0, nil, err
+	}
 	ratePerDay := model.meanRatePerDay(posterior.mean)
 	sorted := append([]float64(nil), draws...)
 	sort.Float64s(sorted)
@@ -409,17 +488,23 @@ func simulateRegression(norm normalizedInput, anchor Observation, rng *rand.Rand
 }
 
 func sampleRegressionArrivals(
+	ctx context.Context,
 	model counterModel,
 	posterior regressionPosterior,
 	factor [][]float64,
 	anchor Observation,
 	norm normalizedInput,
 	rng *rand.Rand,
-) ([]float64, [][]float64) {
+) ([]float64, [][]float64, error) {
 	rising := norm.direction == DirectionIncrease
 	draws := make([]float64, norm.simulations)
 	kept := make([][]float64, 0, min(PosteriorLineLimit, norm.simulations))
 	for i := range norm.simulations {
+		if i%ctxCheckInterval == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+		}
 		coeffs := drawPosteriorCoefficients(posterior, factor, rng)
 		days, ok := model.arrivalDays(coeffs, anchor, norm.targetValue, rising)
 		if !ok {
@@ -430,11 +515,14 @@ func sampleRegressionArrivals(
 			kept = append(kept, coeffs)
 		}
 	}
-	return draws, kept
+	return draws, kept, nil
 }
 
-func simulateRateDraws(norm normalizedInput, anchor Observation, rng *rand.Rand) ([]float64, float64, []PosteriorLine, error) {
+func simulateRateDraws(ctx context.Context, norm normalizedInput, anchor Observation, rng *rand.Rand) ([]float64, float64, []PosteriorLine, error) {
 	rates := intervalRates(norm.observations)
+	for _, pr := range norm.priorRuns {
+		rates = append(rates, intervalRates(pr)...)
+	}
 	if len(rates) == 0 {
 		draws := infiniteDraws(norm.simulations)
 		return draws, 0, nil, nil
@@ -445,6 +533,11 @@ func simulateRateDraws(norm normalizedInput, anchor Observation, rng *rand.Rand)
 	draws := make([]float64, norm.simulations)
 	sampledRates := make([]float64, 0, min(PosteriorLineLimit, norm.simulations))
 	for i := range norm.simulations {
+		if i%ctxCheckInterval == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, nil, err
+			}
+		}
 		rate := sampleRate(norm.method, rates, meanRate, rng)
 		draws[i] = arrivalFromRate(remaining, rate, rising)
 		if i < PosteriorLineLimit {
@@ -733,34 +826,93 @@ func linearFeatures(origin, at time.Time) []float64 {
 func weekdayFeatures(origin, at time.Time) []float64 {
 	features := make([]float64, 1+daysPerWeek)
 	features[0] = 1
-	walkUTCDays(origin, at, func(day time.Weekday, span float64) bool {
-		features[1+int(day)] += span
-		return true
-	})
+	spans := weekdayDurations(origin, at)
+	for d := range daysPerWeek {
+		features[1+d] = spans[d]
+	}
 	return features
 }
 
-func walkUTCDays(from, to time.Time, visit func(time.Weekday, float64) bool) {
-	cursor := from.UTC()
-	for cursor.Before(to) {
-		next := time.Date(cursor.Year(), cursor.Month(), cursor.Day()+1, 0, 0, 0, 0, time.UTC)
-		if next.After(to) {
-			next = to.UTC()
-		}
-		if !visit(cursor.Weekday(), next.Sub(cursor).Hours()/hoursPerDay) {
-			return
-		}
-		cursor = next
+// weekdayDurations computes exact fractional UTC days spent in each weekday over [from, to) in O(1).
+func weekdayDurations(from, to time.Time) [daysPerWeek]float64 {
+	var spans [daysPerWeek]float64
+	fromUTC := from.UTC()
+	toUTC := to.UTC()
+	if !fromUTC.Before(toUTC) {
+		return spans
 	}
+	fromMid := time.Date(fromUTC.Year(), fromUTC.Month(), fromUTC.Day(), 0, 0, 0, 0, time.UTC)
+	toMid := time.Date(toUTC.Year(), toUTC.Month(), toUTC.Day(), 0, 0, 0, 0, time.UTC)
+	if fromMid.Equal(toMid) {
+		spans[fromUTC.Weekday()] = toUTC.Sub(fromUTC).Hours() / hoursPerDay
+		return spans
+	}
+	nextMid := fromMid.AddDate(0, 0, 1)
+	spans[fromUTC.Weekday()] += nextMid.Sub(fromUTC).Hours() / hoursPerDay
+	fullDays := (toMid.Unix() - nextMid.Unix()) / secondsPerDay
+	if fullDays > 0 {
+		fullWeeks := fullDays / daysPerWeek
+		remDays := int(fullDays % daysPerWeek)
+		if fullWeeks > 0 {
+			fw := float64(fullWeeks)
+			for d := range daysPerWeek {
+				spans[d] += fw
+			}
+		}
+		startWD := int(nextMid.Weekday())
+		for i := range remDays {
+			spans[(startWD+i)%daysPerWeek] += 1.0
+		}
+	}
+	spans[toUTC.Weekday()] += toUTC.Sub(toMid).Hours() / hoursPerDay
+	return spans
 }
 
-func buildRegressionRows(model counterModel, obs []Observation) ([][]float64, []float64) {
+func buildRegressionRows(model counterModel, obs []Observation, priorRuns [][]Observation) ([][]float64, []float64) {
+	total := len(obs)
+	for _, pr := range priorRuns {
+		total += len(pr)
+	}
 	origin := obs[0]
-	features := make([][]float64, len(obs))
-	values := make([]float64, len(obs))
-	for i, pt := range obs {
-		features[i] = model.features(origin.ObservedAt, pt.ObservedAt)
-		values[i] = pt.Value - origin.Value
+	features := make([][]float64, 0, total)
+	values := make([]float64, 0, total)
+	for _, pt := range obs {
+		features = append(features, model.features(origin.ObservedAt, pt.ObservedAt))
+		values = append(values, pt.Value-origin.Value)
+	}
+	// Prior runs are centered within each run (intercept column = 0) so each run has
+	// its own implicit intercept and idle gaps between runs never distort the rate.
+	for _, pr := range priorRuns {
+		if len(pr) < 2 {
+			continue
+		}
+		prFeats := make([][]float64, len(pr))
+		prVals := make([]float64, len(pr))
+		meanF := make([]float64, model.width)
+		meanY := 0.0
+		for i, pt := range pr {
+			f := model.features(pr[0].ObservedAt, pt.ObservedAt)
+			y := pt.Value - pr[0].Value
+			prFeats[i] = f
+			prVals[i] = y
+			meanY += y
+			for c := 1; c < model.width; c++ {
+				meanF[c] += f[c]
+			}
+		}
+		invN := 1.0 / float64(len(pr))
+		meanY *= invN
+		for c := 1; c < model.width; c++ {
+			meanF[c] *= invN
+		}
+		for i := range pr {
+			row := make([]float64, model.width)
+			for c := 1; c < model.width; c++ {
+				row[c] = prFeats[i][c] - meanF[c]
+			}
+			features = append(features, row)
+			values = append(values, prVals[i]-meanY)
+		}
 	}
 	return features, values
 }
@@ -839,20 +991,119 @@ func (m counterModel) arrivalDays(coeffs []float64, anchor Observation, target f
 	if !m.canMoveToward(coeffs, rising) {
 		return 0, false
 	}
-	value, elapsed, reached := anchor.Value, 0.0, false
-	horizon := anchor.ObservedAt.AddDate(0, 0, MaxHorizonDays)
-	walkUTCDays(anchor.ObservedAt, horizon, func(day time.Weekday, span float64) bool {
-		rate := coeffs[m.rateIndex(day)]
-		next := value + rate*span
-		if rate != 0 && (value-target)*(next-target) <= 0 {
-			elapsed += (target - value) / rate
-			reached = true
-			return false
+	if m.method == MethodBayesianLinear {
+		rate := coeffs[1]
+		if (rising && rate <= 0) || (!rising && rate >= 0) {
+			return 0, false
 		}
-		value, elapsed = next, elapsed+span
-		return true
-	})
-	return elapsed, reached
+		days := (target - anchor.Value) / rate
+		if days < 0 || days > MaxHorizonDays {
+			return 0, false
+		}
+		return days, true
+	}
+	return m.seasonalArrivalDays(coeffs, anchor, target, rising)
+}
+
+func (m counterModel) seasonalArrivalDays(coeffs []float64, anchor Observation, target float64, rising bool) (float64, bool) {
+	cursor := anchor.ObservedAt.UTC()
+	horizon := cursor.AddDate(0, 0, MaxHorizonDays)
+	value := anchor.Value
+	elapsed := 0.0
+
+	// Advance partial first day to UTC midnight.
+	nextMid := time.Date(cursor.Year(), cursor.Month(), cursor.Day()+1, 0, 0, 0, 0, time.UTC)
+	if nextMid.After(horizon) {
+		nextMid = horizon
+	}
+	firstSpan := nextMid.Sub(cursor).Hours() / hoursPerDay
+	if firstSpan > 0 {
+		rate := coeffs[m.rateIndex(cursor.Weekday())]
+		nextVal := value + rate*firstSpan
+		if rate != 0 && (value-target)*(nextVal-target) <= 0 {
+			return elapsed + (target-value)/rate, true
+		}
+		value = nextVal
+		elapsed += firstSpan
+		cursor = nextMid
+	}
+	if !cursor.Before(horizon) {
+		return 0, false
+	}
+
+	// Compute one full 7-day cycle's net delta and maximum intra-week progress toward target.
+	startWD := int(cursor.Weekday())
+	weekDelta := 0.0
+	cum := 0.0
+	maxExcursion := 0.0
+	for i := range daysPerWeek {
+		r := coeffs[m.rateIndex(time.Weekday((startWD+i)%daysPerWeek))]
+		weekDelta += r
+		cum += r
+		progress := cum
+		if !rising {
+			progress = -cum
+		}
+		if progress > maxExcursion {
+			maxExcursion = progress
+		}
+	}
+
+	weekProgress := weekDelta
+	if !rising {
+		weekProgress = -weekDelta
+	}
+	remaining := target - value
+	if !rising {
+		remaining = value - target
+	}
+
+	if weekProgress <= 0 {
+		// Without net weekly progress, it can only cross within the very next week via intra-week swing.
+		if maxExcursion < remaining {
+			return 0, false
+		}
+		return m.walkDaysToTarget(coeffs, cursor, horizon, value, elapsed, target, daysPerWeek)
+	}
+
+	// Jump full weeks in O(1) while staying strictly before any possible crossing.
+	if remaining > maxExcursion {
+		jumpWeeks := int(math.Floor((remaining - maxExcursion) / weekProgress))
+		if jumpWeeks > 0 {
+			jumpDays := float64(jumpWeeks * daysPerWeek)
+			if elapsed+jumpDays > MaxHorizonDays {
+				return 0, false
+			}
+			value += weekDelta * float64(jumpWeeks)
+			elapsed += jumpDays
+			cursor = cursor.AddDate(0, 0, jumpWeeks*daysPerWeek)
+		}
+	}
+	return m.walkDaysToTarget(coeffs, cursor, horizon, value, elapsed, target, 2*daysPerWeek+1)
+}
+
+func (m counterModel) walkDaysToTarget(
+	coeffs []float64, cursor, horizon time.Time, value, elapsed, target float64, maxSteps int,
+) (float64, bool) {
+	for range maxSteps {
+		if !cursor.Before(horizon) {
+			return 0, false
+		}
+		next := cursor.AddDate(0, 0, 1)
+		if next.After(horizon) {
+			next = horizon
+		}
+		span := next.Sub(cursor).Hours() / hoursPerDay
+		rate := coeffs[m.rateIndex(cursor.Weekday())]
+		nextVal := value + rate*span
+		if rate != 0 && (value-target)*(nextVal-target) <= 0 {
+			return elapsed + (target-value)/rate, true
+		}
+		value = nextVal
+		elapsed += span
+		cursor = next
+	}
+	return 0, false
 }
 
 func (m counterModel) canMoveToward(coeffs []float64, rising bool) bool {
@@ -865,11 +1116,14 @@ func (m counterModel) canMoveToward(coeffs []float64, rising bool) bool {
 }
 
 func (m counterModel) valueAt(coeffs []float64, anchor Observation, at time.Time) float64 {
+	if m.method == MethodBayesianLinear {
+		return anchor.Value + coeffs[1]*(at.Sub(anchor.ObservedAt).Hours()/hoursPerDay)
+	}
 	val := anchor.Value
-	walkUTCDays(anchor.ObservedAt, at, func(day time.Weekday, span float64) bool {
-		val += coeffs[m.rateIndex(day)] * span
-		return true
-	})
+	spans := weekdayDurations(anchor.ObservedAt, at)
+	for d := range daysPerWeek {
+		val += coeffs[1+d] * spans[d]
+	}
 	return val
 }
 

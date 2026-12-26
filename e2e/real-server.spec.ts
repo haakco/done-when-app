@@ -89,6 +89,23 @@ test.describe("Real Go server + Postgres browser E2E", () => {
       );
       await expect(page.getByText("Likely done")).toBeVisible();
 
+      // F61: Delete one measurement via confirmation and verify measurements refresh.
+      await page.locator("summary", { hasText: /^Measurements \(/ }).click();
+      const firstDeleteBtn = page
+        .getByRole("table", { name: "Recorded measurements" })
+        .getByRole("button", { name: "Delete" })
+        .first();
+      await expect(firstDeleteBtn).toBeVisible();
+      await firstDeleteBtn.click();
+      await page.getByRole("button", { name: "Confirm delete" }).click();
+      await expect(page.locator("summary", { hasText: /^Measurements \(4\)/ })).toBeVisible();
+
+      // F69: Delete counter via confirmation and verify navigation to /mine.
+      await page.locator("summary", { hasText: "Links, expiry and my items" }).click();
+      await page.getByRole("button", { name: "Delete counter" }).click();
+      await page.getByRole("alertdialog", { name: "Confirm delete counter" }).getByRole("button", { name: "Confirm delete" }).click();
+      await expect(page).toHaveURL(/\/mine$/);
+
       expect(diag.pageErrors, `page errors: ${diag.pageErrors.join(" | ")}`).toEqual([]);
       expect(diag.serverErrors, `server errors: ${diag.serverErrors.join(" | ")}`).toEqual([]);
     } finally {
@@ -144,8 +161,10 @@ test.describe("Real Go server + Postgres browser E2E", () => {
       await expect(page.getByRole("heading", { level: 1, name: meetingTitle })).toBeVisible();
       await expect(page.locator("textarea.hud-notes-textarea")).toHaveValue(noteText);
 
-      // Finish run and verify the summary page renders the persisted title & note.
+      // Finish run (with F66 confirmation dialog) and verify the summary page renders the persisted title & note.
       await page.getByRole("button", { name: /Done — export meeting summary/ }).click();
+      await expect(page.getByRole("alertdialog", { name: "Confirm finish meeting" })).toBeVisible();
+      await page.getByRole("button", { name: "Confirm finish" }).click();
       await expect(page).toHaveURL(new RegExp(`/meet/summary/${runId}$`));
       await expect(page.getByRole("heading", { level: 1, name: /Finished/ })).toBeVisible();
 
@@ -154,8 +173,194 @@ test.describe("Real Go server + Postgres browser E2E", () => {
       await expect(markdownPre).toContainText(meetingTitle);
       await expect(markdownPre).toContainText(noteText);
 
+      // F75: Verify the real Go -> SSR -> Go chain renders persisted Postgres data in SSR HTML.
+      const ownerToken = await page.evaluate(() =>
+        window.localStorage.getItem("done-when:owner-token"),
+      );
+      if (ownerToken) {
+        const ssrMeetRes = await fetch(`${target.appUrl}/meet`, {
+          headers: { "X-DoneWhen-Owner-Token": ownerToken },
+        });
+        expect(ssrMeetRes.status).toBe(200);
+        const ssrMeetHtml = await ssrMeetRes.text();
+        expect(ssrMeetHtml).toContain(meetingTitle);
+        expect(ssrMeetHtml).toContain('id="__DONE_WHEN_SSR_DATA__"');
+      }
+
       expect(diag.pageErrors, `page errors: ${diag.pageErrors.join(" | ")}`).toEqual([]);
       expect(diag.serverErrors, `server errors: ${diag.serverErrors.join(" | ")}`).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  test("F94 two-device concurrent note editing preserves both devices' text on real server", async ({
+    browser,
+  }) => {
+    if (!target) throw new Error("Real server target not initialized");
+    const runTag = randomUUID().slice(0, 8);
+    const meetingTitle = `Two Device ${runTag}`;
+    const deviceAText = `Device A edit ${runTag}`;
+    const deviceBText = `Device B edit ${runTag}`;
+
+    const ctxA = await browser.newContext({ reducedMotion: "reduce" });
+    const ctxB = await browser.newContext({ reducedMotion: "reduce" });
+    try {
+      await prepareRealServerContext(ctxA, target.appUrl);
+      await prepareRealServerContext(ctxB, target.appUrl);
+      const pageA = await ctxA.newPage();
+      const pageB = await ctxB.newPage();
+      const diagA = attachRealServerDiagnostics(pageA);
+      const diagB = attachRealServerDiagnostics(pageB);
+
+      // Device A creates meeting type and starts run
+      await pageA.goto(`${target.appUrl}/meet`);
+      await pageA.getByLabel("Meeting title").fill(meetingTitle);
+      await pageA.getByRole("button", { name: /Create meeting \(/ }).click();
+      await expect(pageA).toHaveURL(/\/meet\/types\/[^/]+$/);
+      await pageA.getByRole("button", { name: "Start & open HUD" }).click();
+      await expect(pageA).toHaveURL(/\/meet\/run\/[^/]+$/);
+      const runUrl = pageA.url();
+
+      const ownerToken = await pageA.evaluate(() =>
+        window.localStorage.getItem("done-when:owner-token"),
+      );
+      expect(ownerToken).toBeTruthy();
+
+      // Device B opens the same run with the same owner token
+      await ctxB.addInitScript(
+        (entry: { key: string; val: string }) => {
+          window.localStorage.setItem(entry.key, entry.val);
+        },
+        { key: "done-when:owner-token", val: ownerToken ?? "" },
+      );
+      await pageB.goto(runUrl);
+      await expect(pageB.getByRole("heading", { level: 1, name: meetingTitle })).toBeVisible();
+
+      // Device A goes offline and edits the active item's note while Device B edits and saves online
+      await ctxA.setOffline(true);
+      await pageA.locator("textarea.hud-notes-textarea").fill(deviceAText);
+      await pageA.waitForTimeout(600);
+
+      const bSaved = pageB.waitForResponse(
+        (res) => res.request().method() === "PUT" && res.url().includes("/notes/") && res.status() === 200,
+      );
+      await pageB.locator("textarea.hud-notes-textarea").fill(deviceBText);
+      await bSaved;
+
+      // Device A comes back online; its conflicting note must merge both texts without losing either!
+      await ctxA.setOffline(false);
+      await pageA.evaluate(() => {
+        window.dispatchEvent(new Event("online"));
+      });
+
+      await expect(pageA.locator("textarea.hud-notes-textarea")).toContainText(deviceAText, {
+        timeout: 12_000,
+      });
+      await expect(pageA.locator("textarea.hud-notes-textarea")).toContainText(deviceBText, {
+        timeout: 12_000,
+      });
+
+      // Reload confirms merged text persisted in Postgres
+      await pageB.reload();
+      await expect(pageB.locator("textarea.hud-notes-textarea")).toContainText(deviceAText);
+      await expect(pageB.locator("textarea.hud-notes-textarea")).toContainText(deviceBText);
+
+      expect(diagA.pageErrors).toEqual([]);
+      expect(diagB.pageErrors).toEqual([]);
+      expect(diagA.serverErrors).toEqual([]);
+      expect(diagB.serverErrors).toEqual([]);
+    } finally {
+      await ctxA.close();
+      await ctxB.close();
+    }
+  });
+
+  test("F98 offline note + offline Finish locks editing and auto-opens summary on reconnect", async ({
+    browser,
+  }) => {
+    if (!target) throw new Error("Real server target not initialized");
+    const runTag = randomUUID().slice(0, 8);
+    const meetingTitle = `Offline Finish ${runTag}`;
+    const offlineNote = `Offline final note ${runTag}`;
+
+    const context = await browser.newContext({ reducedMotion: "reduce" });
+    try {
+      await prepareRealServerContext(context, target.appUrl);
+      const page = await context.newPage();
+      const diag = attachRealServerDiagnostics(page);
+
+      await page.goto(`${target.appUrl}/meet`);
+      await page.getByLabel("Meeting title").fill(meetingTitle);
+      await page.getByRole("button", { name: /Create meeting \(/ }).click();
+      await expect(page).toHaveURL(/\/meet\/types\/[^/]+$/);
+      await page.getByRole("button", { name: "Start & open HUD" }).click();
+      await expect(page).toHaveURL(/\/meet\/run\/[^/]+$/);
+      const runId = page.url().split("/").at(-1) ?? "";
+      const noteArea = page.locator("textarea.hud-notes-textarea");
+      await expect(noteArea).toBeVisible();
+
+      await context.setOffline(true);
+      await noteArea.fill(offlineNote);
+      await page.waitForTimeout(500);
+
+      await page.getByRole("button", { name: /Done — export meeting summary/ }).click();
+      await page.getByRole("button", { name: "Confirm finish" }).click();
+
+      await expect(page.getByText("Finish waiting to send").first()).toBeVisible();
+      await expect(noteArea).toBeDisabled();
+
+      await context.setOffline(false);
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event("online"));
+      });
+
+      await expect(page).toHaveURL(new RegExp(`/meet/summary/${runId}$`), { timeout: 15_000 });
+      await expect(page.getByRole("heading", { level: 1, name: /Finished/ })).toBeVisible();
+      await page.locator("#markdown-preview-heading").click();
+      await expect(page.locator("pre.meeting-markdown")).toContainText(offlineNote);
+
+      expect(diag.pageErrors).toEqual([]);
+      expect(diag.serverErrors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  test("F95 & F105 signed-in summary and claim path when bearer token is provided", async ({
+    browser,
+  }) => {
+    if (!target) throw new Error("Real server target not initialized");
+    const bearer = (process.env.DONE_WHEN_REAL_SERVER_BEARER_TOKEN ?? "").trim();
+    test.skip(!bearer, "Set DONE_WHEN_REAL_SERVER_BEARER_TOKEN to verify signed-in bearer flow against real server.");
+
+    const runTag = randomUUID().slice(0, 8);
+    const meetingTitle = `Signed In ${runTag}`;
+    const context = await browser.newContext({
+      reducedMotion: "reduce",
+      extraHTTPHeaders: { Authorization: `Bearer ${bearer}` },
+    });
+    try {
+      await prepareRealServerContext(context, target.appUrl);
+      const page = await context.newPage();
+      const diag = attachRealServerDiagnostics(page);
+
+      await page.goto(`${target.appUrl}/meet`);
+      await expect(page.getByRole("heading", { level: 1, name: "Meetings" })).toBeVisible();
+      await page.getByLabel("Meeting title").fill(meetingTitle);
+      await page.getByRole("button", { name: /Create meeting \(/ }).click();
+      await expect(page).toHaveURL(/\/meet\/types\/[^/]+$/);
+      await page.getByRole("button", { name: "Start & open HUD" }).click();
+      await expect(page).toHaveURL(/\/meet\/run\/[^/]+$/);
+      const runId = page.url().split("/").at(-1) ?? "";
+
+      await page.getByRole("button", { name: /Done — export meeting summary/ }).click();
+      await page.getByRole("button", { name: "Confirm finish" }).click();
+      await expect(page).toHaveURL(new RegExp(`/meet/summary/${runId}$`));
+      await expect(page.getByRole("heading", { level: 1, name: /Finished/ })).toBeVisible();
+
+      expect(diag.pageErrors).toEqual([]);
+      expect(diag.serverErrors).toEqual([]);
     } finally {
       await context.close();
     }

@@ -60,7 +60,7 @@ func TestHTTPAlertDispatcherUnit(t *testing.T) {
 	defer srv.Close()
 
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	noEmail := NewHTTPAlertDispatcher(srv.Client(), nil, logger)
+	noEmail := NewHTTPAlertDispatcherForTest(srv.Client(), nil, logger)
 	if !noEmail.ChannelEnabled(AlertChannelWebhook) || !noEmail.ChannelEnabled(AlertChannelSlack) {
 		t.Fatal("expected webhook and slack channels enabled")
 	}
@@ -121,7 +121,7 @@ func TestHTTPAlertDispatcherUnit(t *testing.T) {
 
 	// Configured email sender works when provided.
 	var emailSent atomic.Int32
-	withEmail := NewHTTPAlertDispatcher(srv.Client(), func(_ context.Context, _ AlertDeliveryJob) error {
+	withEmail := NewHTTPAlertDispatcherForTest(srv.Client(), func(_ context.Context, _ AlertDeliveryJob) error {
 		emailSent.Add(1)
 		return nil
 	}, logger)

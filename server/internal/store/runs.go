@@ -18,12 +18,18 @@ const runColumns = `id, template_id, template_hash, resolved_template_yaml, star
 // CreateRun inserts a new run, its initial activated event, and updates latest_run_id atomically.
 // Retrying with the same run ID for the same owner returns the existing run and events.
 func (s *Store) CreateRun(ctx context.Context, owner model.Owner, params service.CreateRunParams) (model.MeetingRun, []model.TimingEvent, error) {
+	if err := s.prepareLinkOwnerWrite(ctx, owner); err != nil {
+		return model.MeetingRun{}, nil, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return model.MeetingRun{}, nil, fmt.Errorf("store: begin create run: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockActiveLinkOwnerForWriteTx(ctx, tx, owner); err != nil {
+		return model.MeetingRun{}, nil, err
+	}
 	inserted, err := insertRunIfAbsent(ctx, tx, owner, params.Run)
 	if err != nil {
 		return model.MeetingRun{}, nil, err
@@ -100,6 +106,9 @@ func loadExistingRunOnRetry(ctx context.Context, tx pgx.Tx, owner model.Owner, r
 
 // GetRunSnapshot loads a complete owner-scoped run snapshot with events where seq > sinceSeq.
 func (s *Store) GetRunSnapshot(ctx context.Context, owner model.Owner, runID string, sinceSeq int64) (model.RunSnapshot, error) {
+	if err := s.checkActiveLinkOwnerRead(ctx, owner); err != nil {
+		return model.RunSnapshot{}, err
+	}
 	run, err := scanRun(s.pool.QueryRow(ctx, `
 		SELECT `+runColumns+`
 		FROM meeting_runs
@@ -173,12 +182,18 @@ func (s *Store) loadSnapshotChildren(ctx context.Context, run model.MeetingRun, 
 
 // UpdateRunBounds updates started_at and duration_minutes on an open run without editing events.
 func (s *Store) UpdateRunBounds(ctx context.Context, owner model.Owner, params service.UpdateBoundsParams) (model.MeetingRun, error) {
+	if err := s.prepareLinkOwnerWrite(ctx, owner); err != nil {
+		return model.MeetingRun{}, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return model.MeetingRun{}, fmt.Errorf("store: begin update bounds: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockActiveLinkOwnerForWriteTx(ctx, tx, owner); err != nil {
+		return model.MeetingRun{}, err
+	}
 	if _, err := lockOpenRun(ctx, tx, owner, params.RunID); err != nil {
 		return model.MeetingRun{}, err
 	}
@@ -200,12 +215,18 @@ func (s *Store) UpdateRunBounds(ctx context.Context, owner model.Owner, params s
 
 // FinishRun idempotently marks a run completed and saves finish_summary.
 func (s *Store) FinishRun(ctx context.Context, owner model.Owner, params service.FinishRunParams) (model.MeetingRun, bool, error) {
+	if err := s.prepareLinkOwnerWrite(ctx, owner); err != nil {
+		return model.MeetingRun{}, false, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return model.MeetingRun{}, false, fmt.Errorf("store: begin finish run: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockActiveLinkOwnerForWriteTx(ctx, tx, owner); err != nil {
+		return model.MeetingRun{}, false, err
+	}
 	existing, err := scanRun(tx.QueryRow(ctx, `
 		SELECT `+runColumns+`
 		FROM meeting_runs
@@ -245,10 +266,21 @@ func (s *Store) FinishRun(ctx context.Context, owner model.Owner, params service
 // EnsureShareToken returns an existing share token when rotate is false, or atomically stores
 // and returns the newly generated token and hash when absent or when rotate is true.
 func (s *Store) EnsureShareToken(ctx context.Context, owner model.Owner, runID, token, tokenHash string, rotate bool, now time.Time) (string, error) {
+	if err := s.prepareLinkOwnerWrite(ctx, owner); err != nil {
+		return "", err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", fmt.Errorf("store: begin ensure share token: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockActiveLinkOwnerForWriteTx(ctx, tx, owner); err != nil {
+		return "", err
+	}
 	var stored string
-	var err error
 	if rotate {
-		err = s.pool.QueryRow(ctx, `
+		err = tx.QueryRow(ctx, `
 			UPDATE meeting_runs
 			SET share_token_hash = $4, share_token = $5, updated_at = $6
 			WHERE id = $1 AND owner_kind = $2 AND owner_id = $3
@@ -256,7 +288,7 @@ func (s *Store) EnsureShareToken(ctx context.Context, owner model.Owner, runID, 
 			runID, owner.Kind, owner.ID, tokenHash, token, now,
 		).Scan(&stored)
 	} else {
-		err = s.pool.QueryRow(ctx, `
+		err = tx.QueryRow(ctx, `
 			UPDATE meeting_runs
 			SET share_token_hash = CASE WHEN share_token IS NOT NULL AND share_token <> '' THEN share_token_hash ELSE $4 END,
 			    share_token      = CASE WHEN share_token IS NOT NULL AND share_token <> '' THEN share_token ELSE $5 END,
@@ -272,18 +304,27 @@ func (s *Store) EnsureShareToken(ctx context.Context, owner model.Owner, runID, 
 	if err != nil {
 		return "", fmt.Errorf("store: ensure share token: %w", err)
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("store: commit ensure share token: %w", err)
+	}
 	return stored, nil
 }
 
 // DeleteRun removes a run and all child records in one transaction; latest_run_id becomes NULL via FK.
 // Returns the next monotonic revision (deleted change_seq + 1) for realtime notifications.
 func (s *Store) DeleteRun(ctx context.Context, owner model.Owner, runID string, now time.Time) (int64, error) {
+	if err := s.prepareLinkOwnerWrite(ctx, owner); err != nil {
+		return 0, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("store: begin delete run: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockActiveLinkOwnerForWriteTx(ctx, tx, owner); err != nil {
+		return 0, err
+	}
 	var prevChangeSeq int64
 	err = tx.QueryRow(ctx, `
 		DELETE FROM meeting_runs

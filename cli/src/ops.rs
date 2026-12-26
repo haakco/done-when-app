@@ -441,6 +441,23 @@ pub struct LoginReport {
     pub host: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignOutReport {
+    pub host: String,
+    pub signed_out: bool,
+    pub discarded_ops: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteReport {
+    pub item_uuid: String,
+    pub kind: ItemKind,
+    pub name: String,
+    pub deleted: bool,
+}
+
 // ---- Counters ----
 
 #[derive(Debug, Clone)]
@@ -1083,10 +1100,57 @@ fn require_dashboard(read: &AppItemRead) -> CliResult<()> {
     }
 }
 
-// ---- Sign-in ----
+// ---- Delete item (F69) ----
+
+/// Deletes any Done When item (counter, project, plan, model, dashboard) via
+/// `DELETE /api/v1/app/item`, asking for confirmation unless `yes` is true.
+pub fn delete_item(
+    ctx: &Context,
+    reference: &str,
+    yes: bool,
+    input: &mut dyn std::io::BufRead,
+    prompt: &mut dyn std::io::Write,
+) -> CliResult<DeleteReport> {
+    let (resolved, read) = read_owned(ctx, reference)?;
+    let kind = item_kind(&read);
+    let report = item_report(&read, kind, resolved.stored.as_ref(), None);
+    if !yes {
+        write!(
+            prompt,
+            "Delete {} {:?} ({})? [y/N]: ",
+            kind.label(),
+            report.name,
+            report.item_uuid
+        )?;
+        prompt.flush()?;
+        let mut answer = String::new();
+        input.read_line(&mut answer)?;
+        let confirmed = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+        if !confirmed {
+            return Err(CliError::Usage(
+                "deletion cancelled; pass --yes to skip confirmation".to_owned(),
+            ));
+        }
+    }
+    let client = ctx.items_client()?;
+    resolved.link(&client).delete()?;
+    let mut store = ctx.load_store()?;
+    if store.remove(&ctx.host, &report.item_uuid) {
+        ctx.save_store(&store)?;
+    }
+    Ok(DeleteReport {
+        item_uuid: report.item_uuid,
+        kind,
+        name: report.name,
+        deleted: true,
+    })
+}
+
+// ---- Sign-in / Sign-out ----
 
 pub fn login(ctx: &Context, prompt: &mut dyn std::io::Write) -> CliResult<LoginReport> {
     let session = ctx.native_sign_in()?;
+    let client_id = session.registration().client_id.clone();
     session.sign_in(|url| {
         let _ = writeln!(
             prompt,
@@ -1094,7 +1158,38 @@ pub fn login(ctx: &Context, prompt: &mut dyn std::io::Write) -> CliResult<LoginR
         );
         let _ = prompt.flush();
     })?;
+    ctx.record_session_client_id(&client_id);
     Ok(LoginReport {
         host: ctx.host.clone(),
+    })
+}
+
+/// Signs out of the active account on `ctx.host`. Refuses when unsent offline outbox
+/// entries exist for this account unless `force` is true; removes the account's local
+/// SQLite cache DB so local state never leaks to the next account.
+pub fn sign_out(ctx: &Context, force: bool) -> CliResult<SignOutReport> {
+    let db_path = ctx.meeting_db_path();
+    let mut discarded_ops = 0usize;
+    if db_path.is_file() {
+        let store = done_when_client::LocalStore::open(&db_path)?;
+        let pending = store.pending_outbox_count()?;
+        let parked = store.parked_outbox_count()?;
+        let unsent = pending + parked;
+        drop(store);
+        if unsent > 0 && !force {
+            return Err(CliError::Usage(format!(
+                "cannot sign out: {pending} pending and {parked} parked offline change(s) have not synced yet; run `done-when meeting sync` first or pass `--force` to discard them"
+            )));
+        }
+        discarded_ops = unsent;
+    }
+    ctx.clear_sign_in_credentials()?;
+    if db_path.is_file() {
+        done_when_client::LocalStore::remove_db_files(&db_path)?;
+    }
+    Ok(SignOutReport {
+        host: ctx.host.clone(),
+        signed_out: true,
+        discarded_ops,
     })
 }

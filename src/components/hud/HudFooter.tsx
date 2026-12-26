@@ -8,6 +8,7 @@ export interface HudFooterProps {
   readonly syncStatus: SyncStatusState;
   readonly isDeleting?: boolean;
   readonly parkedOps?: readonly ParkedOp[] | undefined;
+  readonly storageWarning?: string | null | undefined;
   readonly onRetryParked?: ((opId: string) => void) | undefined;
   readonly onDismissParked?: ((opId: string) => void) | undefined;
   readonly onConfirmCancel?: (() => void) | undefined;
@@ -27,6 +28,7 @@ export function HudFooter({
   syncStatus,
   isDeleting = false,
   parkedOps = [],
+  storageWarning = null,
   onRetryParked,
   onDismissParked,
   onConfirmCancel,
@@ -36,6 +38,11 @@ export function HudFooter({
 
   return (
     <div className="hud-footer-wrap">
+      {!readOnly && storageWarning ? (
+        <div className="hud-storage-warning-bar" role="alert">
+          <span>{storageWarning}</span>
+        </div>
+      ) : null}
       {!readOnly && firstParked ? (
         <div className="hud-save-error-bar" role="alert">
           <span className="hud-save-error-text">
@@ -123,7 +130,7 @@ export function HudFooter({
                 setConfirmingCancel(true);
               }}
             >
-              Cancel
+              Delete run
             </button>
           )
         ) : null}

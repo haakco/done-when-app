@@ -1030,6 +1030,9 @@ sections:
     fireEvent.click(
       screen.getByRole("button", { name: /Done — export meeting summary/i }),
     );
+    fireEvent.click(
+      screen.getByRole("button", { name: /Confirm finish/i }),
+    );
 
     await waitFor(() => {
       expect(screen.getByText("Summary Route")).toBeTruthy();

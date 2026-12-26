@@ -1,6 +1,7 @@
 import { APP_LINK_ROLES } from "@haakco/custd-sdk/browser";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
+import { useNavigate } from "react-router";
 import type { DoneWhenData, ItemAccess, ItemKind, ItemMeta } from "../data";
 import { formatDate } from "../lib/dates";
 import { absoluteUrl, sharePath } from "../lib/links";
@@ -104,6 +105,95 @@ export function KeepInMyItems({ data, access, meta }: Props) {
         {claim.isPending ? "Adding…" : "Add to my items"}
       </button>
       <WriteError error={claim.error} />
+    </div>
+  );
+}
+
+const KIND_NOUN: Record<ItemKind, string> = {
+  counter: "counter",
+  project: "project",
+  plan: "plan",
+  model: "model",
+  dashboard: "dashboard",
+  meeting: "meeting",
+};
+
+/** Permanently deletes the item with confirmation, removes local recents, and returns to /mine. */
+export function DeleteItemSection({
+  data,
+  access,
+  kind,
+  itemUuid,
+  itemName,
+}: {
+  data: DoneWhenData;
+  access: ItemAccess;
+  kind: ItemKind;
+  itemUuid: string;
+  itemName: string;
+}) {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const [confirming, setConfirming] = useState(false);
+  const remove = useMutation({
+    mutationFn: () => data.deleteItem(access, itemUuid),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["my-items"] });
+      void navigate("/mine");
+    },
+  });
+  const noun = KIND_NOUN[kind];
+
+  return (
+    <div className="stack">
+      <h3>Delete {noun}</h3>
+      {confirming ? (
+        <div
+          className="notice notice--error"
+          role="alertdialog"
+          aria-label={`Confirm delete ${noun}`}
+        >
+          <p>
+            Permanently delete <strong>{itemName}</strong>? Its owner and view-only links will stop working at once.
+          </p>
+          <div className="button-row">
+            <button
+              type="button"
+              className="button button--danger"
+              disabled={remove.isPending}
+              onClick={() => {
+                remove.mutate();
+              }}
+            >
+              {remove.isPending ? "Deleting…" : "Confirm delete"}
+            </button>
+            <button
+              type="button"
+              className="button button--quiet"
+              disabled={remove.isPending}
+              onClick={() => {
+                setConfirming(false);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+          <WriteError error={remove.error} />
+        </div>
+      ) : (
+        <div className="inline-action">
+          <p className="small muted">Remove this {noun} and stop all of its links from working.</p>
+          <button
+            type="button"
+            className="button button--danger"
+            onClick={() => {
+              setConfirming(true);
+            }}
+          >
+            Delete {noun}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

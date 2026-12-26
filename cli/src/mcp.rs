@@ -25,16 +25,26 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
 pub fn serve(ctx: &Context, input: &mut dyn BufRead, out: &mut dyn Write) -> CliResult<()> {
-    let mut line = String::new();
+    let mut buf = Vec::new();
     loop {
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
+        buf.clear();
+        if input.read_until(b'\n', &mut buf)? == 0 {
             return Ok(());
         }
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(reply) = handle_line(ctx, &line) {
+        let reply = match std::str::from_utf8(&buf) {
+            Ok(line) => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                handle_line(ctx, line)
+            }
+            Err(_) => Some(error_reply(
+                Value::Null,
+                PARSE_ERROR,
+                "parse error: invalid UTF-8",
+            )),
+        };
+        if let Some(reply) = reply {
             writeln!(out, "{reply}")?;
             out.flush()?;
         }

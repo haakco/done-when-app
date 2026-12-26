@@ -86,6 +86,73 @@ func TestUnifiedMiddlewareRequestIDLoggingAndPanicRecovery(t *testing.T) {
 	}
 }
 
+func TestUnifiedMiddlewareNeverLogsShareTokens(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	appMux := http.NewServeMux()
+	hudMux := http.NewServeMux()
+	hudMux.HandleFunc("GET /api/v1/share/{token}", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	hudMux.HandleFunc("POST /api/v1/share/{token}/realtime-grant", func(w http.ResponseWriter, _ *http.Request) {
+		panic("boom-on-share-grant")
+	})
+
+	ssrUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "<!doctype html><html><body>ok</body></html>")
+	}))
+	t.Cleanup(ssrUpstream.Close)
+
+	ssrProxy, err := buildSSRProxyHandler(ssrUpstream.URL, logger)
+	if err != nil {
+		t.Fatalf("buildSSRProxyHandler: %v", err)
+	}
+	handler := buildRootHandlerWithSSR(appMux, hudMux, ssrProxy, logger, noopErrorReporter{})
+
+	secrets := []struct {
+		method string
+		path   string
+		secret string
+	}{
+		{http.MethodGet, "/api/v1/share/secret-share-tok-111111111111", "secret-share-tok-111111111111"},
+		{http.MethodGet, "/api/v1/share/secret-unmatched-222222222222/unknown", "secret-unmatched-222222222222"},
+		{http.MethodPost, "/api/v1/share/secret-panic-tok-333333333333/realtime-grant", "secret-panic-tok-333333333333"},
+		{http.MethodGet, "/meet/share/secret-meet-tok-444444444444", "secret-meet-tok-444444444444"},
+		{http.MethodGet, "/c/secret-counter-tok-555555555555", "secret-counter-tok-555555555555"},
+		{http.MethodGet, "/edit/secret-edit-tok-666666666666", "secret-edit-tok-666666666666"},
+	}
+	for _, tc := range secrets {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+	}
+
+	// Also verify SSR upstream error path does not leak the share token.
+	ssrUpstream.Close()
+	req := httptest.NewRequest(http.MethodGet, "/meet/share/secret-down-tok-777777777777", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	logs := logBuf.String()
+	for _, tc := range secrets {
+		if strings.Contains(logs, tc.secret) {
+			t.Fatalf("log leaked secret token %q:\n%s", tc.secret, logs)
+		}
+	}
+	if strings.Contains(logs, "secret-down-tok-777777777777") {
+		t.Fatalf("SSR error log leaked secret token:\n%s", logs)
+	}
+	for _, wantRoute := range []string{"/api/v1/share/{token}", "/api/v1/share/:token", "/meet/share/:token", "/c/:token", "/edit/:token"} {
+		if !strings.Contains(logs, wantRoute) {
+			t.Fatalf("expected sanitized route %q in logs:\n%s", wantRoute, logs)
+		}
+	}
+}
+
 func TestBuildErrorReporter_SendsEnvelopeAndFailsClosedWhenUnset(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 

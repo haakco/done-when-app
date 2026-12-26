@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { withConvergence } from "./mappers";
+import type { AppItemRead } from "@haakco/custd-sdk/browser";
+import { toCounter, withConvergence } from "./mappers";
 import { counterSummary, projectSummary } from "../lib/forecast-text";
 import type { Counter, ItemMeta, Project } from "./types";
 
@@ -31,6 +32,7 @@ describe("summaries", () => {
     measurementsTruncated: false,
     startValue: 0,
     latestValue: 0,
+    progressPercent: null,
     forecast: null,
     method: "bayesian_linear_regression",
     runSimilar: true,
@@ -76,5 +78,89 @@ describe("summaries", () => {
       headline: "Likely Jan 2, 2027 – Jan 28, 2027",
       detail: "50% chance by the Jan 15, 2027 target · 13 days earlier than last time.",
     });
+  });
+});
+
+describe("F57 toCounter canonical progress and start value", () => {
+  const baseRead: AppItemRead = {
+    item: {
+      itemUuid: "counter-1",
+      kind: "measurement_project",
+      role: "owner",
+      ownership: "unowned",
+      version: 2,
+      idleExpirySeconds: 604800,
+      expiresAt: "2027-01-01T00:00:00Z",
+      updatedAt: "2026-12-01T00:00:00Z",
+    },
+    measurementProject: {
+      projectUuid: "proj-1",
+      projectCode: "p1",
+      kind: "deadline_forecast",
+      status: "active",
+      name: "Pages",
+      description: "",
+      series: [
+        {
+          seriesUuid: "s1",
+          seriesCode: "value",
+          name: "pages",
+          unitSlug: "unitless",
+          completionDirection: "increase",
+          source: "manual",
+        },
+      ],
+      target: {
+        targetUuid: "t1",
+        targetCode: "done",
+        name: "Pages",
+        targetValue: 100,
+        state: "active",
+      },
+      delivery: { definitionOfDone: "" },
+      run: { similar: true, forecastMethod: "bayesian_linear_regression" },
+      createdAt: "2026-11-01T00:00:00Z",
+      updatedAt: "2026-12-01T00:00:00Z",
+    },
+    counterProgress: { current: 75, percent: 75 },
+    links: [],
+  };
+
+  it("uses canonical server counterProgress.percent and does not treat oldest loaded observation as startValue when truncated", () => {
+    const mapped = toCounter(
+      baseRead,
+      [
+        { observedAt: "2026-11-20T00:00:00Z", value: 50 },
+        { observedAt: "2026-12-01T00:00:00Z", value: 75 },
+      ],
+      null,
+      true,
+    );
+    expect(mapped.progressPercent).toBe(75);
+    expect(mapped.startValue).toBe(0);
+    expect(mapped.latestValue).toBe(75);
+  });
+
+  it("uses explicit startValue when present and falls back cleanly when counterProgress is absent", () => {
+    if (!baseRead.measurementProject) throw new Error("expected measurementProject");
+    const readWithExplicitStart = {
+      ...baseRead,
+      counterProgress: undefined,
+      measurementProject: {
+        ...baseRead.measurementProject,
+        startValue: 20,
+      },
+    } as unknown as AppItemRead;
+    const mapped = toCounter(
+      readWithExplicitStart,
+      [
+        { observedAt: "2026-11-20T00:00:00Z", value: 60 },
+        { observedAt: "2026-12-01T00:00:00Z", value: 80 },
+      ],
+      null,
+      false,
+    );
+    expect(mapped.progressPercent).toBeNull();
+    expect(mapped.startValue).toBe(20);
   });
 });

@@ -13,6 +13,17 @@ import {
 } from "./public-routes";
 
 export const SSR_DATA_ELEMENT_ID = "__DONE_WHEN_SSR_DATA__";
+const DEFAULT_SSR_FETCH_TIMEOUT_MS = 2000;
+
+function createDefaultSsrFetch(): typeof fetch {
+  return (input, init) => {
+    const timeoutSignal = AbortSignal.timeout(DEFAULT_SSR_FETCH_TIMEOUT_MS);
+    const signal = init?.signal
+      ? AbortSignal.any([init.signal, timeoutSignal])
+      : timeoutSignal;
+    return globalThis.fetch(input, { ...init, signal });
+  };
+}
 
 export interface SsrRenderOptions {
   readonly apiBaseUrl: string;
@@ -220,7 +231,7 @@ export async function renderApp(
     baseUrl: opts.apiBaseUrl,
     bearerToken: parseBearerToken(opts.authHeader),
     ownerToken: opts.ownerToken,
-    fetchImpl: opts.fetchImpl,
+    fetchImpl: opts.fetchImpl ?? createDefaultSsrFetch(),
   });
 
   await prefetchRoute(queryClient, client, match);

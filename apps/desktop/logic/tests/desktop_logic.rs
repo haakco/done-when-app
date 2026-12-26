@@ -7,10 +7,11 @@ use done_when_desktop_logic::{
     ActionDecision, ActionEffect, ActionError, ActionPattern, ActionRule, ActionRuleStore,
     ActionSpec, DEFAULT_BACKGROUND_COLOR, DEFAULT_OPACITY, DesktopHostError, OverlayError,
     OverlaySettings, actions_inventory, authorize_action_execution, evaluate_action,
-    execute_command, execute_shortcut, is_shell_interpreter, load_action_rule_store,
-    load_overlay_settings, parse_rule_pattern, reset_to_meeting_hud, save_action_rule_store,
-    save_overlay_settings, set_allow_everything_checked, validate_action_spec,
-    validate_summary_save_path,
+    exact_pattern_for_spec, execute_command, execute_shortcut, is_restricted_command,
+    is_shell_interpreter, load_action_rule_store, load_overlay_settings, parse_rule_pattern,
+    reset_to_meeting_hud, restricted_interpreter_name, save_action_rule_store,
+    save_overlay_settings, set_allow_everything_checked, suggest_allow_pattern,
+    validate_action_spec, validate_summary_save_path,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -501,39 +502,65 @@ fn action_authorization_enforces_validation_shell_guard_and_confirmation() {
     ));
     assert!(authorize_action_execution(&git_status, &empty_store, true, true).is_ok());
 
-    // Shell interpreters are rejected even under allow_everything or wildcard rules or allow_once.
+    // Shell interpreters are rejected for auto-run under allow_everything or wildcard rules,
+    // and evaluate_action returns WillAsk instead of AllowedByRule.
     let bash_cmd = ActionSpec::Command {
         program: "/bin/bash".to_owned(),
         args: vec!["-c".to_owned(), "echo hi".to_owned()],
     };
     let allow_all_store = ActionRuleStore {
         allow_everything: true,
-        rules: vec![ActionRule {
-            id: "wildcard-prog".to_owned(),
-            effect: ActionEffect::Allow,
-            pattern: ActionPattern::Command {
-                program: "*".to_owned(),
-                arg_patterns: vec!["*".to_owned()],
+        rules: vec![
+            ActionRule {
+                id: "wildcard-prog".to_owned(),
+                effect: ActionEffect::Allow,
+                pattern: ActionPattern::Command {
+                    program: "*".to_owned(),
+                    arg_patterns: vec!["*".to_owned()],
+                },
             },
-        }],
+            ActionRule {
+                id: "wildcard-bash-args".to_owned(),
+                effect: ActionEffect::Allow,
+                pattern: ActionPattern::Command {
+                    program: "/bin/bash".to_owned(),
+                    arg_patterns: vec!["*".to_owned()],
+                },
+            },
+        ],
     };
+    assert_eq!(
+        evaluate_action(&bash_cmd, &allow_all_store),
+        ActionDecision::WillAsk,
+        "wildcard rules and allow_everything must never auto-allow shell commands"
+    );
     assert!(matches!(
-        authorize_action_execution(&bash_cmd, &allow_all_store, true, true),
+        authorize_action_execution(&bash_cmd, &allow_all_store, false, false),
         Err(ActionError::ShellInterpreterNotAllowed { .. })
     ));
+    assert!(matches!(
+        authorize_action_execution(&bash_cmd, &allow_all_store, true, false),
+        Err(ActionError::ConfirmationRequired)
+    ));
+    // F91: Confirmed "Run once" MUST allow executing the shell command once!
+    assert!(
+        authorize_action_execution(&bash_cmd, &allow_all_store, true, true).is_ok(),
+        "confirmed Run once must succeed for a shell command unless denied"
+    );
 
-    // An explicit non-wildcard Allow rule for that shell command permits it (unless denied).
+    // An explicit exact (wildcard-free) Allow rule for that shell command permits it (unless denied).
     let explicit_bash_store = ActionRuleStore {
         allow_everything: false,
         rules: vec![ActionRule {
             id: "allow-script".to_owned(),
             effect: ActionEffect::Allow,
-            pattern: ActionPattern::Command {
-                program: "/bin/bash".to_owned(),
-                arg_patterns: vec!["-c".to_owned(), "echo hi".to_owned()],
-            },
+            pattern: exact_pattern_for_spec(&bash_cmd),
         }],
     };
+    assert_eq!(
+        evaluate_action(&bash_cmd, &explicit_bash_store),
+        ActionDecision::AllowedByRule
+    );
     assert!(authorize_action_execution(&bash_cmd, &explicit_bash_store, false, false).is_ok());
 
     // Deny rule still overrides explicit allow rule and confirmation.
@@ -630,4 +657,148 @@ fn validate_summary_save_path_blocks_traversal_non_md_and_outside_roots() {
     }
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn f91_shell_and_interpreter_wrapper_bypasses_are_all_caught() {
+    let allow_all_store = ActionRuleStore {
+        allow_everything: true,
+        rules: vec![],
+    };
+
+    let bypass_cases: &[(&str, &[&str])] = &[
+        ("env", &["sh", "-c", "id"]),
+        ("env", &["bash", "-c", "id"]),
+        ("/usr/bin/env", &["-i", "FOO=1", "bash", "-c", "echo hi"]),
+        ("env", &["-S", "bash -c 'echo hi'"]),
+        ("env", &["--", "zsh", "-c", "whoami"]),
+        ("nohup", &["sh", "-c", "id"]),
+        ("nice", &["-n", "5", "bash", "-c", "id"]),
+        ("timeout", &["10", "python3", "-c", "print(1)"]),
+        ("sudo", &["-u", "root", "sh", "-c", "id"]),
+        ("busybox", &["sh", "-c", "id"]),
+        ("python3", &["-c", "import os; os.system('id')"]),
+        ("python", &["-c", "print(1)"]),
+        ("python3.12", &["-c", "print(1)"]),
+        ("node", &["-e", "console.log(1)"]),
+        ("deno", &["eval", "console.log(1)"]),
+        ("bun", &["-e", "console.log(1)"]),
+        ("perl", &["-e", "system('id')"]),
+        ("ruby", &["-e", "puts 1"]),
+        ("php", &["-r", "echo 1;"]),
+        ("osascript", &["-e", "do shell script \"id\""]),
+        ("powershell", &["-Command", "Get-Process"]),
+        ("pwsh", &["-EncodedCommand", "ZQBjAGgAbwAgADEA"]),
+        ("xargs", &["sh", "-c", "id"]),
+        ("find", &[".", "-exec", "rm", "{}", ";"]),
+        ("watch", &["-n", "1", "date"]),
+    ];
+
+    for (program, args) in bypass_cases {
+        let spec = ActionSpec::Command {
+            program: (*program).to_owned(),
+            args: args.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        assert!(
+            is_restricted_command(&spec),
+            "expected restricted command for {program} {args:?}"
+        );
+        assert!(
+            restricted_interpreter_name(
+                program,
+                &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
+            )
+            .is_some(),
+            "restricted_interpreter_name must catch {program} {args:?}"
+        );
+        assert_eq!(
+            evaluate_action(&spec, &allow_all_store),
+            ActionDecision::WillAsk,
+            "allow_everything must not auto-allow {program} {args:?}"
+        );
+        assert!(
+            matches!(
+                authorize_action_execution(&spec, &allow_all_store, false, false),
+                Err(ActionError::ShellInterpreterNotAllowed { .. })
+            ),
+            "auto-run must be refused for {program} {args:?}"
+        );
+        assert!(
+            authorize_action_execution(&spec, &allow_all_store, true, true).is_ok(),
+            "confirmed Run once must succeed for {program} {args:?}"
+        );
+    }
+
+    // Benign non-interpreter commands wrapped with env remain allowed under allow_everything.
+    let env_git = ActionSpec::Command {
+        program: "env".to_owned(),
+        args: vec![
+            "GIT_PAGER=cat".to_owned(),
+            "git".to_owned(),
+            "status".to_owned(),
+        ],
+    };
+    assert!(!is_restricted_command(&env_git));
+    assert_eq!(
+        evaluate_action(&env_git, &allow_all_store),
+        ActionDecision::AllowedByRule
+    );
+}
+
+#[test]
+fn f91_suggested_allow_pattern_is_exact_and_quotes_arguments() {
+    let bash_spec = ActionSpec::Command {
+        program: "bash".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            "echo \"hello world\"; rm -f /tmp/x".to_owned(),
+        ],
+    };
+    let suggested = suggest_allow_pattern(&bash_spec);
+    assert!(
+        !suggested.ends_with('*'),
+        "suggested pattern must NEVER be a wildcard like `bash *`: {suggested}"
+    );
+    assert_eq!(suggested, r#"bash -c "echo \"hello world\"; rm -f /tmp/x""#);
+    assert_eq!(bash_spec.display_command(), suggested);
+
+    // Round-trip parsing must recover the exact ActionPattern matching only this command.
+    let parsed = parse_rule_pattern(&suggested).expect("suggested pattern must parse");
+    assert_eq!(parsed, exact_pattern_for_spec(&bash_spec));
+    assert!(parsed.matches(&bash_spec));
+    assert!(!parsed.matches(&ActionSpec::Command {
+        program: "bash".to_owned(),
+        args: vec!["-c".to_owned(), "rm -rf /".to_owned()],
+    }));
+
+    // Display quoting catches metacharacters without whitespace too (e.g. `foo;bar`, `$HOME`, empty arg).
+    let meta_spec = ActionSpec::Command {
+        program: "echo".to_owned(),
+        args: vec![
+            "".to_owned(),
+            "a;b".to_owned(),
+            "$HOME".to_owned(),
+            "plain".to_owned(),
+        ],
+    };
+    assert_eq!(
+        meta_spec.display_command(),
+        r#"echo "" "a;b" "$HOME" plain"#
+    );
+
+    // Shortcut suggestion is exact (no trailing `*`).
+    let shortcut = ActionSpec::Shortcut {
+        name: "Weekly Notes".to_owned(),
+    };
+    assert_eq!(suggest_allow_pattern(&shortcut), "shortcut: Weekly Notes");
+
+    // Error messages are descriptive and human-readable (F92).
+    assert!(ActionError::Blocked.to_string().starts_with("Blocked:"));
+    assert!(
+        ActionError::ShellInterpreterNotAllowed {
+            program: "bash".to_owned()
+        }
+        .to_string()
+        .starts_with("Blocked:")
+    );
 }

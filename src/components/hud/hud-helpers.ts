@@ -22,6 +22,8 @@ export type SyncStatusKind =
   | "live"
   | "saving"
   | "pending"
+  | "finish-pending"
+  | "finished"
   | "offline"
   | "polling"
   | "stale"
@@ -111,6 +113,22 @@ export function isItemCheckable(
   if (section.machineAction) return false;
   if (item.kind === "todo" || item.kind === "rating") return true;
   return checkableItems(section).some((entry) => entry.path === item.path);
+}
+
+/** Returns display labels for all checkable sections/items that are not yet completed. */
+export function getOpenCheckableLabels(
+  template: MeetingTemplate,
+  completedPaths: ReadonlySet<string>,
+): string[] {
+  const labels: string[] = [];
+  for (const section of template.sections) {
+    for (const item of checkableItems(section)) {
+      if (!completedPaths.has(item.path)) {
+        labels.push(item.slug === "section" ? section.title : item.title);
+      }
+    }
+  }
+  return labels;
 }
 
 export function deriveRatingsByPath(
@@ -208,6 +226,8 @@ export function computeRemainingReadout(
 export function computeSyncStatus(options: {
   readonly readOnly: boolean;
   readonly isShareView?: boolean;
+  readonly isCompleted?: boolean;
+  readonly finishPending?: boolean;
   readonly isOffline: boolean;
   readonly isStale?: boolean;
   readonly isSaving?: boolean;
@@ -217,6 +237,9 @@ export function computeSyncStatus(options: {
   readonly channelStatus?: CustdChannelStatus;
 }): SyncStatusState {
   if (options.isShareView) {
+    if (options.isCompleted) {
+      return { kind: "finished", label: "Meeting finished" };
+    }
     if (options.isOffline || options.isStale || options.channelStatus === "error") {
       return { kind: "stale", label: "Stale — retrying" };
     }
@@ -224,6 +247,12 @@ export function computeSyncStatus(options: {
       return { kind: "live", label: "Live" };
     }
     return { kind: "polling", label: "Checking every few seconds" };
+  }
+  if (options.finishPending) {
+    return { kind: "finish-pending", label: "Finish waiting to send" };
+  }
+  if (options.isCompleted) {
+    return { kind: "finished", label: "Meeting finished" };
   }
   const parked = options.parkedCount ?? 0;
   if (parked > 0 || options.saveError) {

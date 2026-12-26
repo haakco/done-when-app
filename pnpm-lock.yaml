@@ -172,10 +172,10 @@ importers:
     dependencies:
       '@haakco/custd-react':
         specifier: 3.197.0
-        version: 3.197.0(@haakco/custd-sdk@3.197.0)(@tanstack/react-query@5.107.1(@types/react@19.3.0)(react@19.3.1))(react@19.3.1)
+        version: 3.197.0(@haakco/custd-sdk@3.200.0)(@tanstack/react-query@5.107.1(@types/react@19.3.0)(react@19.3.1))(react@19.3.1)
       '@haakco/custd-sdk':
-        specifier: 3.197.0
-        version: 3.197.0
+        specifier: 3.200.0
+        version: 3.200.0
       '@tanstack/react-query':
         specifier: ^5.107.1
         version: 5.107.1(@types/react@19.3.0)(react@19.3.1)
@@ -387,8 +387,8 @@ packages:
       '@tanstack/react-query': '>=5 <6'
       react: '>=18 <20'
 
-  '@haakco/custd-sdk@3.197.0':
-    resolution: {integrity: sha512-WnPC4Efqa3K4qjASgIQppJbKwZ+7zcrOhO27thpwMtlgYq44yx52Rh+JvEBRVesgMJkvsyI8MVQIDKKOwWot6g==}
+  '@haakco/custd-sdk@3.200.0':
+    resolution: {integrity: sha512-Lg6omIR5TRQcyB1bTemSdM+ZqGfU94pUiKVxgdQx6hDsvR9aXiLlmRx4ULEMkvYKliCQv4UstkvY0UqHrmoBEg==}
     engines: {node: '>=24 <27'}
 
   '@humanfs/core@0.19.2':
@@ -2330,13 +2330,13 @@ snapshots:
 
   '@exodus/bytes@1.16.0': {}
 
-  '@haakco/custd-react@3.197.0(@haakco/custd-sdk@3.197.0)(@tanstack/react-query@5.107.1(@types/react@19.3.0)(react@19.3.1))(react@19.3.1)':
+  '@haakco/custd-react@3.197.0(@haakco/custd-sdk@3.200.0)(@tanstack/react-query@5.107.1(@types/react@19.3.0)(react@19.3.1))(react@19.3.1)':
     dependencies:
-      '@haakco/custd-sdk': 3.197.0
+      '@haakco/custd-sdk': 3.200.0
       '@tanstack/react-query': 5.107.1(@types/react@19.3.0)(react@19.3.1)
       react: 19.3.1
 
-  '@haakco/custd-sdk@3.197.0':
+  '@haakco/custd-sdk@3.200.0':
     dependencies:
       '@napi-rs/keyring': 2.1.3
 

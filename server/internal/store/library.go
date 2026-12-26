@@ -17,6 +17,9 @@ import (
 
 // LoadLibraryData fetches latest_run_id, current run, and bounded pages of meeting types and runs scoped strictly to owner.
 func (s *Store) LoadLibraryData(ctx context.Context, owner model.Owner, page model.PageParams) (service.LibraryData, error) {
+	if err := s.checkActiveLinkOwnerRead(ctx, owner); err != nil {
+		return service.LibraryData{}, err
+	}
 	limit := page.Limit
 	if limit <= 0 {
 		limit = model.DefaultPageLimit
@@ -160,15 +163,21 @@ type claimedTypeMapping struct {
 	renamed bool
 }
 
-// ClaimOwnerLink atomically moves all link-owned meeting data to accountOwner.
+// ClaimOwnerLink atomically revokes linkOwner and moves all link-owned meeting data to accountOwner.
 // Clashing meeting type IDs are preserved under unique renamed IDs and claimed runs are repointed.
 func (s *Store) ClaimOwnerLink(ctx context.Context, linkOwner, accountOwner model.Owner, now time.Time) (service.ClaimOutcome, error) {
+	if err := s.ensureClaimedOwnerLinksTable(ctx); err != nil {
+		return service.ClaimOutcome{}, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return service.ClaimOutcome{}, fmt.Errorf("store: begin claim owner link: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockAndRevokeLinkOwnerForClaimTx(ctx, tx, linkOwner, accountOwner, now); err != nil {
+		return service.ClaimOutcome{}, err
+	}
 	movedTypes, renamedTypes, renames, err := claimMeetingTypesTx(ctx, tx, linkOwner, accountOwner, now)
 	if err != nil {
 		return service.ClaimOutcome{}, err
@@ -384,7 +393,7 @@ func claimRunsTx(ctx context.Context, tx pgx.Tx, linkOwner, accountOwner model.O
 func claimSessionStateTx(ctx context.Context, tx pgx.Tx, linkOwner, accountOwner model.Owner, now time.Time) (bool, error) {
 	var linkLatest *string
 	err := tx.QueryRow(ctx, `
-		SELECT latest_run_id FROM meeting_session_state WHERE owner_kind = $1 AND owner_id = $2`,
+		SELECT latest_run_id FROM meeting_session_state WHERE owner_kind = $1 AND owner_id = $2 FOR UPDATE`,
 		linkOwner.Kind, linkOwner.ID,
 	).Scan(&linkLatest)
 	if errors.Is(err, pgx.ErrNoRows) {

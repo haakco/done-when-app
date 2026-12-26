@@ -10,12 +10,152 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
-const defaultAlertDispatchTimeout = 5 * time.Second
+const (
+	defaultAlertDispatchTimeout = 5 * time.Second
+	defaultWebhookDNSLookupTime = 3 * time.Second
+	defaultAlertQueueSize       = 128
+	defaultAlertWorkerCount     = 4
+	defaultAlertMaxAttempts     = 3
+)
+
+var (
+	errWebhookRedirectBlocked = errors.New("webhook redirects are not allowed")
+	errWebhookNonPublicIP     = errors.New("webhook destination resolves to a non-public IP address")
+	errWebhookSchemeRefused   = errors.New("webhook endpoint must use https")
+
+	nonPublicPrefixes = mustParsePrefixes(
+		"0.0.0.0/8",      // Unspecified / current network
+		"10.0.0.0/8",     // RFC1918 private
+		"100.64.0.0/10",  // CGNAT (RFC6598)
+		"127.0.0.0/8",    // Loopback
+		"169.254.0.0/16", // Link-local / cloud metadata
+		"172.16.0.0/12",  // RFC1918 private
+		"192.0.0.0/24",   // IETF protocol assignments
+		"192.0.2.0/24",   // TEST-NET-1
+		"192.168.0.0/16", // RFC1918 private
+		"198.18.0.0/15",  // Benchmarking
+		"198.51.100.0/24",
+		"203.0.113.0/24",
+		"224.0.0.0/4", // Multicast
+		"240.0.0.0/4", // Reserved / broadcast
+		"::/128",      // IPv6 unspecified
+		"::1/128",     // IPv6 loopback
+		"100::/64",    // IPv6 discard
+		"2001:db8::/32",
+		"fc00::/7",  // IPv6 ULA
+		"fe80::/10", // IPv6 link-local
+		"ff00::/8",  // IPv6 multicast
+	)
+)
+
+func mustParsePrefixes(cidrs ...string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, cidr := range cidrs {
+		out = append(out, netip.MustParsePrefix(cidr))
+	}
+	return out
+}
+
+// WebhookIPResolver resolves a hostname into IP addresses for SSRF validation.
+type WebhookIPResolver func(ctx context.Context, host string) ([]net.IP, error)
+
+func defaultWebhookIPResolver(ctx context.Context, host string) ([]net.IP, error) {
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		if a.IP != nil {
+			ips = append(ips, a.IP)
+		}
+	}
+	return ips, nil
+}
+
+// isPublicIP returns true only for globally routable unicast public IPv4/IPv6 addresses.
+// IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1) are unmapped before checking.
+func isPublicIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok || !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() ||
+		addr.IsInterfaceLocalMulticast() {
+		return false
+	}
+	for _, p := range nonPublicPrefixes {
+		if p.Contains(addr) {
+			return false
+		}
+	}
+	return addr.IsGlobalUnicast()
+}
+
+// ValidateWebhookEndpoint validates that raw is an HTTPS URL whose host does not resolve
+// to any private, loopback, link-local, metadata, CGNAT, ULA, unspecified, or multicast IP.
+func ValidateWebhookEndpoint(ctx context.Context, raw string) error {
+	return validateWebhookEndpointWithPolicy(ctx, raw, false, defaultWebhookIPResolver)
+}
+
+func validateWebhookEndpointWithPolicy(ctx context.Context, raw string, allowInsecure bool, resolver WebhookIPResolver) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return newProblem(http.StatusBadRequest, CodeInvalid, "Invalid endpoint", "endpoint is required.")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed == nil || parsed.Hostname() == "" {
+		return newProblem(http.StatusBadRequest, CodeInvalid, "Invalid endpoint", "endpoint must be a valid URL.")
+	}
+	if parsed.User != nil {
+		return newProblem(http.StatusBadRequest, CodeInvalid, "Invalid endpoint", "endpoint must not contain credentials.")
+	}
+	if allowInsecure {
+		if parsed.Scheme != "https" && parsed.Scheme != "http" {
+			return newProblem(http.StatusBadRequest, CodeInvalid, "Invalid endpoint", "endpoint must be an http or https URL.")
+		}
+		return nil
+	}
+	if parsed.Scheme != "https" {
+		return newProblem(http.StatusBadRequest, CodeInvalid, "Invalid endpoint", "endpoint must use https.")
+	}
+	host := parsed.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		if !isPublicIP(ip) {
+			return newProblem(http.StatusBadRequest, CodeInvalid, "Invalid endpoint", "endpoint must target a public address.")
+		}
+		return nil
+	}
+	if resolver == nil {
+		resolver = defaultWebhookIPResolver
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, defaultWebhookDNSLookupTime)
+	defer cancel()
+	ips, err := resolver(lookupCtx, host)
+	if err != nil || len(ips) == 0 {
+		return newProblem(http.StatusBadRequest, CodeInvalid, "Invalid endpoint", "endpoint host could not be resolved.")
+	}
+	for _, ip := range ips {
+		if !isPublicIP(ip) {
+			return newProblem(http.StatusBadRequest, CodeInvalid, "Invalid endpoint", "endpoint must resolve to a public address.")
+		}
+	}
+	return nil
+}
 
 // AlertDeliveryJob describes a single persisted alert delivery ready to dispatch.
 type AlertDeliveryJob struct {
@@ -49,23 +189,121 @@ type EmailAlertSender func(ctx context.Context, job AlertDeliveryJob) error
 
 // HTTPAlertDispatcher delivers webhook and Slack alerts over HTTP and optional email alerts via EmailAlertSender.
 type HTTPAlertDispatcher struct {
-	client      *http.Client
-	emailSender EmailAlertSender
-	logger      *slog.Logger
+	client        *http.Client
+	emailSender   EmailAlertSender
+	logger        *slog.Logger
+	allowInsecure bool
 }
 
-// NewHTTPAlertDispatcher constructs an AlertDispatcher backed by HTTP webhooks/Slack and optional emailSender.
+// NewHTTPAlertDispatcher constructs a production SSRF-hardened AlertDispatcher.
+// It enforces HTTPS-only webhook targets, refuses redirects, and verifies at connect
+// time that resolved IPs are strictly public (preventing DNS rebinding).
 func NewHTTPAlertDispatcher(client *http.Client, emailSender EmailAlertSender, logger *slog.Logger) *HTTPAlertDispatcher {
-	if client == nil {
-		client = &http.Client{Timeout: defaultAlertDispatchTimeout}
-	}
+	return NewHTTPAlertDispatcherWithResolver(client, emailSender, logger, defaultWebhookIPResolver)
+}
+
+// NewHTTPAlertDispatcherWithResolver constructs an SSRF-hardened AlertDispatcher using a custom IP resolver.
+func NewHTTPAlertDispatcherWithResolver(client *http.Client, emailSender EmailAlertSender, logger *slog.Logger, resolver WebhookIPResolver) *HTTPAlertDispatcher {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	if resolver == nil {
+		resolver = defaultWebhookIPResolver
+	}
+	timeout := defaultAlertDispatchTimeout
+	var baseTransport *http.Transport
+	if client != nil {
+		if client.Timeout > 0 {
+			timeout = client.Timeout
+		}
+		if tr, ok := client.Transport.(*http.Transport); ok && tr != nil {
+			baseTransport = tr.Clone()
+		}
+	}
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport.(*http.Transport).Clone()
+	}
+	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	baseTransport.DialContext = buildSSRFSafeDialContext(dialer, resolver)
+	hardened := &http.Client{
+		Timeout:   timeout,
+		Transport: baseTransport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return errWebhookRedirectBlocked
+		},
+	}
 	return &HTTPAlertDispatcher{
-		client:      client,
-		emailSender: emailSender,
-		logger:      logger,
+		client:        hardened,
+		emailSender:   emailSender,
+		logger:        logger,
+		allowInsecure: false,
+	}
+}
+
+// NewHTTPAlertDispatcherForTest constructs an HTTPAlertDispatcher that allows http:// and loopback
+// destinations for httptest.NewServer unit/integration tests. Redirects remain disabled.
+// Never use in production.
+func NewHTTPAlertDispatcherForTest(client *http.Client, emailSender EmailAlertSender, logger *slog.Logger) *HTTPAlertDispatcher {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	timeout := defaultAlertDispatchTimeout
+	var tr http.RoundTripper
+	if client != nil {
+		if client.Timeout > 0 {
+			timeout = client.Timeout
+		}
+		tr = client.Transport
+	}
+	testClient := &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return errWebhookRedirectBlocked
+		},
+	}
+	return &HTTPAlertDispatcher{
+		client:        testClient,
+		emailSender:   emailSender,
+		logger:        logger,
+		allowInsecure: true,
+	}
+}
+
+func buildSSRFSafeDialContext(dialer *net.Dialer, resolver WebhookIPResolver) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid address %q: %w", addr, err)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if !isPublicIP(ip) {
+				return nil, fmt.Errorf("%w: %s", errWebhookNonPublicIP, ip.String())
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := resolver(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("resolve webhook host: %w", err)
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("resolve webhook host: no addresses for %q", host)
+		}
+		// Reject the connection if ANY resolved IP is non-public (fail closed).
+		for _, ip := range ips {
+			if !isPublicIP(ip) {
+				return nil, fmt.Errorf("%w: %s", errWebhookNonPublicIP, ip.String())
+			}
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
 	}
 }
 
@@ -158,6 +396,13 @@ func (d *HTTPAlertDispatcher) sendEmail(ctx context.Context, job AlertDeliveryJo
 }
 
 func (d *HTTPAlertDispatcher) postJSON(ctx context.Context, endpoint string, body []byte, headers map[string]string) AlertDispatchResult {
+	parsed, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil || parsed == nil || parsed.Hostname() == "" {
+		return AlertDispatchResult{ErrorClass: "invalid_request", Err: errors.New("invalid webhook endpoint")}
+	}
+	if !d.allowInsecure && parsed.Scheme != "https" {
+		return AlertDispatchResult{ErrorClass: "ssrf_blocked", Err: errWebhookSchemeRefused}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return AlertDispatchResult{ErrorClass: "invalid_request", Err: err}
@@ -169,6 +414,9 @@ func (d *HTTPAlertDispatcher) postJSON(ctx context.Context, endpoint string, bod
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
+		if errors.Is(err, errWebhookNonPublicIP) || errors.Is(err, errWebhookRedirectBlocked) {
+			return AlertDispatchResult{ErrorClass: "ssrf_blocked", Err: err}
+		}
 		return AlertDispatchResult{ErrorClass: "network_error", Err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -189,4 +437,213 @@ func signWebhookPayload(secret string, payload []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(payload)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// alertQueueItem pairs an AlertDeliveryJob with its timestamp and optional batch WaitGroup.
+type alertQueueItem struct {
+	job     AlertDeliveryJob
+	now     time.Time
+	batchWG *sync.WaitGroup
+}
+
+// alertWorker dispatches alert jobs asynchronously through a bounded queue with limited retries.
+type alertWorker struct {
+	mu       sync.Mutex
+	queue    chan alertQueueItem
+	stopCh   chan struct{}
+	workerWG sync.WaitGroup
+	inFlight sync.WaitGroup
+	started  bool
+	closed   bool
+
+	svc         *Service
+	maxAttempts int
+	backoff     []time.Duration
+}
+
+func newAlertWorker(svc *Service) *alertWorker {
+	return &alertWorker{
+		queue:       make(chan alertQueueItem, defaultAlertQueueSize),
+		stopCh:      make(chan struct{}),
+		svc:         svc,
+		maxAttempts: defaultAlertMaxAttempts,
+		backoff:     []time.Duration{100 * time.Millisecond, 300 * time.Millisecond},
+	}
+}
+
+func (w *alertWorker) ensureStartedLocked() {
+	if w.started {
+		return
+	}
+	w.started = true
+	for range defaultAlertWorkerCount {
+		w.workerWG.Add(1)
+		go w.loop()
+	}
+}
+
+func (w *alertWorker) enqueue(jobs []AlertDeliveryJob, now time.Time, batchWG *sync.WaitGroup) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		for _, job := range jobs {
+			w.markDropped(job, now, "worker_closed")
+		}
+		return
+	}
+	w.ensureStartedLocked()
+	w.mu.Unlock()
+
+	for _, job := range jobs {
+		w.inFlight.Add(1)
+		if batchWG != nil {
+			batchWG.Add(1)
+		}
+		item := alertQueueItem{job: job, now: now, batchWG: batchWG}
+		select {
+		case w.queue <- item:
+		default:
+			w.inFlight.Done()
+			if batchWG != nil {
+				batchWG.Done()
+			}
+			w.markDropped(job, now, "queue_full")
+		}
+	}
+}
+
+func (w *alertWorker) loop() {
+	defer w.workerWG.Done()
+	for {
+		select {
+		case item, ok := <-w.queue:
+			if !ok {
+				return
+			}
+			w.processOne(item)
+		case <-w.stopCh:
+			for {
+				select {
+				case item, ok := <-w.queue:
+					if !ok {
+						return
+					}
+					w.processOne(item)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+func (w *alertWorker) processOne(item alertQueueItem) {
+	defer w.inFlight.Done()
+	if item.batchWG != nil {
+		defer item.batchWG.Done()
+	}
+	dispatcher := w.svc.getAlertDispatcher()
+	if dispatcher == nil {
+		return
+	}
+
+	var res AlertDispatchResult
+	attempts := max(1, w.maxAttempts)
+	for attempt := range attempts {
+		attemptCtx, cancel := context.WithTimeout(context.Background(), defaultAlertDispatchTimeout)
+		res = dispatcher.Dispatch(attemptCtx, item.job)
+		cancel()
+		if res.Err == nil || !isRetryableAlertFailure(res) {
+			break
+		}
+		if attempt+1 < attempts && attempt < len(w.backoff) {
+			timer := time.NewTimer(w.backoff[attempt])
+			select {
+			case <-timer.C:
+			case <-w.stopCh:
+				timer.Stop()
+				break
+			}
+		}
+	}
+
+	outcome := AlertOutcomeSent
+	if res.Err != nil {
+		outcome = AlertOutcomeFailed
+		w.svc.logger.Error("alert_delivery_failed",
+			"delivery_uuid", item.job.DeliveryUUID,
+			"item_uuid", item.job.ItemUUID,
+			"rule_type", item.job.RuleType,
+			"channel", item.job.Channel,
+			"status_code", res.StatusCode,
+			"error_class", res.ErrorClass,
+			"err", res.Err,
+		)
+	}
+	updateCtx, cancel := context.WithTimeout(context.Background(), defaultAlertDispatchTimeout)
+	defer cancel()
+	if err := w.svc.store.UpdateAlertDeliveryOutcome(updateCtx, item.job.DeliveryUUID, outcome, res.StatusCode, res.ErrorClass, item.now); err != nil {
+		w.svc.logger.Error("alert_delivery_status_update_failed", "delivery_uuid", item.job.DeliveryUUID, "err", err)
+	}
+}
+
+func (w *alertWorker) markDropped(job AlertDeliveryJob, now time.Time, reason string) {
+	w.svc.logger.Warn("alert_delivery_dropped",
+		"delivery_uuid", job.DeliveryUUID,
+		"item_uuid", job.ItemUUID,
+		"reason", reason,
+	)
+	updateCtx, cancel := context.WithTimeout(context.Background(), defaultAlertDispatchTimeout)
+	defer cancel()
+	_ = w.svc.store.UpdateAlertDeliveryOutcome(updateCtx, job.DeliveryUUID, AlertOutcomeFailed, 0, reason, now)
+}
+
+func isRetryableAlertFailure(res AlertDispatchResult) bool {
+	if res.ErrorClass == "ssrf_blocked" || res.ErrorClass == "invalid_request" ||
+		res.ErrorClass == "channel_unconfigured" || res.ErrorClass == "unsupported_channel" ||
+		res.ErrorClass == "missing_recipient" {
+		return false
+	}
+	if res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusTooManyRequests {
+		return false
+	}
+	return true
+}
+
+func (w *alertWorker) drain(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		w.inFlight.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (w *alertWorker) close(ctx context.Context) error {
+	w.mu.Lock()
+	if !w.closed {
+		w.closed = true
+		close(w.stopCh)
+	}
+	started := w.started
+	w.mu.Unlock()
+	if !started {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		w.workerWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

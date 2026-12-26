@@ -84,6 +84,16 @@ export function forgetRecent(): void {
   write(RECENT_KEY, null);
 }
 
+/** Removes one deleted item from local recents, saved share token, notices, nudges, and guesses. */
+export function forgetItem(itemUuid: string): void {
+  const remaining = recentItems().filter((entry) => entry.itemUuid !== itemUuid);
+  write(RECENT_KEY, remaining.length > 0 ? JSON.stringify(remaining) : null);
+  write(`${SHARE_PREFIX}${itemUuid}`, null);
+  write(`${NOTICE_PREFIX}${itemUuid}`, null);
+  write(`${NUDGE_PREFIX}${itemUuid}`, null);
+  write(`${GUESS_PREFIX}${itemUuid}`, null);
+}
+
 /** Celebrations are on unless this device turned them off. */
 export function celebrationsOn(): boolean {
   return read(CELEBRATIONS_KEY) !== "off";

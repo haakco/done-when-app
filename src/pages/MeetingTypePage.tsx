@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from "react-router";
 import { WithMeetingClient } from "../components/hud/use-meeting-session-client";
 import { getFirstCheckablePath } from "../components/hud/hud-helpers";
 import {
+  MeetingApiError,
   MeetingHudApiClient,
   getOrMintOwnerToken,
   useMeetingMutations,
@@ -150,11 +151,18 @@ function MeetingTypePageContent({
   const typeQuery = useMeetingType(client, typeId);
   const { saveType, deleteType, createRun } = useMeetingMutations(client);
 
-  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const [baseType, setBaseType] = useState<{
+    readonly id: string;
+    readonly version: number;
+    readonly updatedAt: string;
+    readonly title: string;
+    readonly yamlContent: string;
+  } | null>(null);
   const [titleDraft, setTitleDraft] = useState("");
   const [yamlDraft, setYamlDraft] = useState("");
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [conflictActive, setConflictActive] = useState(false);
 
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -165,14 +173,54 @@ function MeetingTypePageContent({
   const [startError, setStartError] = useState<string | null>(null);
 
   const serverType = typeQuery.data?.type;
-  const serverKey = serverType ? `${serverType.id}:${serverType.version}` : null;
-  if (serverType && serverKey && loadedKey !== serverKey) {
-    setLoadedKey(serverKey);
+  const isDirty =
+    baseType !== null &&
+    (titleDraft !== baseType.title || yamlDraft !== baseType.yamlContent);
+  const serverChanged =
+    serverType !== undefined &&
+    baseType !== null &&
+    baseType.id === serverType.id &&
+    (baseType.version !== serverType.version ||
+      baseType.updatedAt !== serverType.updatedAt);
+
+  // Never reset a dirty/edited YAML form on background refresh (F100).
+  if (serverType && (!baseType || baseType.id !== serverType.id || (!isDirty && serverChanged))) {
+    setBaseType({
+      id: serverType.id,
+      version: serverType.version,
+      updatedAt: serverType.updatedAt,
+      title: serverType.title,
+      yamlContent: serverType.yamlContent,
+    });
     setTitleDraft(serverType.title);
     setYamlDraft(serverType.yamlContent);
+    setConflictActive(false);
     const parsedInitial = parseMeetingYaml(serverType.yamlContent);
     if (parsedInitial.ok) {
       setDurationDraft(String(parsedInitial.template.durationMinutes));
+    }
+  }
+
+  function handleLoadLatest(): void {
+    if (!serverType) {
+      void typeQuery.refetch();
+      return;
+    }
+    setBaseType({
+      id: serverType.id,
+      version: serverType.version,
+      updatedAt: serverType.updatedAt,
+      title: serverType.title,
+      yamlContent: serverType.yamlContent,
+    });
+    setTitleDraft(serverType.title);
+    setYamlDraft(serverType.yamlContent);
+    setConflictActive(false);
+    setSaveError(null);
+    setSaveStatus(null);
+    const parsedLatest = parseMeetingYaml(serverType.yamlContent);
+    if (parsedLatest.ok) {
+      setDurationDraft(String(parsedLatest.template.durationMinutes));
     }
   }
 
@@ -196,12 +244,31 @@ function MeetingTypePageContent({
       const nextTitle = titleDraft.trim() || parsed.template.title;
       const saved = await saveType.mutateAsync({
         id: typeId,
-        payload: { title: nextTitle, yamlContent: yamlDraft },
+        payload: {
+          title: nextTitle,
+          yamlContent: yamlDraft,
+          ...(baseType?.updatedAt ? { expectedUpdatedAt: baseType.updatedAt } : {}),
+        },
       });
-      setLoadedKey(`${saved.type.id}:${saved.type.version}`);
+      setBaseType({
+        id: saved.type.id,
+        version: saved.type.version,
+        updatedAt: saved.type.updatedAt,
+        title: saved.type.title,
+        yamlContent: saved.type.yamlContent,
+      });
       setTitleDraft(saved.type.title);
+      setConflictActive(false);
       setSaveStatus(`Saved version ${saved.type.version}.`);
     } catch (err) {
+      if (err instanceof MeetingApiError && err.isConflict) {
+        setConflictActive(true);
+        setSaveError(
+          "Conflict: this meeting type was updated elsewhere. Load the latest version or copy your edits before saving.",
+        );
+        void typeQuery.refetch();
+        return;
+      }
       setSaveError(err instanceof Error ? err.message : "Could not save meeting type.");
     }
   }
@@ -408,6 +475,23 @@ function MeetingTypePageContent({
       <div className="meeting-editor-grid">
         <section className="meeting-card" aria-labelledby="yaml-editor-heading">
           <h2 id="yaml-editor-heading">Agenda YAML</h2>
+
+          {(isDirty && serverChanged) || conflictActive ? (
+            <div className="notice notice--warn" role="alert">
+              <p>
+                {conflictActive
+                  ? "This meeting type changed on another device while you were editing. Your unsaved edits are kept below."
+                  : "A newer version of this meeting type was loaded in the background. Your unsaved edits are kept below."}
+              </p>
+              <button
+                type="button"
+                className="button"
+                onClick={handleLoadLatest}
+              >
+                Load latest
+              </button>
+            </div>
+          ) : null}
 
           {!parsed.ok ? (
             <div className="meeting-errors" role="alert" id="yaml-editor-errors">

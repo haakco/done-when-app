@@ -10,7 +10,7 @@ export type Access = AppLinkRole;
 /** A link token, or `{ item }` for an item the signed-in user owns. */
 export type ItemAccess = AppItemAccess;
 
-export type Measurement = { measuredAt: string; value: number };
+export type Measurement = { measuredAt: string; value: number; observationUuid?: string | undefined };
 
 export type ForecastMethod = Extract<AppForecastMethod, "bayesian_linear_regression" | "seasonal_7_day">;
 
@@ -56,9 +56,11 @@ export type Counter = ItemMeta & {
   measurements: Measurement[];
   /** Custd's read holds the newest measurements only; older ones exist but are not listed. */
   measurementsTruncated: boolean;
-  /** The first measurement's value, or 0 before there is one. */
+  /** The counter's explicit start value, or first loaded measurement when not truncated, or 0. */
   startValue: number;
   latestValue: number;
+  /** Canonical progress percentage (0–100) from the server when provided. */
+  progressPercent: number | null;
   forecast: CounterForecast | null;
   method: ForecastMethod;
   /** Whether this run's data is pooled with the earlier runs of its series. */

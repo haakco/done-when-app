@@ -44,6 +44,29 @@ jobs:
           curl -fsSI http://127.0.0.1:4174/mine | grep -iq '^x-robots-tag: noindex'
           curl -fsSI http://127.0.0.1:4174/c/smoke-token | grep -iq '^referrer-policy: no-referrer'
 
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Run full Playwright browser E2E suite
+        run: pnpm test:e2e
+      - name: Upload Playwright failure traces
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: playwright-e2e-traces
+          path: test-results/
+          if-no-files-found: ignore
+
   rust:
     runs-on: ubuntu-latest
     steps:
@@ -105,6 +128,7 @@ jobs:
     env:
       DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/donewhen_e2e?sslmode=disable
       PORT: "8080"
+      SSR_UPSTREAM_URL: http://127.0.0.1:4174
       RUN_MIGRATIONS_ON_START: "true"
       DONE_WHEN_REAL_SERVER_URL: http://127.0.0.1:8080
     steps:
@@ -119,17 +143,30 @@ jobs:
           node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm build
       - name: Install Playwright Chromium
         run: pnpm exec playwright install --with-deps chromium
       - name: Build Go server
         working-directory: server
         run: go build -o ../tmp-done-when-server ./cmd/server
-      - name: Run real-server browser E2E against Go server + Postgres
+      - name: Run real-server Go -> SSR -> Go roundtrip and browser E2E
         run: |
           set -euo pipefail
+          PORT=4174 DIST_DIR=dist DONE_WHEN_API_ORIGIN=http://127.0.0.1:8080 node scripts/ssr-server.mjs &
+          SSR_PID=$!
           ./tmp-done-when-server serve &
           SERVER_PID=$!
-          trap 'kill "$SERVER_PID" 2>/dev/null || true; rm -f ./tmp-done-when-server' EXIT
+          trap 'kill "$SERVER_PID" "$SSR_PID" 2>/dev/null || true; rm -f ./tmp-done-when-server' EXIT
+
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:4174/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          HEALTHZ="$(curl -fsS http://127.0.0.1:4174/healthz)"
+          grep -q '"status":"ok"' <<<"$HEALTHZ"
+
           for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
               break
@@ -137,7 +174,32 @@ jobs:
             sleep 0.5
           done
           curl -fsS http://127.0.0.1:8080/readyz >/dev/null
+
+          # Verify Go (:8080) -> Node SSR (:4174) -> Go (:8080) -> Postgres renders real data.
+          HOME_HTML="$(curl -fsS http://127.0.0.1:8080/)"
+          grep -iq '<!doctype html>' <<<"$HOME_HTML"
+          OWNER_TOKEN="$(curl -fsS -X POST http://127.0.0.1:8080/api/v1/owner-links | node -e '
+            const d = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (!d.ownerToken) process.exit(1);
+            process.stdout.write(d.ownerToken);
+          ')"
+          curl -fsS -X PUT \
+            -H "Content-Type: application/json" \
+            -H "X-DoneWhen-Owner-Token: ${OWNER_TOKEN}" \
+            -d '{"title":"CI SSR Roundtrip Smoke","yamlContent":"title: CI SSR Roundtrip Smoke\ndurationMinutes: 30\n"}' \
+            http://127.0.0.1:8080/api/v1/meeting-types/ci-ssr-smoke >/dev/null
+          SSR_HTML="$(curl -fsS -H "X-DoneWhen-Owner-Token: ${OWNER_TOKEN}" http://127.0.0.1:8080/meet)"
+          grep -q 'CI SSR Roundtrip Smoke' <<<"$SSR_HTML"
+          grep -q 'id="__DONE_WHEN_SSR_DATA__"' <<<"$SSR_HTML"
+
           pnpm exec playwright test e2e/real-server.spec.ts
+      - name: Upload Playwright failure traces
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: playwright-real-server-traces
+          path: test-results/
+          if-no-files-found: ignore
 
   fixtures:
     runs-on: ubuntu-latest

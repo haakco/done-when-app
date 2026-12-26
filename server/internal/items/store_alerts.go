@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/url"
 	"strings"
 	"time"
 
@@ -99,27 +98,49 @@ func (s *Store) listAlertWebhooks(ctx context.Context, itemID int64) ([]AlertWeb
 	return out, rows.Err()
 }
 
-// AddAlertRule validates limits and inserts a rule on itemID.
+// AddAlertRule validates limits, ensures idleExpirySeconds accommodates estimate_stale rules, and inserts a rule on itemID.
 func (s *Store) AddAlertRule(ctx context.Context, itemID int64, spec AlertRuleSpecDTO, now time.Time) (AlertRuleDTO, error) {
 	if err := validateAlertRuleSpec(spec); err != nil {
 		return AlertRuleDTO{}, err
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return AlertRuleDTO{}, fmt.Errorf("begin add alert rule: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var count int
-	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM dw_item_alert_rules WHERE item_id = $1`, itemID).Scan(&count); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM dw_item_alert_rules WHERE item_id = $1`, itemID).Scan(&count); err != nil {
 		return AlertRuleDTO{}, fmt.Errorf("count alert rules: %w", err)
 	}
 	if count >= MaxAlertRulesPerItem {
 		return AlertRuleDTO{}, newProblem(422, CodeAlertLimit, "Rule limit reached", "Remove a rule before adding another.")
 	}
+	if spec.Type == AlertRuleEstimateStale && spec.StaleDays != nil {
+		requiredExpiry := min(MaxIdleExpirySeconds, (*spec.StaleDays+1)*86400)
+		if _, err := tx.Exec(ctx, `
+			UPDATE dw_items
+			SET idle_expiry_seconds = GREATEST(idle_expiry_seconds, $2),
+			    expires_at = $3::timestamptz + (GREATEST(idle_expiry_seconds, $2) * INTERVAL '1 second')
+			WHERE id = $1 AND idle_expiry_seconds < $2
+		`, itemID, requiredExpiry, now); err != nil {
+			return AlertRuleDTO{}, fmt.Errorf("extend item expiry for stale rule: %w", err)
+		}
+	}
 	ruleUUID := uuid.NewString()
-	_, err := s.pool.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		INSERT INTO dw_item_alert_rules (uuid, item_id, rule_type, threshold, model_output, stale_days, condition_met, crossings, created_at, updated_at)
 		VALUES ($1::uuid, $2, $3, $4, NULLIF($5, ''), $6, FALSE, 0, $7, $7)
 	`, ruleUUID, itemID, spec.Type, spec.Threshold, spec.ModelOutput, spec.StaleDays, now)
 	if err != nil {
 		return AlertRuleDTO{}, fmt.Errorf("insert alert rule: %w", err)
 	}
-	_ = s.touchItem(ctx, itemID, now)
+	if err := touchItemTx(ctx, tx, itemID, now); err != nil {
+		return AlertRuleDTO{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return AlertRuleDTO{}, fmt.Errorf("commit alert rule: %w", err)
+	}
 	return AlertRuleDTO{
 		AlertRuleSpecDTO: spec,
 		RuleUUID:         ruleUUID,
@@ -127,6 +148,18 @@ func (s *Store) AddAlertRule(ctx context.Context, itemID int64, spec AlertRuleSp
 		Crossings:        0,
 		CreatedAt:        now.UTC().Format(time.RFC3339Nano),
 	}, nil
+}
+
+func resetTargetReachedAlertsTx(ctx context.Context, tx pgx.Tx, itemID int64, now time.Time) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE dw_item_alert_rules
+		SET condition_met = FALSE, updated_at = $2
+		WHERE item_id = $1 AND rule_type = $3
+	`, itemID, now, AlertRuleTargetReached)
+	if err != nil {
+		return fmt.Errorf("reset target_reached alert rules: %w", err)
+	}
+	return nil
 }
 
 func validateAlertRuleSpec(spec AlertRuleSpecDTO) error {
@@ -169,7 +202,7 @@ func (s *Store) DeleteAlertRule(ctx context.Context, itemID int64, ruleUUID stri
 // AddAlertWebhook registers a webhook or slack destination on itemID.
 func (s *Store) AddAlertWebhook(ctx context.Context, itemID int64, kind, endpoint string, now time.Time) (AlertWebhookCreatedDTO, error) {
 	trimmed := strings.TrimSpace(endpoint)
-	if err := validateWebhookEndpoint(trimmed); err != nil {
+	if err := validateWebhookEndpointWithPolicy(ctx, trimmed, s.allowInsecureWebhooks, s.webhookResolver); err != nil {
 		return AlertWebhookCreatedDTO{}, err
 	}
 	var count int
@@ -201,17 +234,6 @@ func (s *Store) AddAlertWebhook(ctx context.Context, itemID int64, kind, endpoin
 		},
 		SigningSecret: secret,
 	}, nil
-}
-
-func validateWebhookEndpoint(raw string) error {
-	if raw == "" {
-		return newProblem(400, CodeInvalid, "Invalid endpoint", "endpoint is required.")
-	}
-	parsed, err := url.Parse(raw)
-	if err != nil || parsed == nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
-		return newProblem(400, CodeInvalid, "Invalid endpoint", "endpoint must be an http or https URL.")
-	}
-	return nil
 }
 
 // DeleteAlertWebhook removes a webhook belonging to itemID.

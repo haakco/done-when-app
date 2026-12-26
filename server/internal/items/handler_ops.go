@@ -55,6 +55,18 @@ func (h *Handler) handleAddMeasurementsCSV(w http.ResponseWriter, r *http.Reques
 	writeJSONResponse(w, http.StatusOK, res)
 }
 
+func (h *Handler) handleDeleteMeasurement(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.requireAccess(w, r, true)
+	if !ok {
+		return
+	}
+	if err := h.svc.DeleteMeasurement(r.Context(), access, r.PathValue("observationUuid")); err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (h *Handler) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	access, ok := h.requireAccess(w, r, false)
 	if !ok {
@@ -125,11 +137,7 @@ func (h *Handler) handleCompleteProject(w http.ResponseWriter, r *http.Request) 
 		h.writeErr(w, r, newProblem(400, CodeInvalid, "Invalid completedAt", err.Error()))
 		return
 	}
-	if err := h.svc.Store().SetProjectStatus(r.Context(), access.ItemID, "completed", &t, h.svc.Now()); err != nil {
-		h.writeErr(w, r, err)
-		return
-	}
-	read, _, err := h.svc.ReadItem(r.Context(), access)
+	read, err := h.svc.CompleteProject(r.Context(), access, t)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -138,23 +146,24 @@ func (h *Handler) handleCompleteProject(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *Handler) handleCancelProject(w http.ResponseWriter, r *http.Request) {
-	h.setProjectLifecycle(w, r, "canceled")
-}
-
-func (h *Handler) handleReopenProject(w http.ResponseWriter, r *http.Request) {
-	h.setProjectLifecycle(w, r, "active")
-}
-
-func (h *Handler) setProjectLifecycle(w http.ResponseWriter, r *http.Request, status string) {
 	access, ok := h.requireAccess(w, r, true)
 	if !ok {
 		return
 	}
-	if err := h.svc.Store().SetProjectStatus(r.Context(), access.ItemID, status, nil, h.svc.Now()); err != nil {
+	read, err := h.svc.CancelProject(r.Context(), access)
+	if err != nil {
 		h.writeErr(w, r, err)
 		return
 	}
-	read, _, err := h.svc.ReadItem(r.Context(), access)
+	writeJSONResponse(w, http.StatusOK, read)
+}
+
+func (h *Handler) handleReopenProject(w http.ResponseWriter, r *http.Request) {
+	access, ok := h.requireAccess(w, r, true)
+	if !ok {
+		return
+	}
+	read, err := h.svc.ReopenProject(r.Context(), access)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return

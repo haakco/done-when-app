@@ -95,12 +95,28 @@ export function CounterForm({ data, moreOpen = false }: CounterFormProps) {
 }
 
 function toDraft(form: CounterFormValues, history: CounterDraft["history"], expiresAfterSeconds: number): CounterDraft {
+  const startValue = Number(form.startValue);
+  let startedAt: string;
+  if (form.startedAt) {
+    startedAt = new Date(form.startedAt).toISOString();
+  } else if (history.length > 0) {
+    const earliest = history.reduce((min, row) =>
+      Date.parse(row.measuredAt) < Date.parse(min.measuredAt) ? row : min,
+    );
+    const earliestMs = Date.parse(earliest.measuredAt);
+    startedAt =
+      startValue !== 0 && !Number.isNaN(earliestMs)
+        ? new Date(earliestMs - 1000).toISOString()
+        : earliest.measuredAt;
+  } else {
+    startedAt = new Date().toISOString();
+  }
   return {
     name: form.name.trim(),
     unit: form.unit.trim(),
-    startValue: Number(form.startValue),
+    startValue,
     targetValue: Number(form.targetValue),
-    startedAt: form.startedAt ? new Date(form.startedAt).toISOString() : new Date().toISOString(),
+    startedAt,
     deadline: form.deadline ? dateInputToRfc3339(form.deadline) : null,
     history,
     expiresAfterSeconds,

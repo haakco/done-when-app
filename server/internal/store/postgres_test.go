@@ -169,14 +169,15 @@ func TestPostgresTenantIsolationAndLifecycle(t *testing.T) {
 		t.Fatalf("old share hash must be invalidated after rotate, got %v", err)
 	}
 
-	// Revision-guarded note and roll-call writes.
+	// Revision-guarded note writes return *store.NoteConflictError on stale revisions.
 	n1, _, err := st.UpsertNote(ctx, acctA, service.UpsertNoteParams{ID: "n-" + suffix, RunID: r2ID, Kind: model.NoteKindItem, Body: "v2", Revision: 2, Now: now})
 	if err != nil || n1.Body != "v2" {
 		t.Fatalf("insert note v2: %+v err=%v", n1, err)
 	}
-	nOld, _, err := st.UpsertNote(ctx, acctA, service.UpsertNoteParams{ID: "n-" + suffix, RunID: r2ID, Kind: model.NoteKindItem, Body: "v1", Revision: 1, Now: now})
-	if err != nil || nOld.Body != "v2" {
-		t.Fatalf("stale note overwrote v2: %+v err=%v", nOld, err)
+	_, _, err = st.UpsertNote(ctx, acctA, service.UpsertNoteParams{ID: "n-" + suffix, RunID: r2ID, Kind: model.NoteKindItem, Body: "v1", Revision: 1, Now: now})
+	var noteConflict *store.NoteConflictError
+	if !errors.As(err, &noteConflict) || !errors.Is(err, model.ErrConflict) || noteConflict.Current.Body != "v2" || noteConflict.Current.Revision != 2 {
+		t.Fatalf("expected *store.NoteConflictError carrying v2, got err=%v", err)
 	}
 
 	// Ratings set & clear.
@@ -311,8 +312,8 @@ func TestPostgresClaimOwnerLink(t *testing.T) {
 	if _, err := st.GetRunSnapshot(ctx, acct, runID, 0); err != nil {
 		t.Fatalf("account should now own claimed run: %v", err)
 	}
-	if _, err := st.GetRunSnapshot(ctx, link, runID, 0); !errors.Is(err, model.ErrNotFound) {
-		t.Fatalf("link should no longer own run, got %v", err)
+	if _, err := st.GetRunSnapshot(ctx, link, runID, 0); !errors.Is(err, store.ErrOwnerLinkClaimed) {
+		t.Fatalf("claimed link should fail with ErrOwnerLinkClaimed, got %v", err)
 	}
 }
 
@@ -497,5 +498,188 @@ func TestPostgresSimultaneousSaveMeetingTypeAndReusedInitialEventID(t *testing.T
 	})
 	if !errors.Is(err, model.ErrConflict) {
 		t.Fatalf("expected ErrConflict on reused initial event id, got %v", err)
+	}
+}
+
+func TestPostgresClaimOwnerLinkAtomicallyClosesOldLinkUnderConcurrency(t *testing.T) {
+	st, pool := openTestStore(t)
+	ctx := t.Context()
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	for round := range 10 {
+		suffix := uuid.NewString()[:8]
+		link := model.Owner{Kind: model.OwnerKindLink, ID: auth.HashToken("conc-link-" + suffix)}
+		acct := model.Owner{Kind: model.OwnerKindAccount, ID: "https://iss|conc-acct-" + suffix}
+		otherAcct := model.Owner{Kind: model.OwnerKindAccount, ID: "https://iss|conc-other-" + suffix}
+
+		const writers = 8
+		type result struct {
+			typeID string
+			runID  string
+			err    error
+		}
+		results := make([]result, writers)
+		gate := make(chan struct{})
+		var wg sync.WaitGroup
+
+		for w := range writers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-gate
+				if idx%2 == 0 {
+					tid := "t-" + suffix + "-" + string(rune('a'+idx))
+					_, err := st.SaveMeetingType(ctx, link, model.MeetingType{
+						ID: tid, Title: "Type", YAMLContent: "title: Type\n", ContentHash: "h-" + tid,
+					}, now)
+					results[idx] = result{typeID: tid, err: err}
+					return
+				}
+				rid := "r-" + suffix + "-" + string(rune('a'+idx))
+				p := "open/a"
+				_, _, err := st.CreateRun(ctx, link, service.CreateRunParams{
+					Run: model.MeetingRun{
+						ID: rid, TemplateID: "daily", TemplateHash: "h1", ResolvedTemplateYAML: "title: Daily\n",
+						StartedAt: now, DurationMinutes: 15, ActivePath: &p, ChangeSeq: 1, CreatedAt: now, UpdatedAt: now,
+					},
+					InitialEvent: model.TimingEvent{
+						ID: "init-" + rid, RunID: rid, Seq: 1, Path: p, EventType: model.EventActivated, Timestamp: now, CreatedAt: now,
+					},
+				})
+				results[idx] = result{runID: rid, err: err}
+			}(w)
+		}
+
+		var claimErr error
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-gate
+			_, claimErr = st.ClaimOwnerLink(ctx, link, acct, now)
+		}()
+
+		close(gate)
+		wg.Wait()
+
+		if claimErr != nil {
+			t.Fatalf("round %d ClaimOwnerLink failed: %v", round, claimErr)
+		}
+
+		for _, r := range results {
+			if r.err == nil {
+				if r.typeID != "" {
+					if _, err := st.GetMeetingType(ctx, acct, r.typeID); err != nil {
+						t.Fatalf("round %d LOST meeting type %s: write succeeded under link but missing from account: %v", round, r.typeID, err)
+					}
+				}
+				if r.runID != "" {
+					if _, err := st.GetRunSnapshot(ctx, acct, r.runID, 0); err != nil {
+						t.Fatalf("round %d LOST meeting run %s: write succeeded under link but missing from account: %v", round, r.runID, err)
+					}
+				}
+				continue
+			}
+			if !errors.Is(r.err, store.ErrOwnerLinkClaimed) {
+				t.Fatalf("round %d unexpected write error: %v", round, r.err)
+			}
+		}
+
+		// Zero rows may remain owned by the claimed link.
+		var leftoverTypes, leftoverRuns int
+		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM meeting_types WHERE owner_kind = $1 AND owner_id = $2`, link.Kind, link.ID).Scan(&leftoverTypes); err != nil {
+			t.Fatalf("count leftover types: %v", err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM meeting_runs WHERE owner_kind = $1 AND owner_id = $2`, link.Kind, link.ID).Scan(&leftoverRuns); err != nil {
+			t.Fatalf("count leftover runs: %v", err)
+		}
+		if leftoverTypes != 0 || leftoverRuns != 0 {
+			t.Fatalf("round %d rows leaked under claimed link: types=%d runs=%d", round, leftoverTypes, leftoverRuns)
+		}
+
+		// Same account retry is idempotent; different account is refused.
+		retryOutcome, err := st.ClaimOwnerLink(ctx, link, acct, now)
+		if err != nil || retryOutcome.Result.MovedTypes != 0 || retryOutcome.Result.MovedRuns != 0 {
+			t.Fatalf("round %d same-account retry failed: outcome=%+v err=%v", round, retryOutcome, err)
+		}
+		if _, err := st.ClaimOwnerLink(ctx, link, otherAcct, now); !errors.Is(err, store.ErrOwnerLinkClaimed) {
+			t.Fatalf("round %d other-account reclaim should fail with ErrOwnerLinkClaimed, got %v", round, err)
+		}
+	}
+}
+
+func TestPostgresSaveMeetingTypeOptimisticConcurrencyAndRollCallConflict(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := t.Context()
+	now := time.Date(2026, 12, 26, 11, 0, 0, 0, time.UTC)
+
+	suffix := uuid.NewString()[:8]
+	owner := model.Owner{Kind: model.OwnerKindAccount, ID: "https://iss|occ-store-" + suffix}
+	typeID := "occ-type-" + suffix
+
+	// Concurrent expectedVersion=0 creates: exactly one wins, the other gets MeetingTypeConflictError.
+	zero := 0
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			condCtx := store.WithSaveMeetingTypeCondition(ctx, store.SaveMeetingTypeCondition{ExpectedVersion: &zero})
+			_, err := st.SaveMeetingType(condCtx, owner, model.MeetingType{
+				ID: typeID, Title: "Creator", YAMLContent: "title: Creator\n", ContentHash: "h0-" + string(rune('a'+idx)),
+			}, now)
+			errs <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	var wins, conflicts int
+	for err := range errs {
+		if err == nil {
+			wins++
+		} else {
+			var mtConflict *store.MeetingTypeConflictError
+			if errors.As(err, &mtConflict) && mtConflict.Current != nil && mtConflict.Current.Version == 1 {
+				conflicts++
+			} else {
+				t.Fatalf("unexpected error in concurrent expectedVersion=0 create: %v", err)
+			}
+		}
+	}
+	if wins != 1 || conflicts != 1 {
+		t.Fatalf("expected 1 win and 1 conflict for expectedVersion=0 race, got wins=%d conflicts=%d", wins, conflicts)
+	}
+
+	// Stale roll call returns *store.RollCallConflictError and preserves newer revision.
+	runID := "rc-conflict-" + suffix
+	p := "s/a"
+	if _, _, err := st.CreateRun(ctx, owner, service.CreateRunParams{
+		Run: model.MeetingRun{
+			ID: runID, TemplateID: typeID, TemplateHash: "h1", ResolvedTemplateYAML: "title: T\n",
+			StartedAt: now, DurationMinutes: 15, ActivePath: &p, ChangeSeq: 1, CreatedAt: now, UpdatedAt: now,
+		},
+		InitialEvent: model.TimingEvent{
+			ID: "init-" + runID, RunID: runID, Seq: 1, Path: p, EventType: model.EventActivated, Timestamp: now, CreatedAt: now,
+		},
+	}); err != nil {
+		t.Fatalf("create run: %v", err)
+	}
+	if _, _, err := st.UpsertRollCall(ctx, owner, service.UpsertRollCallParams{
+		RunID:    runID,
+		Data:     model.RollCallData{Original: []string{"Alice", "Bob"}, Present: []string{"Alice", "Bob"}, Additional: []string{}},
+		Revision: 2,
+		Now:      now,
+	}); err != nil {
+		t.Fatalf("upsert roll call rev 2: %v", err)
+	}
+	_, _, err := st.UpsertRollCall(ctx, owner, service.UpsertRollCallParams{
+		RunID:    runID,
+		Data:     model.RollCallData{Original: []string{"Alice"}, Present: []string{"Alice"}, Additional: []string{}},
+		Revision: 2,
+		Now:      now,
+	})
+	var rcConflict *store.RollCallConflictError
+	if !errors.As(err, &rcConflict) || !errors.Is(err, model.ErrConflict) || rcConflict.Current.Revision != 2 || len(rcConflict.Current.Data.Present) != 2 {
+		t.Fatalf("expected *store.RollCallConflictError with rev 2, got %v", err)
 	}
 }

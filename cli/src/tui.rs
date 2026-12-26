@@ -1,6 +1,11 @@
 //! Browse and write through the same operations as the command line.
+use std::io;
+
 use ratatui::Frame;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+};
+use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::widgets::{Block, List, Paragraph, Wrap};
 
@@ -172,7 +177,9 @@ fn write_estimate(ctx: &Context, reference: &str, input: &str) -> CliResult<()> 
 
 pub fn run(ctx: &Context) -> CliResult<()> {
     let mut terminal = ratatui::try_init()?;
+    let _ = execute!(io::stdout(), EnableBracketedPaste);
     let result = run_loop(ctx, &mut terminal);
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -187,8 +194,19 @@ fn run_loop(ctx: &Context, terminal: &mut ratatui::DefaultTerminal) -> CliResult
     view.loading = false;
     loop {
         terminal.draw(|frame| render(frame, &view))?;
-        let Event::Key(key) = event::read()? else {
-            continue;
+        let key = match event::read()? {
+            Event::Key(key) => key,
+            Event::Paste(text) => {
+                if let Some(input) = &mut view.input {
+                    for ch in text.chars() {
+                        if !ch.is_control() && input.len() < 128 {
+                            input.push(ch);
+                        }
+                    }
+                }
+                continue;
+            }
+            _ => continue,
         };
         if key.kind != KeyEventKind::Press {
             continue;

@@ -11,7 +11,7 @@ import { ImportPanel } from "../components/ImportPanel";
 import { ItemHeader } from "../components/ItemHeader";
 import { Loading, ReadOnlyNotice, WriteError } from "../components/ItemStates";
 import { LiveLine } from "../components/LiveLine";
-import { KeepInMyItems, LinksAndExpiry } from "../components/OwnerSettings";
+import { DeleteItemSection, KeepInMyItems, LinksAndExpiry } from "../components/OwnerSettings";
 import type { DoneWhenData, ItemAccess, Model } from "../data";
 import { modelOf, useModelRun } from "../data/live";
 import { formatDate } from "../lib/dates";
@@ -281,6 +281,7 @@ function ModelOwnerTools({ data, access, model }: { data: DoneWhenData; access: 
         <div className="more__body">
           <KeepInMyItems data={data} access={access} kind="model" meta={model} />
           <LinksAndExpiry data={data} access={access} kind="model" meta={model} />
+          <DeleteItemSection data={data} access={access} kind="model" itemUuid={model.itemUuid} itemName={model.name} />
         </div>
       </details>
     </section>

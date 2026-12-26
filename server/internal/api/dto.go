@@ -46,8 +46,18 @@ type MeetingTypeResponse struct {
 
 // SaveMeetingTypeRequest is the body for PUT /api/v1/meeting-types/{id}.
 type SaveMeetingTypeRequest struct {
-	Title       string `json:"title"`
-	YAMLContent string `json:"yamlContent"`
+	Title             string     `json:"title"`
+	YAMLContent       string     `json:"yamlContent"`
+	ExpectedVersion   *int       `json:"expectedVersion,omitempty"`
+	ExpectedUpdatedAt *time.Time `json:"expectedUpdatedAt,omitempty"`
+}
+
+// MeetingTypeConflictResponse is returned with 409 Conflict when an optimistic concurrency guard fails.
+type MeetingTypeConflictResponse struct {
+	Error      string             `json:"error"`
+	Message    string             `json:"message"`
+	Type       *model.MeetingType `json:"type,omitempty"`
+	ServerTime time.Time          `json:"serverTime"`
 }
 
 // ImportMeetingTypeItem defines one entry in POST /api/v1/meeting-types/import.
@@ -135,6 +145,15 @@ type NoteResponse struct {
 	ServerTime time.Time     `json:"serverTime"`
 }
 
+// NoteConflictResponse is returned with 409 Conflict when a note save has a stale revision.
+type NoteConflictResponse struct {
+	Error      string        `json:"error"`
+	Message    string        `json:"message"`
+	Note       model.RunNote `json:"note"`
+	ChangeSeq  int64         `json:"changeSeq"`
+	ServerTime time.Time     `json:"serverTime"`
+}
+
 // UpsertRollCallRequest is the body for PUT /api/v1/meeting-runs/{id}/roll-call.
 type UpsertRollCallRequest struct {
 	Data     model.RollCallData `json:"data"`
@@ -143,6 +162,15 @@ type UpsertRollCallRequest struct {
 
 // RollCallResponse returns the authoritative stored roll call and run changeSeq.
 type RollCallResponse struct {
+	RollCall   model.RunRollCall `json:"rollCall"`
+	ChangeSeq  int64             `json:"changeSeq"`
+	ServerTime time.Time         `json:"serverTime"`
+}
+
+// RollCallConflictResponse is returned with 409 Conflict when a roll call save has a stale revision.
+type RollCallConflictResponse struct {
+	Error      string            `json:"error"`
+	Message    string            `json:"message"`
 	RollCall   model.RunRollCall `json:"rollCall"`
 	ChangeSeq  int64             `json:"changeSeq"`
 	ServerTime time.Time         `json:"serverTime"`

@@ -163,6 +163,14 @@ paths:
                 $ref: "#/components/schemas/MeetingTypeResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Optimistic concurrency conflict (includes current stored meeting type when present)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MeetingTypeConflictResponse"
     delete:
       summary: Soft-delete a meeting type
       security:
@@ -318,7 +326,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/NoteResponse"
         "409":
-          $ref: "#/components/responses/Conflict"
+          description: Stale revision conflict (returns current note) or finished run rejected mutation
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/NoteConflictResponse"
+                  - $ref: "#/components/schemas/ErrorResponse"
   /api/v1/meeting-runs/{id}/roll-call:
     put:
       summary: Upsert roll call when revision strictly exceeds the stored revision
@@ -341,7 +355,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/RollCallResponse"
         "409":
-          $ref: "#/components/responses/Conflict"
+          description: Stale revision conflict (returns current roll call) or finished run rejected mutation
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/RollCallConflictResponse"
+                  - $ref: "#/components/schemas/ErrorResponse"
   /api/v1/meeting-runs/{id}/ratings:
     put:
       summary: Set (1..10) or clear (null) participant ratings
@@ -388,7 +408,35 @@ paths:
                 $ref: "#/components/schemas/FinishRunResponse"
   /api/v1/meeting-runs/{id}/share-link:
     post:
-      summary: Mint a fresh read-only share token for a run
+      summary: Return the existing read-only share token for a run, or mint/rotate one when absent or rotate=true
+      security:
+        - bearerAuth: []
+        - ownerLinkAuth: []
+      parameters:
+        - $ref: "#/components/parameters/RunID"
+        - in: query
+          name: rotate
+          required: false
+          description: When true, mints a fresh replacement share token and invalidates the previous token
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Active read-only share token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ShareLinkResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/meeting-runs/{id}/share-link/rotate:
+    post:
+      summary: Rotate the read-only share token for a run, invalidating any previously issued token
       security:
         - bearerAuth: []
         - ownerLinkAuth: []
@@ -396,11 +444,15 @@ paths:
         - $ref: "#/components/parameters/RunID"
       responses:
         "200":
-          description: Share token returned once
+          description: Newly minted replacement share token
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ShareLinkResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
   /api/v1/meeting-runs/{id}/realtime-grant:
     post:
       summary: Mint a short-lived listen-only Custd realtime grant for a run
@@ -553,6 +605,23 @@ paths:
                 $ref: "#/components/schemas/AppItemRead"
         "400":
           $ref: "#/components/responses/AppProblemBadRequest"
+        "401":
+          $ref: "#/components/responses/AppProblemUnauthorized"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
+    delete:
+      summary: Permanently delete an item and all of its child records
+      tags: [App Items]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+      responses:
+        "204":
+          description: Item deleted
         "401":
           $ref: "#/components/responses/AppProblemUnauthorized"
         "403":
@@ -717,6 +786,25 @@ paths:
           $ref: "#/components/responses/AppProblemBadRequest"
         "403":
           $ref: "#/components/responses/AppProblemForbidden"
+  /api/v1/app/item/measurements/{observationUuid}:
+    delete:
+      summary: Delete a single measurement observation from a counter item
+      tags: [App Measurements]
+      security:
+        - bearerAuth: []
+        - userTokenAuth: []
+      parameters:
+        - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/ObservationUUID"
+      responses:
+        "204":
+          description: Measurement observation deleted
+        "401":
+          $ref: "#/components/responses/AppProblemUnauthorized"
+        "403":
+          $ref: "#/components/responses/AppProblemForbidden"
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
   /api/v1/app/item/measurements/csv:
     post:
       summary: Bulk import measurements from two-column CSV text
@@ -1421,6 +1509,13 @@ components:
       schema:
         type: string
         format: uuid
+    ObservationUUID:
+      in: path
+      name: observationUuid
+      required: true
+      schema:
+        type: string
+        format: uuid
     AppRunUUID:
       in: path
       name: runUuid
@@ -1554,6 +1649,7 @@ components:
       required: [movedTypes, skippedConflictTypes, movedRuns, updatedSessionState]
       properties:
         movedTypes: { type: integer }
+        renamedConflictTypes: { type: integer }
         skippedConflictTypes: { type: integer }
         movedRuns: { type: integer }
         updatedSessionState: { type: boolean }
@@ -1606,6 +1702,22 @@ components:
       properties:
         title: { type: string }
         yamlContent: { type: string }
+        expectedVersion:
+          type: integer
+          minimum: 0
+          description: Optional optimistic concurrency guard; when set, fails with 409 if the stored version differs (0 requires the type not to exist yet)
+        expectedUpdatedAt:
+          type: string
+          format: date-time
+          description: Optional optimistic concurrency guard; when set, fails with 409 if the stored updatedAt timestamp differs
+    MeetingTypeConflictResponse:
+      type: object
+      required: [error, message, serverTime]
+      properties:
+        error: { type: string }
+        message: { type: string }
+        type: { $ref: "#/components/schemas/MeetingType" }
+        serverTime: { type: string, format: date-time }
     ImportMeetingTypeItem:
       type: object
       additionalProperties: false
@@ -1800,6 +1912,15 @@ components:
         note: { $ref: "#/components/schemas/RunNote" }
         changeSeq: { type: integer, format: int64 }
         serverTime: { type: string, format: date-time }
+    NoteConflictResponse:
+      type: object
+      required: [error, message, note, changeSeq, serverTime]
+      properties:
+        error: { type: string }
+        message: { type: string }
+        note: { $ref: "#/components/schemas/RunNote" }
+        changeSeq: { type: integer, format: int64 }
+        serverTime: { type: string, format: date-time }
     UpsertRollCallRequest:
       type: object
       additionalProperties: false
@@ -1811,6 +1932,15 @@ components:
       type: object
       required: [rollCall, changeSeq, serverTime]
       properties:
+        rollCall: { $ref: "#/components/schemas/RunRollCall" }
+        changeSeq: { type: integer, format: int64 }
+        serverTime: { type: string, format: date-time }
+    RollCallConflictResponse:
+      type: object
+      required: [error, message, rollCall, changeSeq, serverTime]
+      properties:
+        error: { type: string }
+        message: { type: string }
         rollCall: { $ref: "#/components/schemas/RunRollCall" }
         changeSeq: { type: integer, format: int64 }
         serverTime: { type: string, format: date-time }

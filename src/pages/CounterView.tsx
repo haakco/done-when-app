@@ -1,5 +1,5 @@
 import { ArrivalHistogram, ForecastChart } from "@haakco/custd-react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useId, useState } from "react";
 import { useLocation } from "react-router";
 import { AlertsPanel } from "../components/AlertsPanel";
@@ -13,7 +13,7 @@ import { DownloadMenu } from "../components/DownloadMenu";
 import { ImportPanel } from "../components/ImportPanel";
 import { AddMeasurementForm } from "../components/MeasurementForms";
 import { MethodField } from "../components/MethodField";
-import { KeepInMyItems, LinksAndExpiry } from "../components/OwnerSettings";
+import { DeleteItemSection, KeepInMyItems, LinksAndExpiry } from "../components/OwnerSettings";
 import { Progress } from "../components/Progress";
 import { ItemHeader } from "../components/ItemHeader";
 import { StatusBadge } from "../components/StatusBadge";
@@ -81,7 +81,14 @@ export function CounterView({ data, access, read, live: itemLive, showOwnerTools
             {summary.detail ? <p className="summary__detail">{summary.detail}</p> : null}
           </>
         )}
-        <Progress label="Progress to target" current={counter.latestValue} start={counter.startValue} target={counter.targetValue} unit={counter.unit} />
+        <Progress
+          label="Progress to target"
+          current={counter.latestValue}
+          start={counter.startValue}
+          target={counter.targetValue}
+          unit={counter.unit}
+          percent={counter.progressPercent}
+        />
         <RateLine measurements={counter.measurements} unit={counter.unit} />
         {latest ? <p className="small">Latest measurement: {latest.value.toLocaleString()} {counter.unit} on {formatDate(latest.measuredAt)}.</p> : null}
         {!guessing && !tv && book.guesses.length > 0 ? (
@@ -105,7 +112,17 @@ export function CounterView({ data, access, read, live: itemLive, showOwnerTools
           refresh={() => { itemLive.refresh(); live.refresh(); }}
         />
       ) : null}
-      {showOwnerTools ? <CounterOwnerTools data={data} access={access} counter={counter} /> : null}
+      {showOwnerTools ? (
+        <CounterOwnerTools
+          data={data}
+          access={access}
+          counter={counter}
+          refresh={() => {
+            itemLive.refresh();
+            live.refresh();
+          }}
+        />
+      ) : null}
     </article>
   );
 }
@@ -310,7 +327,125 @@ function MeasurementImport({ data, access, counter }: { data: DoneWhenData; acce
   );
 }
 
-function CounterOwnerTools({ data, access, counter }: { data: DoneWhenData; access: ItemAccess; counter: Counter }) {
+function MeasurementHistoryList({
+  data,
+  access,
+  counter,
+  refresh,
+}: {
+  data: DoneWhenData;
+  access: ItemAccess;
+  counter: Counter;
+  refresh: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const listQuery = useQuery({
+    queryKey: ["counter-measurements", counter.itemUuid, counter.measurements.length, counter.updatedAt],
+    queryFn: () => data.listMeasurements(access),
+  });
+  const del = useMutation({
+    mutationFn: (observationUuid: string) =>
+      data.deleteMeasurement(
+        access,
+        observationUuid,
+        { method: counter.method, forecastFrom: counter.forecast?.forecastFrom ?? null },
+        Math.max(0, counter.measurements.length - 1),
+      ),
+    onSuccess: async () => {
+      setConfirmingId(null);
+      await queryClient.invalidateQueries({ queryKey: ["counter-measurements", counter.itemUuid] });
+      refresh();
+    },
+  });
+
+  const rows = listQuery.data?.rows ?? [];
+
+  return (
+    <div className="stack">
+      {listQuery.isPending ? <p role="status" className="small muted">Loading measurements…</p> : null}
+      <WriteError error={listQuery.error ?? del.error} />
+      {rows.length === 0 && !listQuery.isPending ? (
+        <p className="small muted">No measurements recorded yet.</p>
+      ) : null}
+      {rows.length > 0 ? (
+        <div className="table-scroll">
+          <table className="estimates" aria-label="Recorded measurements">
+            <thead>
+              <tr>
+                <th scope="col">Measured</th>
+                <th scope="col">Value</th>
+                <th scope="col">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {[...rows]
+                .sort((a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt))
+                .map((row) => (
+                  <tr key={row.observationUuid}>
+                    <td>{formatDate(row.observedAt)}</td>
+                    <td className="numeric">
+                      {row.value.toLocaleString("en")}
+                      {counter.unit ? ` ${counter.unit}` : ""}
+                    </td>
+                    <td>
+                      {confirmingId === row.observationUuid ? (
+                        <div className="button-row" role="alertdialog" aria-label={`Confirm delete measurement ${row.value}`}>
+                          <button
+                            type="button"
+                            className="button button--danger"
+                            disabled={del.isPending}
+                            onClick={() => {
+                              del.mutate(row.observationUuid);
+                            }}
+                          >
+                            {del.isPending ? "Deleting…" : "Confirm delete"}
+                          </button>
+                          <button
+                            type="button"
+                            className="button button--quiet"
+                            disabled={del.isPending}
+                            onClick={() => {
+                              setConfirmingId(null);
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="button button--quiet"
+                          disabled={del.isPending}
+                          onClick={() => {
+                            setConfirmingId(row.observationUuid);
+                          }}
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function CounterOwnerTools({
+  data,
+  access,
+  counter,
+  refresh,
+}: {
+  data: DoneWhenData;
+  access: ItemAccess;
+  counter: Counter;
+  refresh: () => void;
+}) {
   const reopen = useMutation({ mutationFn: () => data.reopenCounter(access) });
   return (
     <section className="section owner-tools" aria-labelledby="owner-heading">
@@ -324,6 +459,12 @@ function CounterOwnerTools({ data, access, counter }: { data: DoneWhenData; acce
           <WriteError error={reopen.error} />
         </div>
       ) : null}
+      <details className="more">
+        <summary>Measurements ({counter.measurements.length})</summary>
+        <div className="more__body">
+          <MeasurementHistoryList data={data} access={access} counter={counter} refresh={refresh} />
+        </div>
+      </details>
       <details className="more">
         <summary>Import measurements</summary>
         <div className="more__body">
@@ -347,6 +488,7 @@ function CounterOwnerTools({ data, access, counter }: { data: DoneWhenData; acce
         <div className="more__body">
           <KeepInMyItems data={data} access={access} kind="counter" meta={counter} />
           <LinksAndExpiry data={data} access={access} kind="counter" meta={counter} />
+          <DeleteItemSection data={data} access={access} kind="counter" itemUuid={counter.itemUuid} itemName={counter.name} />
         </div>
       </details>
     </section>

@@ -103,20 +103,31 @@ impl MeetingApiClient {
         self
     }
 
-    /// Construct a client from a `ClientSession`, resolving any active bearer token.
+    /// Construct a client from a `ClientSession`, enforcing a single identity per command:
+    /// when an explicit owner token is configured, only that owner token is used and any
+    /// signed-in Bearer session is ignored.
     pub fn from_session(session: &ClientSession) -> ClientResult<Self> {
+        if let Some(owner) = session.owner_token() {
+            return Ok(Self::new(
+                session.api_base_url(),
+                None,
+                Some(owner.to_owned()),
+            ));
+        }
         let bearer = session.access_token()?;
-        let owner = session.owner_token().map(ToOwned::to_owned);
-        Ok(Self::new(session.api_base_url(), bearer, owner))
+        Ok(Self::new(session.api_base_url(), bearer, None))
     }
 
     /// Construct a lazy client from an `Arc<ClientSession>` without making any network or
-    /// discovery calls up front. Access tokens are fetched and refreshed on demand.
+    /// discovery calls up front. When an explicit owner token is configured, only that owner
+    /// token is used; otherwise access tokens are fetched and refreshed on demand.
     pub fn from_session_lazy(session: Arc<ClientSession>) -> Self {
         let base_url = session.api_base_url().to_owned();
-        let owner = session.owner_token().map(ToOwned::to_owned);
+        if let Some(owner) = session.owner_token() {
+            return Self::new(base_url, None, Some(owner.to_owned()));
+        }
         let provider_session = Arc::clone(&session);
-        Self::new(base_url, None, owner)
+        Self::new(base_url, None, None)
             .with_token_provider(move || provider_session.access_token_for_sync())
     }
 
@@ -342,7 +353,11 @@ impl MeetingApiClient {
     where
         F: FnMut(Option<&str>) -> ClientResult<ureq::http::Response<ureq::Body>>,
     {
-        let uses_bearer = !matches!(mode, AuthMode::None);
+        let uses_bearer = match mode {
+            AuthMode::None => false,
+            AuthMode::Owner => self.owner_token.is_none(),
+            AuthMode::AccountWithOwnerLink(_) => true,
+        };
         let initial_bearer = if uses_bearer {
             self.resolve_bearer()?
         } else {
@@ -367,10 +382,10 @@ impl MeetingApiClient {
         match mode {
             AuthMode::None => Ok(req),
             AuthMode::Owner => {
-                if let Some(bearer) = bearer_override {
-                    req = req.header("Authorization", &format!("Bearer {bearer}"));
-                } else if let Some(owner) = &self.owner_token {
+                if let Some(owner) = &self.owner_token {
                     req = req.header(OWNER_TOKEN_HEADER, owner);
+                } else if let Some(bearer) = bearer_override {
+                    req = req.header("Authorization", &format!("Bearer {bearer}"));
                 }
                 Ok(req)
             }

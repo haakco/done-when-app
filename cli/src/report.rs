@@ -4,8 +4,8 @@ use serde::Serialize;
 
 use crate::links::ItemKind;
 use crate::ops::{
-    AddReport, ClaimReport, CreatedReport, EntryReport, EstimateReport, ItemReport, ListReport,
-    LoginReport, ShareReport, StatusReport,
+    AddReport, ClaimReport, CreatedReport, DeleteReport, EntryReport, EstimateReport, ItemReport,
+    ListReport, LoginReport, ShareReport, SignOutReport, StatusReport,
 };
 
 pub trait Report: Serialize {
@@ -218,5 +218,29 @@ impl Report for EntryReport {
 impl Report for LoginReport {
     fn text(&self) -> String {
         format!("Signed in to {}", self.host)
+    }
+}
+
+impl Report for SignOutReport {
+    fn text(&self) -> String {
+        if self.discarded_ops > 0 {
+            format!(
+                "Signed out of {} (discarded {} unsent offline change(s))",
+                self.host, self.discarded_ops
+            )
+        } else {
+            format!("Signed out of {}", self.host)
+        }
+    }
+}
+
+impl Report for DeleteReport {
+    fn text(&self) -> String {
+        format!(
+            "Deleted {} {:?} ({})",
+            self.kind.label(),
+            self.name,
+            self.item_uuid
+        )
     }
 }

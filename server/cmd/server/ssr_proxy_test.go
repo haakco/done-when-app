@@ -1,13 +1,36 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func TestBuildRootHandlerWithSSRProxiesDynamicHTMLAndKeepsAPIOnGo(t *testing.T) {
 	t.Parallel()
@@ -84,5 +107,232 @@ func TestBuildRootHandlerWithSSRProxiesDynamicHTMLAndKeepsAPIOnGo(t *testing.T) 
 		if apiRec.Code != http.StatusOK || apiRec.Body.String() != tc.want {
 			t.Fatalf("GET %s = (%d, %q), want (200, %q)", tc.path, apiRec.Code, apiRec.Body.String(), tc.want)
 		}
+	}
+}
+
+func TestSSRProxyAbortedMidStreamDoesNotLog200(t *testing.T) {
+	t.Parallel()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 4096\r\n\r\n<!doctype html><html><body>partial")
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	t.Cleanup(upstream.Close)
+
+	var logBuf lockedBuffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	ssrProxy, err := buildSSRProxyHandler(upstream.URL, logger)
+	if err != nil {
+		t.Fatalf("buildSSRProxyHandler: %v", err)
+	}
+	handler := buildRootHandlerWithSSR(http.NewServeMux(), http.NewServeMux(), ssrProxy, logger, noopErrorReporter{})
+	frontend := httptest.NewServer(handler)
+	t.Cleanup(frontend.Close)
+
+	resp, err := frontend.Client().Get(frontend.URL + "/meet/share/secret-abort-token-99999999")
+	if err == nil {
+		_, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr == nil {
+			t.Fatal("expected aborted SSR stream to fail client body read, got clean EOF")
+		}
+	}
+	// Close frontend to ensure the server handler goroutine has finished flushing logs.
+	frontend.Close()
+
+	logs := logBuf.String()
+	if strings.Contains(logs, "secret-abort-token-99999999") {
+		t.Fatalf("aborted SSR log leaked share token:\n%s", logs)
+	}
+	var sawRequestLog bool
+	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
+		if line == "" {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("invalid json log line %q: %v", line, err)
+		}
+		if entry["msg"] == "http_request" {
+			sawRequestLog = true
+			if status, _ := entry["status"].(float64); status == http.StatusOK {
+				t.Fatalf("aborted SSR response MUST NOT log status 200:\n%s", logs)
+			}
+			if level, _ := entry["level"].(string); level != "ERROR" {
+				t.Fatalf("aborted SSR response must log at ERROR level, got %q:\n%s", level, logs)
+			}
+		}
+	}
+	if !sawRequestLog {
+		t.Fatalf("expected http_request log entry, got:\n%s", logs)
+	}
+}
+
+func TestSSRProxyUnreachableAnd5xxReturnCleanHTMLAndRobotsTxt(t *testing.T) {
+	t.Parallel()
+
+	// Closed upstream simulates SSR container down.
+	closedUpstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closedUpstream.URL
+	closedUpstream.Close()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	ssrProxy, err := buildSSRProxyHandler(closedURL, logger)
+	if err != nil {
+		t.Fatalf("buildSSRProxyHandler: %v", err)
+	}
+	handler := buildRootHandlerWithSSR(http.NewServeMux(), http.NewServeMux(), ssrProxy, logger, noopErrorReporter{})
+
+	// HTML route returns clean 503 HTML with Retry-After, never raw JSON 502.
+	req := httptest.NewRequest(http.MethodGet, "https://done-when.custd.dev/mine", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /mine when SSR down: status = %d, want 503 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("GET /mine when SSR down: Content-Type = %q, want text/html", ct)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("GET /mine when SSR down: missing Retry-After header")
+	}
+	if !strings.Contains(strings.ToLower(rec.Body.String()), "<!doctype html>") {
+		t.Fatalf("GET /mine when SSR down: body is not clean HTML: %q", rec.Body.String())
+	}
+
+	// /robots.txt returns clean text/plain robots.txt even when SSR is down.
+	robotsReq := httptest.NewRequest(http.MethodGet, "https://done-when.custd.dev/robots.txt", nil)
+	robotsRec := httptest.NewRecorder()
+	handler.ServeHTTP(robotsRec, robotsReq)
+	if robotsRec.Code != http.StatusOK {
+		t.Fatalf("GET /robots.txt when SSR down: status = %d, want 200", robotsRec.Code)
+	}
+	if ct := robotsRec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Fatalf("GET /robots.txt: Content-Type = %q, want text/plain", ct)
+	}
+	if !strings.Contains(robotsRec.Body.String(), "User-agent:") {
+		t.Fatalf("GET /robots.txt body = %q, want robots rules", robotsRec.Body.String())
+	}
+
+	// Upstream returning 502/503/504 also serves clean HTML fallback instead of raw upstream error.
+	for _, code := range []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+		errUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			_, _ = io.WriteString(w, `{"error":"upstream_bad"}`)
+		}))
+		proxy5xx, err := buildSSRProxyHandler(errUpstream.URL, logger)
+		if err != nil {
+			errUpstream.Close()
+			t.Fatalf("buildSSRProxyHandler(%d): %v", code, err)
+		}
+		h5xx := buildRootHandlerWithSSR(http.NewServeMux(), http.NewServeMux(), proxy5xx, logger, noopErrorReporter{})
+		r := httptest.NewRequest(http.MethodGet, "https://done-when.custd.dev/", nil)
+		w := httptest.NewRecorder()
+		h5xx.ServeHTTP(w, r)
+		errUpstream.Close()
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("upstream %d: got status %d, want 503", code, w.Code)
+		}
+		if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+			t.Fatalf("upstream %d: got Content-Type %q, want text/html", code, ct)
+		}
+	}
+}
+
+func TestSSRProxyHungUpstreamTimesOutQuicklyAndServesHTML(t *testing.T) {
+	t.Parallel()
+
+	unblock := make(chan struct{})
+	hungUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		close(unblock)
+		hungUpstream.Close()
+	})
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	ssrProxy, err := buildSSRProxyHandlerWithOptions(hungUpstream.URL, logger, ssrProxyOptions{
+		DialTimeout:           100 * time.Millisecond,
+		ResponseHeaderTimeout: 120 * time.Millisecond,
+		RequestTimeout:        300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("buildSSRProxyHandlerWithOptions: %v", err)
+	}
+	handler := buildRootHandlerWithSSR(http.NewServeMux(), http.NewServeMux(), ssrProxy, logger, noopErrorReporter{})
+
+	start := time.Now()
+	req := httptest.NewRequest(http.MethodGet, "https://done-when.custd.dev/meet/run-1", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if elapsed > 2*time.Second {
+		t.Fatalf("hung SSR upstream did not time out quickly: elapsed=%v", elapsed)
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("hung SSR status = %d, want 503 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("hung SSR Content-Type = %q, want text/html", ct)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("hung SSR missing Retry-After header")
+	}
+}
+
+func TestSSRProxyServesStaticSPAShellWhenConfiguredAndSSRDown(t *testing.T) {
+	t.Parallel()
+
+	staticDir := t.TempDir()
+	clientDir := filepath.Join(staticDir, "client")
+	if err := os.MkdirAll(clientDir, 0o755); err != nil {
+		t.Fatalf("mkdir static client dir: %v", err)
+	}
+	const wantShell = "<!doctype html><html><body><div id=\"root\">Static SPA Shell</div></body></html>"
+	if err := os.WriteFile(filepath.Join(clientDir, "index.html"), []byte(wantShell), 0o644); err != nil {
+		t.Fatalf("write static index.html: %v", err)
+	}
+
+	closedUpstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closedUpstream.URL
+	closedUpstream.Close()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	ssrProxy, err := buildSSRProxyHandlerWithOptions(closedURL, logger, ssrProxyOptions{
+		StaticFallbackDir: staticDir,
+	})
+	if err != nil {
+		t.Fatalf("buildSSRProxyHandlerWithOptions: %v", err)
+	}
+	handler := buildRootHandlerWithSSR(http.NewServeMux(), http.NewServeMux(), ssrProxy, logger, noopErrorReporter{})
+
+	req := httptest.NewRequest(http.MethodGet, "https://done-when.custd.dev/mine", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("static fallback status = %d, want 200", rec.Code)
+	}
+	if rec.Body.String() != wantShell {
+		t.Fatalf("static fallback body = %q, want %q", rec.Body.String(), wantShell)
+	}
+	if rec.Header().Get("X-Robots-Tag") != "noindex" {
+		t.Fatalf("static fallback missing X-Robots-Tag=noindex, got %q", rec.Header().Get("X-Robots-Tag"))
 	}
 }

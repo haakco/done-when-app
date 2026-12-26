@@ -25,11 +25,14 @@ pub use dto::{
 };
 pub use error::{ClientError, ClientResult};
 pub use http_proxy::{RawHttpHeader, RawHttpResponse};
-pub use import::{ImportReport, import_workspace};
+pub use import::{
+    ImportConflict, ImportFailure, ImportOptions, ImportReport, import_workspace,
+    import_workspace_with_options,
+};
 pub use items_api::{
     APP_ITEM_KIND_PLAN, AppItemRead, AppPlanForecast, AppPlanSummary, DoneWhenItemLink,
     DoneWhenItemsClient, USER_TOKEN_HEADER,
 };
 pub use local_store::{LocalRunSnapshot, LocalStore, OutboxOp, OutboxOpKind};
-pub use session::{ClientSession, DEFAULT_HOST, fetch_card};
+pub use session::{ClientSession, DEFAULT_HOST, account_identity_from_token, fetch_card};
 pub use sync::{FlushReport, SyncClient};

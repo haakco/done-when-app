@@ -7,7 +7,7 @@ import { Field } from "../components/Field";
 import { useSession } from "../components/Session";
 import { ItemHeader } from "../components/ItemHeader";
 import { WriteError } from "../components/ItemStates";
-import { KeepInMyItems, LinksAndExpiry } from "../components/OwnerSettings";
+import { DeleteItemSection, KeepInMyItems, LinksAndExpiry } from "../components/OwnerSettings";
 import type { CreatedItem, DoneWhenData, ItemAccess, MyItem } from "../data";
 import { projectOf, useCounter, useItemRead } from "../data/live";
 import { itemKindOf, itemNameOf, metaOf } from "../data/mappers";
@@ -137,6 +137,7 @@ function PlanContent({ data, access, read, live, showOwnerTools, plan }: ItemVie
             <div className="more__body">
               <KeepInMyItems data={data} access={access} kind="plan" meta={meta} />
               <LinksAndExpiry data={data} access={access} kind="plan" meta={meta} />
+              <DeleteItemSection data={data} access={access} kind="plan" itemUuid={meta.itemUuid} itemName={itemNameOf(read)} />
             </div>
           </details>
         </>

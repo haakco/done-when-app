@@ -568,6 +568,10 @@ export class DoneWhenItemsClient {
     return normalizeItemRead(await this.write<AppItemRead>(access, "PATCH", ITEM_PATH, request));
   }
 
+  async deleteItem(access: AppItemAccess): Promise<void> {
+    await this.write<null>(access, "DELETE", ITEM_PATH);
+  }
+
   async addEntry(access: AppItemAccess, request: AppLinkCollectionEntryAddRequest): Promise<AppLinkCollectionEntry> {
     return this.write<AppLinkCollectionEntry>(access, "POST", `${ITEM_PATH}/entries`, request);
   }
@@ -594,6 +598,14 @@ export class DoneWhenItemsClient {
   async importMeasurementsCsv(access: AppItemAccess, csv: string): Promise<AppMeasurementBulkResponse> {
     const res = await this.write<AppMeasurementBulkResponse>(access, "POST", `${ITEM_PATH}/measurements/csv`, { csv });
     return normalizeMeasurementBulk(res);
+  }
+
+  async deleteMeasurement(access: AppItemAccess, observationUuid: string): Promise<void> {
+    await this.write<null>(
+      access,
+      "DELETE",
+      `${ITEM_PATH}/measurements/${encodeURIComponent(observationUuid)}`,
+    );
   }
 
   async listRuns(access: AppItemAccess, options: PageOptions = {}): Promise<AppItemRunPage> {

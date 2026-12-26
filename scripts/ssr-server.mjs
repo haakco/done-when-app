@@ -1,4 +1,4 @@
-import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants as fsConstants, createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { extname, resolve, sep } from "node:path";
@@ -7,10 +7,14 @@ import { pathToFileURL } from "node:url";
 export const SSR_DATA_ELEMENT_ID = "__DONE_WHEN_SSR_DATA__";
 export const OWNER_TOKEN_HEADER = "x-donewhen-owner-token";
 export const OWNER_TOKEN_COOKIE = "done_when_owner_token";
+export const DEFAULT_API_TIMEOUT_MS = 2000;
+export const DEFAULT_CANONICAL_ORIGIN = "https://done-when.custd.dev";
 
 const EMPTY_ROOT = '<div id="root"></div>';
 const TITLE_TAG = /<title>[^<]*<\/title>/;
 const DESCRIPTION_TAG = /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/;
+const CANONICAL_TAG = /<link\s+[^>]*rel=["']canonical["'][^>]*\/?>/i;
+const HEAD_CLOSE_TAG = /<\/head>/i;
 const BODY_CLOSE_TAG = /<\/body>/i;
 
 const PRERENDERED_PUBLIC_FILES = new Map([
@@ -140,20 +144,128 @@ function isNoReferrerRoute(pathname) {
   return NO_REFERRER_PREFIXES.some((prefix) => pathname.startsWith(prefix));
 }
 
-function securityHeadersFor(pathname) {
+function securityHeadersFor(pathname, forceNoIndex = false) {
   const headers = {
     "X-Content-Type-Options": "nosniff",
   };
   if (!pathname.startsWith(EMBED_PREFIX)) {
     headers["X-Frame-Options"] = "DENY";
   }
-  if (isNoIndexRoute(pathname)) {
+  if (forceNoIndex || isNoIndexRoute(pathname)) {
     headers["X-Robots-Tag"] = "noindex";
   }
   if (isNoReferrerRoute(pathname)) {
     headers["Referrer-Policy"] = "no-referrer";
   }
   return headers;
+}
+
+function isLoopbackHost(host) {
+  const cleaned = host.trim().toLowerCase();
+  if (cleaned.startsWith("[")) {
+    const end = cleaned.indexOf("]");
+    const bare = end > 0 ? cleaned.slice(1, end) : cleaned;
+    return bare === "::1";
+  }
+  const colonIdx = cleaned.indexOf(":");
+  const hostname = colonIdx >= 0 ? cleaned.slice(0, colonIdx) : cleaned;
+  return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1";
+}
+
+function resolveRequestHost(req) {
+  const rawPublic = req.headers["x-donewhen-public-host"];
+  const publicValue = Array.isArray(rawPublic) ? rawPublic[0] : rawPublic;
+  if (typeof publicValue === "string" && publicValue.trim().length > 0) {
+    const first = publicValue.split(",")[0]?.trim().toLowerCase() ?? "";
+    if (first.length > 0) return { host: first, forwarded: true };
+  }
+  const rawForwarded = req.headers["x-forwarded-host"];
+  const forwardedValue = Array.isArray(rawForwarded) ? rawForwarded[0] : rawForwarded;
+  if (typeof forwardedValue === "string" && forwardedValue.trim().length > 0) {
+    const first = forwardedValue.split(",")[0]?.trim().toLowerCase() ?? "";
+    if (first.length > 0) return { host: first, forwarded: true };
+  }
+  const rawHost = req.headers.host;
+  const hostValue = typeof rawHost === "string" ? rawHost.trim().toLowerCase() : "";
+  return { host: hostValue, forwarded: false };
+}
+
+function isNonCanonicalHostRequest(req, canonicalHost) {
+  const { host, forwarded } = resolveRequestHost(req);
+  if (!host) return false;
+  if (!forwarded && isLoopbackHost(host) && !isLoopbackHost(canonicalHost)) {
+    return false;
+  }
+  return host !== canonicalHost;
+}
+
+function extractHeadTagContent(html, pattern, fallback) {
+  const match = html.match(pattern);
+  const raw = match?.[1]?.trim();
+  return raw && raw.length > 0 ? raw : fallback;
+}
+
+function injectCanonicalShareMeta(html, canonicalOriginClean, normalizedPath) {
+  if (/<meta\s+[^>]*property=["']og:image["']/i.test(html)) {
+    return html;
+  }
+  const title = extractHeadTagContent(html, /<title>([^<]*)<\/title>/i, "Done When?");
+  const description = extractHeadTagContent(
+    html,
+    /<meta\s+name=["']description["']\s+content=["']([^"']*)["']/i,
+    "Count your progress, get an honest forecast, share one link.",
+  );
+  const ogPath = PRERENDERED_PUBLIC_FILES.has(normalizedPath) ? normalizedPath : "/";
+  const pageUrl = `${canonicalOriginClean}${ogPath}`;
+  const imageUrl = `${canonicalOriginClean}/.well-known/custd-card/site.png`;
+  const tags = [
+    `<meta property="og:title" content="${escapeHtmlAttribute(title)}" />`,
+    `<meta property="og:description" content="${escapeHtmlAttribute(description)}" />`,
+    `<meta property="og:image" content="${escapeHtmlAttribute(imageUrl)}" />`,
+    `<meta property="og:image:width" content="1200" />`,
+    `<meta property="og:image:height" content="630" />`,
+    `<meta property="og:url" content="${escapeHtmlAttribute(pageUrl)}" />`,
+    `<meta property="og:type" content="website" />`,
+    `<meta property="og:site_name" content="Done When?" />`,
+    `<meta name="twitter:card" content="summary_large_image" />`,
+    `<meta name="twitter:title" content="${escapeHtmlAttribute(title)}" />`,
+    `<meta name="twitter:description" content="${escapeHtmlAttribute(description)}" />`,
+    `<meta name="twitter:image" content="${escapeHtmlAttribute(imageUrl)}" />`,
+  ].join("\n  ");
+  if (HEAD_CLOSE_TAG.test(html)) {
+    return html.replace(HEAD_CLOSE_TAG, (match) => `  ${tags}\n${match}`);
+  }
+  return `${tags}\n${html}`;
+}
+
+function injectCanonicalLink(html, canonicalUrl) {
+  const canonicalTag = `<link rel="canonical" href="${escapeHtmlAttribute(canonicalUrl)}" />`;
+  if (CANONICAL_TAG.test(html)) {
+    return html.replace(CANONICAL_TAG, () => canonicalTag);
+  }
+  if (HEAD_CLOSE_TAG.test(html)) {
+    return html.replace(HEAD_CLOSE_TAG, (match) => `  ${canonicalTag}\n${match}`);
+  }
+  return `${canonicalTag}\n${html}`;
+}
+
+function createTimeoutFetch(timeoutMs) {
+  return (input, init) => {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = init?.signal
+      ? AbortSignal.any([init.signal, timeoutSignal])
+      : timeoutSignal;
+    return globalThis.fetch(input, { ...init, signal });
+  };
+}
+
+function isReadableFile(filePath) {
+  try {
+    accessSync(filePath, fsConstants.R_OK);
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
 }
 
 function safeResolveUnder(rootDir, relativePath) {
@@ -188,8 +300,8 @@ function serveFile(
   createReadStream(filePath).pipe(res);
 }
 
-function sendNotFound(res, distDir, normalizedPath = "/404", isHead = false) {
-  const headers = securityHeadersFor(normalizedPath);
+function sendNotFound(res, distDir, normalizedPath = "/404", isHead = false, forceNoIndex = false) {
+  const headers = securityHeadersFor(normalizedPath, forceNoIndex);
   const notFoundFile = safeResolveUnder(distDir, "404.html");
   if (notFoundFile && existsSync(notFoundFile) && statSync(notFoundFile).isFile()) {
     serveFile(res, notFoundFile, 404, "no-store", headers, isHead);
@@ -263,7 +375,7 @@ function proxyApiRequest(req, res, apiOriginUrl) {
   req.pipe(upstreamReq);
 }
 
-function injectSsrDocument(shell, result) {
+function injectSsrDocument(shell, result, canonicalOriginClean, normalizedPath, canonicalUrl = null) {
   const safeJson = String(result.dehydratedStateJson ?? "{}").replace(/</g, "\\u003c");
   const titleTag = `<title>${escapeHtmlText(result.title)}</title>`;
   const descriptionTag = `<meta name="description" content="${escapeHtmlAttribute(result.description)}" />`;
@@ -275,6 +387,10 @@ function injectSsrDocument(shell, result) {
   }
   if (DESCRIPTION_TAG.test(html)) {
     html = html.replace(DESCRIPTION_TAG, () => descriptionTag);
+  }
+  html = injectCanonicalShareMeta(html, canonicalOriginClean, normalizedPath);
+  if (canonicalUrl) {
+    html = injectCanonicalLink(html, canonicalUrl);
   }
   if (!html.includes(EMPTY_ROOT)) {
     throw new Error(`app.html is missing ${EMPTY_ROOT}`);
@@ -293,17 +409,46 @@ export function createSsrServer({
   apiOrigin = "http://127.0.0.1:8080",
   entryServerPath,
   renderApp,
+  apiTimeoutMs = DEFAULT_API_TIMEOUT_MS,
+  canonicalOrigin = process.env.CANONICAL_ORIGIN ?? DEFAULT_CANONICAL_ORIGIN,
 } = {}) {
   const resolvedDistDir = resolve(distDir);
   const apiOriginUrl = new URL(apiOrigin);
+  const canonicalUrlObj = new URL(canonicalOrigin);
+  const canonicalOriginClean = canonicalUrlObj.origin;
+  const canonicalHost = canonicalUrlObj.host.toLowerCase();
+  const ssrFetchImpl = createTimeoutFetch(apiTimeoutMs);
   let cachedAppShell = null;
   let cachedRenderApp = renderApp ?? null;
 
-  async function loadRenderApp() {
-    if (cachedRenderApp) return cachedRenderApp;
-    const targetPath = entryServerPath
+  function resolveEntryServerPath() {
+    return entryServerPath
       ? resolve(entryServerPath)
       : resolve(resolvedDistDir, "ssr/entry-server.js");
+  }
+
+  function checkBuildHealth() {
+    const missing = [];
+    const appShellPath = resolve(resolvedDistDir, "app.html");
+    const clientNestedIndex = resolve(resolvedDistDir, "client/index.html");
+    const rootIndex = resolve(resolvedDistDir, "index.html");
+    const htmlTemplatePath = existsSync(clientNestedIndex) ? clientNestedIndex : rootIndex;
+
+    if (!isReadableFile(appShellPath)) {
+      missing.push("app.html");
+    }
+    if (!isReadableFile(htmlTemplatePath)) {
+      missing.push("index.html");
+    }
+    if (!renderApp && !isReadableFile(resolveEntryServerPath())) {
+      missing.push("ssr/entry-server.js");
+    }
+    return missing;
+  }
+
+  async function loadRenderApp() {
+    if (cachedRenderApp) return cachedRenderApp;
+    const targetPath = resolveEntryServerPath();
     const mod = await import(pathToFileURL(targetPath).href);
     if (typeof mod.renderApp !== "function") {
       throw new Error(`SSR entry module ${targetPath} does not export renderApp()`);
@@ -322,11 +467,12 @@ export function createSsrServer({
     void (async () => {
       const rawUrl = req.url ?? "/";
       const isHead = req.method === "HEAD";
+      const nonCanonical = isNonCanonicalHostRequest(req, canonicalHost);
       let parsedUrl;
       try {
         parsedUrl = new URL(rawUrl, "http://localhost");
       } catch {
-        sendNotFound(res, resolvedDistDir, "/404", isHead);
+        sendNotFound(res, resolvedDistDir, "/404", isHead, nonCanonical);
         return;
       }
 
@@ -338,23 +484,47 @@ export function createSsrServer({
       const normalized = normalizePath(parsedUrl.pathname);
 
       if (normalized === "/healthz" && (req.method === "GET" || isHead)) {
+        const missing = checkBuildHealth();
+        if (missing.length > 0) {
+          res.writeHead(503, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+            ...securityHeadersFor(normalized, nonCanonical),
+          });
+          res.end(isHead ? undefined : JSON.stringify({ status: "unhealthy", missing }));
+          return;
+        }
         res.writeHead(200, {
           "Content-Type": "application/json; charset=utf-8",
           "Cache-Control": "no-store",
-          ...securityHeadersFor(normalized),
+          ...securityHeadersFor(normalized, nonCanonical),
         });
         res.end(isHead ? undefined : JSON.stringify({ status: "ok" }));
         return;
       }
 
-      const secHeaders = securityHeadersFor(normalized);
+      const secHeaders = securityHeadersFor(normalized, nonCanonical);
+      const canonicalUrl = nonCanonical ? `${canonicalOriginClean}${normalized}` : null;
 
       if (req.method === "GET" || isHead) {
         const prerenderedFile = PRERENDERED_PUBLIC_FILES.get(normalized);
         if (prerenderedFile) {
           const target = safeResolveUnder(resolvedDistDir, prerenderedFile);
           if (target && existsSync(target) && statSync(target).isFile()) {
-            serveFile(res, target, 200, "public, max-age=60", secHeaders, isHead);
+            let html = injectCanonicalShareMeta(
+              readFileSync(target, "utf8"),
+              canonicalOriginClean,
+              normalized,
+            );
+            if (nonCanonical && canonicalUrl) {
+              html = injectCanonicalLink(html, canonicalUrl);
+            }
+            res.writeHead(200, {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "public, max-age=60",
+              ...secHeaders,
+            });
+            res.end(isHead ? undefined : html);
             return;
           }
         }
@@ -364,11 +534,11 @@ export function createSsrServer({
           try {
             decodedPath = decodeURIComponent(parsedUrl.pathname);
           } catch {
-            sendNotFound(res, resolvedDistDir, normalized, isHead);
+            sendNotFound(res, resolvedDistDir, normalized, isHead, nonCanonical);
             return;
           }
           if (decodedPath.includes("..") || decodedPath.includes("\0")) {
-            sendNotFound(res, resolvedDistDir, normalized, isHead);
+            sendNotFound(res, resolvedDistDir, normalized, isHead, nonCanonical);
             return;
           }
           const assetFile = safeResolveUnder(resolvedDistDir, decodedPath);
@@ -400,8 +570,9 @@ export function createSsrServer({
             apiBaseUrl: apiOrigin,
             authHeader,
             ownerToken,
+            fetchImpl: ssrFetchImpl,
           });
-          const html = injectSsrDocument(shell, result);
+          const html = injectSsrDocument(shell, result, canonicalOriginClean, normalized, canonicalUrl);
           res.writeHead(result.status ?? 200, {
             "Content-Type": "text/html; charset=utf-8",
             "Cache-Control": "no-store",
@@ -420,7 +591,7 @@ export function createSsrServer({
         return;
       }
 
-      sendNotFound(res, resolvedDistDir, normalized, isHead);
+      sendNotFound(res, resolvedDistDir, normalized, isHead, nonCanonical);
     })();
   });
 }

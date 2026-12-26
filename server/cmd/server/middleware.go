@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -179,21 +181,102 @@ func buildRootHandlerWithSSR(itemHandler, hudHandler, ssrHandler http.Handler, l
 	return withUnifiedRequestMiddleware(dispatch, logger, reporter)
 }
 
+type requestAbortStateKey struct{}
+
+type requestAbortState struct {
+	aborted atomic.Bool
+}
+
+func markRequestAborted(ctx context.Context) {
+	if state, ok := ctx.Value(requestAbortStateKey{}).(*requestAbortState); ok && state != nil {
+		state.aborted.Store(true)
+	}
+}
+
+func isRequestAborted(ctx context.Context) bool {
+	if state, ok := ctx.Value(requestAbortStateKey{}).(*requestAbortState); ok && state != nil {
+		return state.aborted.Load()
+	}
+	return false
+}
+
+var sensitivePathPrefixes = []string{
+	"/api/v1/share/",
+	"/meet/share/",
+	"/embed/model/",
+	"/plan/",
+	"/edit/",
+	"/c/",
+	"/p/",
+	"/m/",
+	"/d/",
+}
+
+func sanitizeRouteForLog(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if r.Pattern != "" {
+		return r.Pattern
+	}
+	if r.URL == nil {
+		return ""
+	}
+	return sanitizePathForLog(r.URL.Path)
+}
+
+func sanitizePathForLog(rawPath string) string {
+	if rawPath == "" {
+		return "/"
+	}
+	cleaned := path.Clean("/" + rawPath)
+	for _, prefix := range sensitivePathPrefixes {
+		if !strings.HasPrefix(cleaned, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(cleaned, prefix)
+		if rest == "" {
+			return prefix
+		}
+		if _, after, found := strings.Cut(rest, "/"); found {
+			return prefix + ":token/" + after
+		}
+		return prefix + ":token"
+	}
+	return cleaned
+}
+
 func withUnifiedRequestMiddleware(next http.Handler, logger *slog.Logger, reporter errorReporter) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqID := resolveRequestID(r.Header.Get(requestIDHeader))
 		w.Header().Set(requestIDHeader, reqID)
-		r = r.WithContext(items.WithRequestID(r.Context(), reqID))
+		abortState := &requestAbortState{}
+		ctx := items.WithRequestID(r.Context(), reqID)
+		ctx = context.WithValue(ctx, requestAbortStateKey{}, abortState)
+		r = r.WithContext(ctx)
 
 		start := time.Now().UTC()
 		rec := &responseStatusRecorder{ResponseWriter: w, status: http.StatusOK}
 
 		defer func() {
+			route := sanitizeRouteForLog(r)
 			if panicVal := recover(); panicVal != nil {
+				if panicVal == http.ErrAbortHandler {
+					abortState.aborted.Store(true)
+					logger.Error("http_request",
+						"request_id", reqID,
+						"method", r.Method,
+						"route", route,
+						"status", http.StatusBadGateway,
+						"aborted", true,
+						"duration_ms", time.Since(start).Milliseconds(),
+					)
+					panic(http.ErrAbortHandler)
+				}
 				logger.Error("http_panic",
 					"request_id", reqID,
 					"method", r.Method,
-					"path", r.URL.Path,
+					"route", route,
 					"panic", fmt.Sprint(panicVal),
 				)
 				reporter.Report(r.Context(), panicVal, true)
@@ -206,11 +289,20 @@ func withUnifiedRequestMiddleware(next http.Handler, logger *slog.Logger, report
 						Title:  "Internal error",
 						Detail: "An unexpected error occurred.",
 					})
+				} else {
+					rec.status = http.StatusInternalServerError
 				}
 			}
-			route := r.Pattern
-			if route == "" {
-				route = r.URL.Path
+			if abortState.aborted.Load() {
+				logger.Error("http_request",
+					"request_id", reqID,
+					"method", r.Method,
+					"route", route,
+					"status", http.StatusBadGateway,
+					"aborted", true,
+					"duration_ms", time.Since(start).Milliseconds(),
+				)
+				return
 			}
 			level := slog.LevelInfo
 			if rec.status >= http.StatusInternalServerError {
@@ -219,7 +311,6 @@ func withUnifiedRequestMiddleware(next http.Handler, logger *slog.Logger, report
 			logger.Log(r.Context(), level, "http_request",
 				"request_id", reqID,
 				"method", r.Method,
-				"path", r.URL.Path,
 				"route", route,
 				"status", rec.status,
 				"duration_ms", time.Since(start).Milliseconds(),
@@ -248,6 +339,10 @@ type responseStatusRecorder struct {
 	http.ResponseWriter
 	status      int
 	wroteHeader bool
+}
+
+func (r *responseStatusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
 }
 
 func (r *responseStatusRecorder) WriteHeader(code int) {

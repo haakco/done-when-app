@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -607,5 +608,276 @@ func TestBadInputPagingAndActivePathHTTP(t *testing.T) {
 	}
 	if shareSnap.Run.ActivePath == nil || *shareSnap.Run.ActivePath != "s/b" {
 		t.Fatalf("share GET activePath = %v, want s/b", shareSnap.Run.ActivePath)
+	}
+}
+
+func TestClaimOwnerLinkRejectsOldAnonymousLinkAndConcurrencyHTTP(t *testing.T) {
+	srv, mint := setupIntegrationServer(t)
+
+	// Run 15 concurrent claim vs anonymous-link write rounds to prove zero lost writes.
+	for round := range 15 {
+		suffix := uuid.NewString()[:8]
+		resp := doJSON(t, http.MethodPost, srv.URL+"/api/v1/owner-links", nil, nil)
+		var linkResp api.OwnerLinkResponse
+		_ = json.NewDecoder(resp.Body).Decode(&linkResp)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("round %d mint owner link: %d", round, resp.StatusCode)
+		}
+
+		linkHeaders := map[string]string{auth.OwnerTokenHeader: linkResp.OwnerToken}
+		acctHeaders := map[string]string{"Authorization": "Bearer " + mint("claim-race-"+suffix, "app")}
+		claimHeaders := map[string]string{
+			"Authorization":       acctHeaders["Authorization"],
+			auth.OwnerTokenHeader: linkResp.OwnerToken,
+		}
+
+		const writers = 6
+		type writeOutcome struct {
+			typeID string
+			status int
+		}
+		outcomes := make([]writeOutcome, writers)
+		startGate := make(chan struct{})
+		var wg sync.WaitGroup
+
+		for w := range writers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-startGate
+				typeID := "race-type-" + suffix + "-" + string(rune('a'+idx))
+				r := doJSON(t, http.MethodPut, srv.URL+"/api/v1/meeting-types/"+typeID, linkHeaders, map[string]any{
+					"title":       "Race Type",
+					"yamlContent": "title: Race Type\n",
+				})
+				_ = r.Body.Close()
+				outcomes[idx] = writeOutcome{typeID: typeID, status: r.StatusCode}
+			}(w)
+		}
+
+		var claimStatus int
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			r := doJSON(t, http.MethodPost, srv.URL+"/api/v1/owner-links/claim", claimHeaders, nil)
+			_ = r.Body.Close()
+			claimStatus = r.StatusCode
+		}()
+
+		close(startGate)
+		wg.Wait()
+
+		if claimStatus != http.StatusOK {
+			t.Fatalf("round %d claim failed: status=%d", round, claimStatus)
+		}
+
+		// Every anonymous write that succeeded (200) MUST now be owned by the signed-in account.
+		// Every write that ran after claim MUST have been rejected with 401 Unauthorized.
+		for _, out := range outcomes {
+			switch out.status {
+			case http.StatusOK:
+				getResp := doJSON(t, http.MethodGet, srv.URL+"/api/v1/meeting-types/"+out.typeID, acctHeaders, nil)
+				_ = getResp.Body.Close()
+				if getResp.StatusCode != http.StatusOK {
+					t.Fatalf("round %d LOST WORK: anonymous write for %s returned 200 but account GET returned %d", round, out.typeID, getResp.StatusCode)
+				}
+			case http.StatusUnauthorized:
+				// Expected for post-claim writes so browser retries with Bearer token.
+			default:
+				t.Fatalf("round %d unexpected status %d for concurrent anonymous write %s", round, out.status, out.typeID)
+			}
+		}
+
+		// Post-claim writes & reads using the old anonymous owner token MUST return 401.
+		afterWrite := doJSON(t, http.MethodPut, srv.URL+"/api/v1/meeting-types/after-"+suffix, linkHeaders, map[string]any{
+			"title":       "After Claim",
+			"yamlContent": "title: After Claim\n",
+		})
+		_ = afterWrite.Body.Close()
+		if afterWrite.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("round %d post-claim anonymous PUT status = %d, want 401", round, afterWrite.StatusCode)
+		}
+		afterRead := doJSON(t, http.MethodGet, srv.URL+"/api/v1/library", linkHeaders, nil)
+		_ = afterRead.Body.Close()
+		if afterRead.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("round %d post-claim anonymous GET /library status = %d, want 401", round, afterRead.StatusCode)
+		}
+	}
+}
+
+func TestStaleNoteAndRollCallReturn409WithCurrentRecord(t *testing.T) {
+	srv, mint := setupIntegrationServer(t)
+	suffix := uuid.NewString()[:8]
+	headers := map[string]string{"Authorization": "Bearer " + mint("conflict-user-"+suffix, "app")}
+	runID := "conflict-run-" + suffix
+
+	resp := doJSON(t, http.MethodPost, srv.URL+"/api/v1/meeting-runs", headers, api.CreateRunRequest{
+		ID: runID, TemplateID: "standup-" + suffix, ResolvedTemplateYAML: "title: Standup\n",
+		StartedAt: time.Now().UTC().Truncate(time.Second), DurationMinutes: 15,
+		InitialEventID: "init-" + suffix, InitialPath: "open/a",
+	})
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create run: %d", resp.StatusCode)
+	}
+
+	// Save note revision 2.
+	noteURL := srv.URL + "/api/v1/meeting-runs/" + runID + "/notes/note-1"
+	resp = doJSON(t, http.MethodPut, noteURL, headers, api.UpsertNoteRequest{
+		Kind: model.NoteKindMeeting, Body: "newer device A text", Revision: 2,
+	})
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("save note rev 2: %d", resp.StatusCode)
+	}
+
+	// Stale note writes (rev 1 and rev 2) MUST return 409 Conflict with current server note.
+	for _, staleRev := range []int64{1, 2} {
+		staleResp := doJSON(t, http.MethodPut, noteURL, headers, api.UpsertNoteRequest{
+			Kind: model.NoteKindMeeting, Body: "stale device B text", Revision: staleRev,
+		})
+		var body struct {
+			Error   string        `json:"error"`
+			Message string        `json:"message"`
+			Note    model.RunNote `json:"note"`
+		}
+		_ = json.NewDecoder(staleResp.Body).Decode(&body)
+		_ = staleResp.Body.Close()
+		if staleResp.StatusCode != http.StatusConflict {
+			t.Fatalf("stale note rev %d status = %d, want 409", staleRev, staleResp.StatusCode)
+		}
+		if body.Error != "conflict" || body.Note.Body != "newer device A text" || body.Note.Revision != 2 {
+			t.Fatalf("stale note rev %d conflict payload = %+v, want current rev 2 note", staleRev, body)
+		}
+	}
+
+	// Save roll-call revision 2.
+	rcURL := srv.URL + "/api/v1/meeting-runs/" + runID + "/roll-call"
+	resp = doJSON(t, http.MethodPut, rcURL, headers, api.UpsertRollCallRequest{
+		Data:     model.RollCallData{Original: []string{"Alice", "Bob"}, Present: []string{"Alice", "Bob"}, Additional: []string{}},
+		Revision: 2,
+	})
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("save roll-call rev 2: %d", resp.StatusCode)
+	}
+
+	// Stale roll-call writes (rev 1 and rev 2) MUST return 409 Conflict with current server rollCall.
+	for _, staleRev := range []int64{1, 2} {
+		staleResp := doJSON(t, http.MethodPut, rcURL, headers, api.UpsertRollCallRequest{
+			Data:     model.RollCallData{Original: []string{"Alice"}, Present: []string{"Alice"}, Additional: []string{}},
+			Revision: staleRev,
+		})
+		var body struct {
+			Error    string            `json:"error"`
+			Message  string            `json:"message"`
+			RollCall model.RunRollCall `json:"rollCall"`
+		}
+		_ = json.NewDecoder(staleResp.Body).Decode(&body)
+		_ = staleResp.Body.Close()
+		if staleResp.StatusCode != http.StatusConflict {
+			t.Fatalf("stale roll-call rev %d status = %d, want 409", staleRev, staleResp.StatusCode)
+		}
+		if body.Error != "conflict" || body.RollCall.Revision != 2 || len(body.RollCall.Data.Present) != 2 {
+			t.Fatalf("stale roll-call rev %d conflict payload = %+v, want current rev 2 rollCall", staleRev, body)
+		}
+	}
+}
+
+func TestMeetingTypeOptimisticConcurrencyHTTP(t *testing.T) {
+	srv, mint := setupIntegrationServer(t)
+	suffix := uuid.NewString()[:8]
+	headers := map[string]string{"Authorization": "Bearer " + mint("mt-occ-"+suffix, "app")}
+	typeURL := srv.URL + "/api/v1/meeting-types/occ-" + suffix
+
+	// Initial create -> version 1.
+	resp1 := doJSON(t, http.MethodPut, typeURL, headers, map[string]any{
+		"title":       "Version One",
+		"yamlContent": "title: Version One\n",
+	})
+	var v1 api.MeetingTypeResponse
+	_ = json.NewDecoder(resp1.Body).Decode(&v1)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK || v1.Type.Version != 1 {
+		t.Fatalf("initial save: status=%d type=%+v", resp1.StatusCode, v1.Type)
+	}
+
+	// Matching expectedVersion=1 -> succeeds as version 2.
+	resp2 := doJSON(t, http.MethodPut, typeURL, headers, map[string]any{
+		"title":           "Version Two",
+		"yamlContent":     "title: Version Two\n",
+		"expectedVersion": 1,
+	})
+	var v2 api.MeetingTypeResponse
+	_ = json.NewDecoder(resp2.Body).Decode(&v2)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || v2.Type.Version != 2 {
+		t.Fatalf("expectedVersion=1 save: status=%d type=%+v", resp2.StatusCode, v2.Type)
+	}
+
+	// Stale expectedVersion=1 -> 409 Conflict with current v2 meeting type.
+	staleVerResp := doJSON(t, http.MethodPut, typeURL, headers, map[string]any{
+		"title":           "Stale Device",
+		"yamlContent":     "title: Stale Device\n",
+		"expectedVersion": 1,
+	})
+	var verConflict struct {
+		Error   string            `json:"error"`
+		Message string            `json:"message"`
+		Type    model.MeetingType `json:"type"`
+	}
+	_ = json.NewDecoder(staleVerResp.Body).Decode(&verConflict)
+	_ = staleVerResp.Body.Close()
+	if staleVerResp.StatusCode != http.StatusConflict {
+		t.Fatalf("stale expectedVersion status = %d, want 409", staleVerResp.StatusCode)
+	}
+	if verConflict.Error != "conflict" || verConflict.Type.Version != 2 || verConflict.Type.Title != "Version Two" {
+		t.Fatalf("stale expectedVersion payload = %+v, want current v2", verConflict)
+	}
+
+	// Stale expectedUpdatedAt=v1.Type.UpdatedAt -> 409 Conflict with current v2 meeting type.
+	staleTsResp := doJSON(t, http.MethodPut, typeURL, headers, map[string]any{
+		"title":             "Stale Timestamp",
+		"yamlContent":       "title: Stale Timestamp\n",
+		"expectedUpdatedAt": v1.Type.UpdatedAt,
+	})
+	var tsConflict struct {
+		Error string            `json:"error"`
+		Type  model.MeetingType `json:"type"`
+	}
+	_ = json.NewDecoder(staleTsResp.Body).Decode(&tsConflict)
+	_ = staleTsResp.Body.Close()
+	if staleTsResp.StatusCode != http.StatusConflict {
+		t.Fatalf("stale expectedUpdatedAt status = %d, want 409", staleTsResp.StatusCode)
+	}
+	if tsConflict.Error != "conflict" || tsConflict.Type.Version != 2 {
+		t.Fatalf("stale expectedUpdatedAt payload = %+v, want current v2", tsConflict)
+	}
+
+	// Matching expectedUpdatedAt=v2.Type.UpdatedAt -> succeeds as version 3.
+	resp3 := doJSON(t, http.MethodPut, typeURL, headers, map[string]any{
+		"title":             "Version Three",
+		"yamlContent":       "title: Version Three\n",
+		"expectedUpdatedAt": v2.Type.UpdatedAt,
+	})
+	var v3 api.MeetingTypeResponse
+	_ = json.NewDecoder(resp3.Body).Decode(&v3)
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK || v3.Type.Version != 3 {
+		t.Fatalf("matching expectedUpdatedAt save: status=%d type=%+v", resp3.StatusCode, v3.Type)
+	}
+
+	// Omitting guards keeps working for backward/CLI compatibility -> version 4.
+	resp4 := doJSON(t, http.MethodPut, typeURL, headers, map[string]any{
+		"title":       "Version Four",
+		"yamlContent": "title: Version Four\n",
+	})
+	var v4 api.MeetingTypeResponse
+	_ = json.NewDecoder(resp4.Body).Decode(&v4)
+	_ = resp4.Body.Close()
+	if resp4.StatusCode != http.StatusOK || v4.Type.Version != 4 {
+		t.Fatalf("unguarded save: status=%d type=%+v", resp4.StatusCode, v4.Type)
 	}
 }

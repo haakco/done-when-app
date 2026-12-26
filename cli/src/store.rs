@@ -96,6 +96,13 @@ impl Store {
             None => self.items.push(item),
         }
     }
+
+    pub fn remove(&mut self, host: &str, item_uuid: &str) -> bool {
+        let before = self.items.len();
+        self.items
+            .retain(|known| !(known.host == host && known.item_uuid == item_uuid));
+        self.items.len() != before
+    }
 }
 
 #[cfg(unix)]
