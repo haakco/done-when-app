@@ -330,27 +330,20 @@ fn a_signed_in_user_lists_claims_and_reaches_their_items() {
 }
 
 #[test]
-fn an_expired_session_is_not_sent() {
+fn an_expired_session_is_reported_and_nothing_is_done_without_it() {
     let api = FakeApi::start();
     let dir = temp_config_dir();
     let store = signed_in_store(1);
-    let (code, _, err) = run_with_store(
-        &api.base_url,
-        &dir,
-        store.clone(),
-        &["new", "counter", "--name", "Laps", "--target", "10"],
-        "",
-    );
-    assert_eq!(code, 0, "{err}");
+    let new_counter = ["new", "counter", "--name", "Laps", "--target", "10"];
+    for args in [&new_counter[..], &["list", "--json"]] {
+        let (code, _, err) = run_with_store(&api.base_url, &dir, store.clone(), args, "");
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("sign in again"), "{err}");
+    }
     assert!(
         api.requests()
             .iter()
-            .all(|r| r.header("x-custd-user-token").is_none())
-    );
-    let (_, out, _) = run_with_store(&api.base_url, &dir, store, &["list", "--json"], "");
-    assert_eq!(
-        serde_json::from_str::<Value>(&out).unwrap()["signedIn"],
-        false
+            .all(|r| r.target.starts_with("/.well-known/"))
     );
 }
 

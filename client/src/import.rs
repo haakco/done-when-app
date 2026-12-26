@@ -16,10 +16,11 @@ use serde::{Deserialize, Serialize};
 use crate::api::MeetingApiClient;
 use crate::dto::{
     AppendEventItem, AppendEventsRequest, CreateRunRequest, FinishRunRequest, FinishSummary,
-    RatingUpdate, RollCallData, RunSnapshot, SaveMeetingTypeRequest, UpdateRatingsRequest,
-    UpsertNoteRequest, UpsertRollCallRequest,
+    RatingUpdate, RollCallData, RunRating, RunSnapshot, SaveMeetingTypeRequest,
+    UpdateRatingsRequest, UpsertNoteRequest, UpsertRollCallRequest,
 };
 use crate::error::{ClientError, ClientResult};
+use crate::identity::write_private_file;
 use crate::sync::sha256_hex;
 
 const EVENT_BATCH_SIZE: usize = 500;
@@ -33,7 +34,7 @@ pub struct ImportFailure {
     pub error: String,
 }
 
-/// One meeting type skipped because the server version diverged since the last import.
+/// One item left alone because it was changed or deleted on the server since the last import.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportConflict {
@@ -44,9 +45,10 @@ pub struct ImportConflict {
 /// Options controlling workspace import conflict handling and state tracking.
 #[derive(Debug, Clone, Default)]
 pub struct ImportOptions {
-    /// Overwrite meeting types even when the server copy changed since last import.
+    /// Use this folder's version even when the server copy changed or was deleted since the
+    /// last import.
     pub force: bool,
-    /// Optional path to persist last-imported meeting type hashes/versions.
+    /// Optional path for the record of what was last imported.
     /// Defaults to `<folder>/.done-when-import-state.json`.
     pub state_path: Option<PathBuf>,
 }
@@ -80,6 +82,33 @@ struct ImportStateFile {
     /// Keyed by `<base_url>|<type_id>`.
     #[serde(default)]
     types: BTreeMap<String, ImportedTypeState>,
+    /// Keyed by `<base_url>|<run_id>`.
+    #[serde(default)]
+    runs: BTreeMap<String, ImportedRunState>,
+}
+
+/// What this folder last contributed to a run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportedRunState {
+    #[serde(default)]
+    ratings: Vec<RatingUpdate>,
+}
+
+struct ExistingType {
+    content_hash: String,
+    title: String,
+    version: i64,
+}
+
+/// Everything a run import needs besides the run itself.
+struct RunImport<'a> {
+    conn: &'a Connection,
+    api: &'a MeetingApiClient,
+    tz: Tz,
+    templates: &'a BTreeMap<String, String>,
+    snapshots: &'a HashMap<String, String>,
+    force: bool,
 }
 
 struct RawLegacyRun {
@@ -137,18 +166,25 @@ pub fn import_workspace_with_options(
 ) -> ClientResult<ImportReport> {
     let mut report = ImportReport::default();
     let template_files = discover_workspace_templates(folder)?;
-    let existing_types: HashMap<String, (String, String, i64)> = api
+    let mut existing_types: HashMap<String, ExistingType> = api
         .list_meeting_types()?
         .types
         .into_iter()
-        .map(|t| (t.id, (t.content_hash, t.title, t.version)))
+        .map(|t| {
+            let existing = ExistingType {
+                content_hash: t.content_hash,
+                title: t.title,
+                version: t.version,
+            };
+            (t.id, existing)
+        })
         .collect();
 
     let state_path = options
         .state_path
         .clone()
         .unwrap_or_else(|| folder.join(DEFAULT_IMPORT_STATE_FILE));
-    let mut import_state = load_import_state(&state_path);
+    let mut import_state = load_import_state(&state_path)?;
     let mut state_dirty = false;
 
     let mut templates: BTreeMap<String, String> = BTreeMap::new();
@@ -182,34 +218,49 @@ pub fn import_workspace_with_options(
 
         let state_key = format!("{}|{id}", api.base_url());
         let hash = sha256_hex(&yaml_content);
-        if let Some((existing_hash, existing_title, existing_version)) = existing_types.get(id) {
-            if existing_hash == &hash && existing_title == &parsed.title {
-                import_state.types.insert(
-                    state_key,
-                    ImportedTypeState {
-                        content_hash: existing_hash.clone(),
-                        version: *existing_version,
-                    },
-                );
-                state_dirty = true;
-                report.types_skipped += 1;
-                continue;
+        // The list above is one page; ask directly before treating a type as missing.
+        let existing = match existing_types.remove(id) {
+            Some(existing) => Some(existing),
+            None => fetch_existing_type(api, id)?,
+        };
+        let last_import = import_state.types.get(&state_key);
+        if let Some(existing) = &existing
+            && existing.content_hash == hash
+            && existing.title == parsed.title
+        {
+            import_state.types.insert(
+                state_key,
+                ImportedTypeState {
+                    content_hash: hash,
+                    version: existing.version,
+                },
+            );
+            state_dirty = true;
+            report.types_skipped += 1;
+            continue;
+        }
+        let conflict = match (&existing, last_import) {
+            (None, None) => None,
+            (None, Some(_)) => Some("it was deleted on the server since the last import".into()),
+            (Some(now), Some(last))
+                if last.content_hash == now.content_hash && last.version == now.version =>
+            {
+                None
             }
-            if !options.force {
-                let server_unchanged = import_state.types.get(&state_key).is_some_and(|prev| {
-                    prev.content_hash == *existing_hash && prev.version == *existing_version
-                });
-                if !server_unchanged {
-                    report.types_skipped += 1;
-                    report.skipped_conflicts.push(ImportConflict {
-                        item: id.clone(),
-                        reason: format!(
-                            "server has newer or different version (v{existing_version}); pass --force to overwrite"
-                        ),
-                    });
-                    continue;
-                }
-            }
+            (Some(now), _) => Some(format!(
+                "the server has a different version (v{}) that did not come from this folder",
+                now.version
+            )),
+        };
+        if !options.force
+            && let Some(reason) = conflict
+        {
+            report.types_skipped += 1;
+            report.skipped_conflicts.push(ImportConflict {
+                item: format!("meeting type {id}"),
+                reason,
+            });
+            continue;
         }
         match api.save_meeting_type(
             id,
@@ -237,7 +288,7 @@ pub fn import_workspace_with_options(
     }
 
     if state_dirty {
-        save_import_state(&state_path, &import_state);
+        save_import_state(&state_path, &import_state)?;
     }
 
     let db_path = folder.join("meeting-hud.db");
@@ -256,30 +307,53 @@ pub fn import_workspace_with_options(
     let snapshots = load_template_snapshots(&conn)?;
     let raw_runs = load_raw_runs(&conn)?;
 
+    let import = RunImport {
+        conn: &conn,
+        api,
+        tz,
+        templates: &templates,
+        snapshots: &snapshots,
+        force: options.force,
+    };
     for raw_run in raw_runs {
         let run_id = raw_run.id.clone();
-        if let Err(err) =
-            import_single_run(&conn, api, tz, &templates, &snapshots, raw_run, &mut report)
-        {
-            report.failed_runs.push(ImportFailure {
+        let state_key = format!("{}|{run_id}", api.base_url());
+        let last_import = import_state.runs.get(&state_key);
+        match import_single_run(&import, raw_run, last_import, &mut report) {
+            Ok(Some(state)) => {
+                import_state.runs.insert(state_key, state);
+                save_import_state(&state_path, &import_state)?;
+            }
+            Ok(None) => {}
+            Err(err) => report.failed_runs.push(ImportFailure {
                 item: run_id,
                 error: err.to_string(),
-            });
+            }),
         }
     }
 
     Ok(report)
 }
 
+fn fetch_existing_type(api: &MeetingApiClient, id: &str) -> ClientResult<Option<ExistingType>> {
+    match api.get_meeting_type(id) {
+        Ok(found) => Ok(Some(ExistingType {
+            content_hash: found.meeting_type.content_hash,
+            title: found.meeting_type.title,
+            version: found.meeting_type.version,
+        })),
+        Err(ClientError::NotFound(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Imports one run and returns what to remember about it, or `None` when it was left alone.
 fn import_single_run(
-    conn: &Connection,
-    api: &MeetingApiClient,
-    tz: Tz,
-    templates: &BTreeMap<String, String>,
-    snapshots: &HashMap<String, String>,
+    import: &RunImport<'_>,
     raw_run: RawLegacyRun,
+    last_import: Option<&ImportedRunState>,
     report: &mut ImportReport,
-) -> ClientResult<()> {
+) -> ClientResult<Option<ImportedRunState>> {
     let run = LegacyRun {
         id: raw_run.id,
         template_id: raw_run.template_id,
@@ -294,27 +368,33 @@ fn import_single_run(
             .transpose()?,
     };
 
-    match api.get_run(&run.id, Some(0)) {
-        Ok(existing_snap) => resume_existing_run(conn, api, &run, &existing_snap, report),
-        Err(ClientError::NotFound(_)) => {
-            import_new_run(conn, api, tz, templates, snapshots, &run, report)
+    match import.api.get_run(&run.id, Some(0)) {
+        Ok(existing_snap) => {
+            resume_existing_run(import, &run, &existing_snap, last_import, report).map(Some)
         }
+        Err(ClientError::NotFound(_)) if last_import.is_some() && !import.force => {
+            report.runs_skipped += 1;
+            report.skipped_conflicts.push(ImportConflict {
+                item: format!("run {}", run.id),
+                reason: "it was deleted on the server since the last import".into(),
+            });
+            Ok(None)
+        }
+        Err(ClientError::NotFound(_)) => import_new_run(import, &run, report).map(Some),
         Err(err) => Err(err),
     }
 }
 
 fn import_new_run(
-    conn: &Connection,
-    api: &MeetingApiClient,
-    tz: Tz,
-    templates: &BTreeMap<String, String>,
-    snapshots: &HashMap<String, String>,
+    import: &RunImport<'_>,
     run: &LegacyRun,
     report: &mut ImportReport,
-) -> ClientResult<()> {
-    let raw_yaml = snapshots
+) -> ClientResult<ImportedRunState> {
+    let RunImport { conn, api, tz, .. } = *import;
+    let raw_yaml = import
+        .snapshots
         .get(&run.template_hash)
-        .or_else(|| templates.get(&run.template_id))
+        .or_else(|| import.templates.get(&run.template_id))
         .ok_or_else(|| {
             ClientError::NotFound(format!(
                 "template snapshot {} / template {} not found for run {}",
@@ -363,7 +443,7 @@ fn import_new_run(
                 path: note.path,
                 kind: note.kind,
                 body: note.body,
-                revision: 1,
+                base_revision: 0,
             },
         )?;
         report.notes_imported += 1;
@@ -375,7 +455,7 @@ fn import_new_run(
             &run.id,
             &UpsertRollCallRequest {
                 data: rc.clone(),
-                revision: 1,
+                base_revision: 0,
             },
         )?;
     }
@@ -408,16 +488,17 @@ fn import_new_run(
         )?;
     }
 
-    Ok(())
+    Ok(ImportedRunState { ratings })
 }
 
 fn resume_existing_run(
-    conn: &Connection,
-    api: &MeetingApiClient,
+    import: &RunImport<'_>,
     run: &LegacyRun,
     existing_snap: &RunSnapshot,
+    last_import: Option<&ImportedRunState>,
     report: &mut ImportReport,
-) -> ClientResult<()> {
+) -> ClientResult<ImportedRunState> {
+    let RunImport { conn, api, .. } = *import;
     let events = load_events(conn, &run.id)?;
     let notes = load_notes(conn, &run.id)?;
     let roll_call = load_roll_call(conn, &run.id)?;
@@ -445,20 +526,25 @@ fn resume_existing_run(
 
     let needs_roll_call = roll_call.is_some() && existing_snap.roll_call.is_none();
 
-    let existing_ratings: HashMap<(&str, &str), i32> = existing_snap
-        .ratings
-        .iter()
-        .map(|r| ((r.path.as_str(), r.participant.as_str()), r.score))
-        .collect();
-    let missing_ratings: Vec<RatingUpdate> = ratings
-        .into_iter()
-        .filter(|r| {
-            existing_ratings
-                .get(&(r.path.as_str(), r.participant.as_str()))
-                .copied()
-                != r.score
-        })
-        .collect();
+    let plan = plan_ratings(
+        ratings,
+        &existing_snap.ratings,
+        last_import.map_or(&[], |last| last.ratings.as_slice()),
+        import.force,
+    );
+    if plan.kept_on_server > 0 {
+        report.skipped_conflicts.push(ImportConflict {
+            item: format!("run {}", run.id),
+            reason: format!(
+                "{} rating(s) were changed on the server since the last import",
+                plan.kept_on_server
+            ),
+        });
+    }
+    let missing_ratings = plan.to_send;
+    let state = ImportedRunState {
+        ratings: plan.imported,
+    };
 
     let needs_finish = run.completed_at.is_some() && existing_snap.run.completed_at.is_none();
 
@@ -470,10 +556,12 @@ fn resume_existing_run(
 
     if !anything_missing {
         report.runs_skipped += 1;
-        return Ok(());
+        return Ok(state);
     }
 
-    if existing_snap.run.completed_at.is_some() {
+    // A finished run still takes notes, but nothing else.
+    let only_notes = missing_events.is_empty() && !needs_roll_call && missing_ratings.is_empty();
+    if existing_snap.run.completed_at.is_some() && !only_notes {
         return Err(ClientError::RunFinished(format!(
             "run {} is already completed on server with missing items",
             run.id
@@ -498,7 +586,7 @@ fn resume_existing_run(
                 path: note.path,
                 kind: note.kind,
                 body: note.body,
-                revision: 1,
+                base_revision: 0,
             },
         )?;
         report.notes_imported += 1;
@@ -509,7 +597,7 @@ fn resume_existing_run(
             &run.id,
             &UpsertRollCallRequest {
                 data: rc.clone(),
-                revision: 1,
+                base_revision: 0,
             },
         )?;
     }
@@ -543,7 +631,48 @@ fn resume_existing_run(
     }
 
     report.runs_imported += 1;
-    Ok(())
+    Ok(state)
+}
+
+struct RatingPlan {
+    to_send: Vec<RatingUpdate>,
+    /// Scores this folder is known to have contributed once `to_send` is saved.
+    imported: Vec<RatingUpdate>,
+    kept_on_server: usize,
+}
+
+/// Sends a score only when the server still holds what this folder last sent (or nothing, the
+/// first time). Anything else was changed there, and is kept unless `force` is set.
+fn plan_ratings(
+    local: Vec<RatingUpdate>,
+    server: &[RunRating],
+    last: &[RatingUpdate],
+    force: bool,
+) -> RatingPlan {
+    let mut plan = RatingPlan {
+        to_send: Vec::new(),
+        imported: Vec::new(),
+        kept_on_server: 0,
+    };
+    for rating in local {
+        let on_server = server
+            .iter()
+            .find(|r| r.path == rating.path && r.participant == rating.participant)
+            .map(|r| r.score);
+        let last_sent = last
+            .iter()
+            .find(|r| r.path == rating.path && r.participant == rating.participant);
+        if on_server == rating.score {
+            plan.imported.push(rating);
+        } else if force || on_server == last_sent.and_then(|r| r.score) {
+            plan.to_send.push(rating.clone());
+            plan.imported.push(rating);
+        } else {
+            plan.kept_on_server += 1;
+            plan.imported.extend(last_sent.cloned());
+        }
+    }
+    plan
 }
 
 /// Discovers `<folder>/meetings/*.yaml` and `*.yml`, preferring `.yaml` over `.yml` for the same stem.
@@ -869,20 +998,21 @@ fn parse_legacy_ts(raw: &str) -> ClientResult<DateTime<Utc>> {
     )))
 }
 
-fn load_import_state(path: &Path) -> ImportStateFile {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+fn load_import_state(path: &Path) -> ClientResult<ImportStateFile> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ImportStateFile::default());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    serde_json::from_slice(&raw).map_err(|e| {
+        ClientError::InvalidInput(format!("read import record {}: {e}", path.display()))
+    })
 }
 
-fn save_import_state(path: &Path, state: &ImportStateFile) {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(state) {
-        let _ = fs::write(path, json);
-    }
+fn save_import_state(path: &Path, state: &ImportStateFile) -> ClientResult<()> {
+    let json = serde_json::to_vec_pretty(state)
+        .map_err(|e| ClientError::InvalidInput(format!("encode import record: {e}")))?;
+    write_private_file(path, &json)
 }

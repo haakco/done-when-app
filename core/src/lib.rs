@@ -3,6 +3,7 @@
 
 pub mod date_condition;
 pub mod export;
+pub mod note_merge;
 pub mod pacing;
 pub mod participants;
 pub mod rail;
@@ -14,6 +15,7 @@ pub use date_condition::{
     next_occurrence, next_template_occurrence, time_to_minutes,
 };
 pub use export::{ExportInput, archive_relative_path, fmt_ms, format_weight, render_markdown};
+pub use note_merge::merge_note;
 pub use pacing::{
     Millis, PaceStatus, PacingState, SectionAllocation, TodoAllocation, compute_item_elapsed_ms,
     compute_leaf_elapsed_times, compute_meeting_elapsed_times, compute_pacing, format_duration,

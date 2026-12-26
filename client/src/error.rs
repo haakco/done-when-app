@@ -3,6 +3,8 @@
 use done_when_core::{RatingError, TemplateError, TemplateParseFailure};
 use thiserror::Error;
 
+use crate::dto::{RunNote, RunRollCall};
+
 /// Unified error type returned by `done-when-client`.
 /// Error messages must never include bearer tokens, owner tokens, or share tokens.
 #[derive(Debug, Error)]
@@ -23,11 +25,33 @@ pub enum ClientError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// The server holds a newer note than the one this save was based on.
+    #[error("the note changed on the server since it was last synced")]
+    NoteConflict(Box<RunNote>),
+
+    /// The server holds a newer roll call than the one this save was based on.
+    #[error("the roll call changed on the server since it was last synced")]
+    RollCallConflict(Box<RunRollCall>),
+
     #[error("not found: {0}")]
     NotFound(String),
 
     #[error("unauthorized: {0}")]
     Unauthorized(String),
+
+    /// This client is signed in, but its credential cannot be used right now.
+    #[error("sign-in problem: {0}")]
+    SignIn(String),
+
+    /// A different account is signed in than the one this client was opened for.
+    #[error(
+        "the signed-in account changed while this was open; nothing was sent. Close it and start again"
+    )]
+    AccountChanged,
+
+    /// Signing out would throw away changes that have not reached the server.
+    #[error("{0} change(s) made here have not reached the server yet")]
+    UnsentWork(usize),
 
     #[error("local storage error: {0}")]
     Storage(#[from] rusqlite::Error),
@@ -57,7 +81,10 @@ impl ClientError {
             Self::Http { status, .. } => Some(*status),
             Self::Unauthorized(_) => Some(401),
             Self::NotFound(_) => Some(404),
-            Self::Conflict(_) | Self::RunFinished(_) => Some(409),
+            Self::Conflict(_)
+            | Self::RunFinished(_)
+            | Self::NoteConflict(_)
+            | Self::RollCallConflict(_) => Some(409),
             _ => None,
         }
     }

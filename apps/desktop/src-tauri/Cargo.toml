@@ -13,7 +13,6 @@ name = "done_when_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
-done-when-core = { path = "../../../core" }
 done-when-client = { path = "../../../client" }
 done-when-desktop-logic = { path = "../logic" }
 serde = { version = "1", features = ["derive"] }

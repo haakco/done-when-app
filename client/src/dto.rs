@@ -306,7 +306,8 @@ pub struct UpsertNoteRequest {
     pub path: Option<String>,
     pub kind: String,
     pub body: String,
-    pub revision: i64,
+    /// Revision last received from the server (`0` when the server has none yet).
+    pub base_revision: i64,
 }
 
 /// Response from `PUT /api/v1/meeting-runs/{id}/notes/{noteId}`.
@@ -323,7 +324,8 @@ pub struct NoteResponse {
 #[serde(rename_all = "camelCase")]
 pub struct UpsertRollCallRequest {
     pub data: RollCallData,
-    pub revision: i64,
+    /// Revision last received from the server (`0` when the server has none yet).
+    pub base_revision: i64,
 }
 
 /// Response from `PUT /api/v1/meeting-runs/{id}/roll-call`.
@@ -443,5 +445,21 @@ pub struct LibraryView {
     pub completed: Vec<RunSummary>,
     #[serde(default)]
     pub types: Vec<LibraryTypeSummary>,
+    /// Page size the server applied to each list; absent when it does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
     pub server_time: DateTime<Utc>,
+}
+
+impl LibraryView {
+    /// Whether `types` is the whole list rather than one page of it.
+    pub fn lists_every_type(&self) -> bool {
+        self.limit.is_some_and(|limit| self.types.len() < limit)
+    }
+
+    /// Whether the run lists are complete rather than one page of them.
+    pub fn lists_every_run(&self) -> bool {
+        self.limit
+            .is_some_and(|limit| self.unfinished.len() < limit && self.completed.len() < limit)
+    }
 }

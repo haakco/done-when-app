@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::dto::{
@@ -13,6 +15,10 @@ use crate::dto::{
     RunRollCall, TimingEvent,
 };
 use crate::error::{ClientError, ClientResult};
+use crate::session::ANONYMOUS_IDENTITY;
+
+/// How long a write waits for another process or thread to finish its own.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS local_meeting_types (
@@ -37,6 +43,7 @@ CREATE TABLE IF NOT EXISTS local_meeting_runs (
     completed_at TEXT,
     change_seq INTEGER NOT NULL,
     last_pulled_seq INTEGER NOT NULL DEFAULT 0,
+    pulled_change_seq INTEGER NOT NULL DEFAULT 0,
     finish_summary_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -97,7 +104,55 @@ CREATE TABLE IF NOT EXISTS outbox_ops (
     last_error TEXT,
     status TEXT NOT NULL DEFAULT 'pending'
 );
+
+CREATE TABLE IF NOT EXISTS claimed_stores (
+    token TEXT PRIMARY KEY
+);
 "#;
+
+/// Owner keys written by builds that did not record which account a database belonged to.
+const UNOWNED_OWNER_KEYS: &[&str] = &["account", "desktop", ANONYMOUS_IDENTITY];
+
+const ATTACHED: &str = "unassigned";
+
+/// Tables copied when a store is claimed, parents first.
+const CLAIMED_TABLES: &[(&str, &str)] = &[
+    (
+        "local_meeting_types",
+        "id, title, yaml_content, content_hash, version, created_at, updated_at, deleted_at",
+    ),
+    (
+        "local_meeting_runs",
+        "id, template_id, template_hash, resolved_template_yaml, started_at, duration_minutes,
+         active_path, completed_at, change_seq, last_pulled_seq, finish_summary_json,
+         created_at, updated_at",
+    ),
+    (
+        "local_timing_events",
+        "id, run_id, seq, path, event_type, timestamp, created_at",
+    ),
+    (
+        "local_run_notes",
+        "id, run_id, path, kind, body, revision, created_at, updated_at",
+    ),
+    (
+        "local_run_roll_calls",
+        "run_id, data_json, revision, updated_at",
+    ),
+    (
+        "local_run_ratings",
+        "run_id, path, participant, score, updated_at",
+    ),
+];
+
+/// Unsent changes in a local database whose account was never recorded. They are never
+/// uploaded until a person assigns them with [`LocalStore::claim_unassigned`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnassignedWork {
+    pub path: PathBuf,
+    pub unsent: usize,
+}
 
 /// Local projection of a meeting run and all child records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +255,17 @@ pub struct OutboxOp {
     pub status: OutboxOpStatus,
 }
 
+impl OutboxOp {
+    /// The text a queued note holds, so a refused note can always be read and copied.
+    pub fn note_text(&self) -> Option<String> {
+        if self.op_kind != OutboxOpKind::UpsertNote {
+            return None;
+        }
+        let payload: serde_json::Value = serde_json::from_str(&self.payload_json).ok()?;
+        Some(payload.pointer("/req/body")?.as_str()?.to_owned())
+    }
+}
+
 /// SQLite-backed local cache and durable outbox queue.
 pub struct LocalStore {
     conn: Connection,
@@ -227,41 +293,55 @@ impl LocalStore {
     }
 
     /// Open (or create) the isolated local SQLite database for `(host, owner_key)`.
-    /// On first open of a new scoped path, migrates a legacy `<data_dir>/meetings.db`
-    /// (and its `-wal`/`-shm` sidecars) if present, preserving `0600` permissions.
     pub fn open_scoped(
         data_dir: impl AsRef<Path>,
         host: &str,
         owner_key: &str,
     ) -> ClientResult<Self> {
-        let data_dir = data_dir.as_ref();
-        let target_path = Self::scoped_db_path(data_dir, host, owner_key);
-        let legacy_path = data_dir.join("meetings.db");
-        Self::migrate_legacy_db(&legacy_path, &target_path)?;
-        Self::open(target_path)
+        Self::open(Self::scoped_db_path(data_dir, host, owner_key))
     }
 
-    /// Migrates a legacy SQLite database file (and optional `-wal` / `-shm` sidecars) to
-    /// `target_path` if `legacy_path` exists and `target_path` does not yet exist.
-    pub fn migrate_legacy_db(legacy_path: &Path, target_path: &Path) -> ClientResult<bool> {
-        if legacy_path == target_path || target_path.exists() || !legacy_path.is_file() {
-            return Ok(false);
-        }
-        if let Some(parent) = target_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            create_private_dir(parent)?;
-        }
-        move_file_preserving_data(legacy_path, target_path)?;
-        for suffix in ["-wal", "-shm"] {
-            let legacy_sidecar = sidecar_path(legacy_path, suffix);
-            if legacy_sidecar.is_file() {
-                let target_sidecar = sidecar_path(target_path, suffix);
-                move_file_preserving_data(&legacy_sidecar, &target_sidecar)?;
+    /// Databases under `data_dir` holding unsent changes that no account is recorded for:
+    /// the original shared `meetings.db`, the per-host files of later builds, and work done
+    /// before anybody signed in. The files are only read, never changed.
+    pub fn find_unassigned(
+        data_dir: &Path,
+        host: &str,
+        owner_key: &str,
+    ) -> ClientResult<Vec<UnassignedWork>> {
+        let own_path = Self::scoped_db_path(data_dir, host, owner_key);
+        let mut candidates = vec![data_dir.join("meetings.db")];
+        candidates.extend(
+            UNOWNED_OWNER_KEYS
+                .iter()
+                .map(|key| Self::scoped_db_path(data_dir, host, key)),
+        );
+        let mut found = Vec::new();
+        for path in candidates {
+            if path == own_path || !path.is_file() {
+                continue;
+            }
+            let unsent = count_unsent_read_only(&path)?;
+            if unsent > 0 {
+                found.push(UnassignedWork { path, unsent });
             }
         }
-        tighten_db_permissions(target_path)?;
-        Ok(true)
+        Ok(found)
+    }
+
+    /// Moves everything in the database at `source` into this one, then removes `source`.
+    /// Safe to interrupt and run again: the copy commits in one step and is never repeated.
+    pub fn claim_unassigned(&mut self, source: &Path) -> ClientResult<()> {
+        let token = prepare_claim(source)?;
+        self.conn.execute(
+            &format!("ATTACH DATABASE ?1 AS {ATTACHED}"),
+            params![source.to_string_lossy()],
+        )?;
+        let copied = self.transaction(|tx| copy_attached(tx, &token));
+        self.conn
+            .execute_batch(&format!("DETACH DATABASE {ATTACHED}"))?;
+        copied?;
+        Self::remove_db_files(source)
     }
 
     /// Removes a local SQLite database file and its `-wal`/`-shm` sidecars if present.
@@ -304,7 +384,7 @@ impl LocalStore {
     }
 
     fn init(conn: Connection) -> ClientResult<Self> {
-        conn.busy_timeout(Duration::from_millis(3000))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA_SQL)?;
         ensure_column(
@@ -319,15 +399,58 @@ impl LocalStore {
             "last_pulled_seq",
             "ALTER TABLE local_meeting_runs ADD COLUMN last_pulled_seq INTEGER NOT NULL DEFAULT 0",
         )?;
-        Ok(Self { conn })
+        ensure_column(
+            &conn,
+            "local_meeting_runs",
+            "pulled_change_seq",
+            "ALTER TABLE local_meeting_runs ADD COLUMN pulled_change_seq INTEGER NOT NULL DEFAULT 0",
+        )?;
+        let mut store = Self { conn };
+        store.adopt_server_revisions()?;
+        Ok(store)
     }
 
-    /// Run `f` inside an immediate SQLite transaction.
+    /// Earlier builds counted revisions on this computer and queued that count with every edit.
+    /// The first queued count was one more than the server's, so that is what the row goes back
+    /// to: an edit made elsewhere in the meantime is then merged instead of overwritten.
+    fn adopt_server_revisions(&mut self) -> ClientResult<()> {
+        let is_counted_here: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM outbox_ops
+             WHERE op_kind IN ('upsert_note', 'upsert_roll_call')
+               AND json_extract(payload_json, '$.req.revision') IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?;
+        if !is_counted_here {
+            return Ok(());
+        }
+        self.transaction(|tx| {
+            tx.execute_batch(
+                "UPDATE local_run_notes SET revision = queued.first - 1
+                 FROM (SELECT json_extract(payload_json, '$.note_id') AS note_id,
+                              MIN(json_extract(payload_json, '$.req.revision')) AS first
+                       FROM outbox_ops WHERE op_kind = 'upsert_note' GROUP BY note_id) AS queued
+                 WHERE local_run_notes.id = queued.note_id AND queued.first IS NOT NULL;
+                 UPDATE local_run_roll_calls SET revision = queued.first - 1
+                 FROM (SELECT run_id, MIN(json_extract(payload_json, '$.req.revision')) AS first
+                       FROM outbox_ops WHERE op_kind = 'upsert_roll_call' GROUP BY run_id) AS queued
+                 WHERE local_run_roll_calls.run_id = queued.run_id AND queued.first IS NOT NULL;
+                 UPDATE outbox_ops SET payload_json = json_remove(payload_json, '$.req.revision')
+                 WHERE op_kind IN ('upsert_note', 'upsert_roll_call');",
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Run `f` inside an immediate SQLite transaction: the write lock is taken up front, so a
+    /// second process waits its turn instead of failing halfway with "database is locked".
     pub fn transaction<T>(
         &mut self,
         f: impl FnOnce(&Transaction<'_>) -> ClientResult<T>,
     ) -> ClientResult<T> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = f(&tx)?;
         tx.commit()?;
         Ok(value)
@@ -507,19 +630,6 @@ impl LocalStore {
         Ok(out)
     }
 
-    pub fn upsert_event(&self, ev: &TimingEvent) -> ClientResult<()> {
-        upsert_event_conn(&self.conn, ev)
-    }
-
-    pub fn max_event_seq(&self, run_id: &str) -> ClientResult<i64> {
-        let max_seq: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM local_timing_events WHERE run_id = ?1",
-            params![run_id],
-            |r| r.get(0),
-        )?;
-        Ok(max_seq)
-    }
-
     /// Highest server-confirmed event sequence pulled by `pull_run` for `run_id`.
     pub fn last_pulled_seq(&self, run_id: &str) -> ClientResult<i64> {
         let seq = self
@@ -534,57 +644,20 @@ impl LocalStore {
         Ok(seq)
     }
 
-    /// Advance `last_pulled_seq` for `run_id` monotonically from server-confirmed pull responses.
-    pub fn set_last_pulled_seq(&self, run_id: &str, seq: i64) -> ClientResult<()> {
-        set_last_pulled_seq_conn(&self.conn, run_id, seq)
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn get_note(&self, note_id: &str) -> ClientResult<Option<RunNote>> {
+        get_note_conn(&self.conn, note_id)
     }
 
     pub fn list_notes(&self, run_id: &str) -> ClientResult<Vec<RunNote>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, run_id, path, kind, body, revision, created_at, updated_at
-             FROM local_run_notes
-             WHERE run_id = ?1
-             ORDER BY created_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map(params![run_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, run_id, path, kind, body, revision, created_at, updated_at) = row?;
-            out.push(RunNote {
-                id,
-                run_id,
-                path,
-                kind,
-                body,
-                revision,
-                created_at: parse_ts(&created_at)?,
-                updated_at: parse_ts(&updated_at)?,
-            });
-        }
-        Ok(out)
-    }
-
-    pub fn upsert_note_if_newer(&self, note: &RunNote) -> ClientResult<()> {
-        upsert_note_if_newer_conn(&self.conn, note)
+        query_notes(&self.conn, "run_id", run_id)
     }
 
     pub fn get_roll_call(&self, run_id: &str) -> ClientResult<Option<RunRollCall>> {
         get_roll_call_conn(&self.conn, run_id)
-    }
-
-    pub fn upsert_roll_call_if_newer(&self, rc: &RunRollCall) -> ClientResult<()> {
-        upsert_roll_call_if_newer_conn(&self.conn, rc)
     }
 
     pub fn list_ratings(&self, run_id: &str) -> ClientResult<Vec<RunRating>> {
@@ -615,17 +688,6 @@ impl LocalStore {
             });
         }
         Ok(out)
-    }
-
-    pub fn replace_ratings(&self, run_id: &str, ratings: &[RunRating]) -> ClientResult<()> {
-        self.conn.execute(
-            "DELETE FROM local_run_ratings WHERE run_id = ?1",
-            params![run_id],
-        )?;
-        for rating in ratings {
-            upsert_rating_conn(&self.conn, rating)?;
-        }
-        Ok(())
     }
 
     pub fn latest_run_id(&self) -> ClientResult<Option<String>> {
@@ -672,114 +734,54 @@ impl LocalStore {
         Ok(usize::try_from(count.max(0)).unwrap_or(0))
     }
 
-    pub fn has_pending_op(&self, run_id: &str, kind: OutboxOpKind) -> ClientResult<bool> {
-        let exists: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM outbox_ops WHERE run_id = ?1 AND op_kind = ?2 AND status = 'pending' LIMIT 1",
-                params![run_id, kind.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(exists.is_some())
-    }
-
-    /// Returns true if any `pending` or `parked` outbox entry matches `(run_id, kind)`.
+    /// Whether anything queued for `(run_id, kind)` has not reached the server.
     pub fn has_unsent_op(&self, run_id: &str, kind: OutboxOpKind) -> ClientResult<bool> {
-        let exists: Option<i64> = self
+        has_unsent_op_conn(&self.conn, run_id, kind, 0)
+    }
+
+    /// Whether anything at all queued for `run_id` has not reached the server.
+    pub fn has_unsent_run_ops(&self, run_id: &str) -> ClientResult<bool> {
+        Ok(self
             .conn
-            .query_row(
-                "SELECT 1 FROM outbox_ops
-                 WHERE run_id = ?1 AND op_kind = ?2 AND status IN ('pending', 'parked')
-                 LIMIT 1",
-                params![run_id, kind.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(exists.is_some())
+            .prepare("SELECT 1 FROM outbox_ops WHERE run_id = ?1")?
+            .exists(params![run_id])?)
     }
 
-    /// Returns true if any `pending` or `parked` outbox entry after `after_seq` matches `(run_id, kind)`.
-    pub fn has_unsent_op_after(
-        &self,
-        run_id: &str,
-        kind: OutboxOpKind,
-        after_seq: i64,
-    ) -> ClientResult<bool> {
-        let exists: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM outbox_ops
-                 WHERE run_id = ?1 AND op_kind = ?2 AND seq > ?3 AND status IN ('pending', 'parked')
-                 LIMIT 1",
-                params![run_id, kind.as_str(), after_seq],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(exists.is_some())
-    }
-
-    /// Returns true if any `pending` or `parked` `UpsertNote` targets `(run_id, note_id)`.
-    pub fn has_unsent_note_op(
-        &self,
-        run_id: &str,
-        note_id: &str,
-        after_seq: Option<i64>,
-    ) -> ClientResult<bool> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, payload_json FROM outbox_ops
-             WHERE run_id = ?1 AND op_kind = 'upsert_note' AND status IN ('pending', 'parked')",
-        )?;
-        let rows = stmt.query_map(params![run_id], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (seq, payload) = row?;
-            if let Some(min_seq) = after_seq
-                && seq <= min_seq
-            {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload)
-                && val.get("note_id").and_then(|v| v.as_str()) == Some(note_id)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Returns true if any `pending` or `parked` meeting-type save/delete targets `type_id`.
+    /// Whether a save or deletion of `type_id` has not reached the server.
     pub fn has_unsent_meeting_type_op(&self, type_id: &str) -> ClientResult<bool> {
-        self.has_unsent_meeting_type_op_after(type_id, None)
+        has_unsent_type_op_conn(&self.conn, type_id, 0)
     }
 
-    /// Returns true if any `pending` or `parked` meeting-type save/delete (optionally after `after_seq`) targets `type_id`.
-    pub fn has_unsent_meeting_type_op_after(
-        &self,
-        type_id: &str,
-        after_seq: Option<i64>,
+    /// First pending operation after `after_seq`, in the order it was queued.
+    pub(crate) fn next_pending_op(&self, after_seq: i64) -> ClientResult<Option<OutboxOp>> {
+        Ok(self
+            .query_outbox_ops(
+                "WHERE status = 'pending' AND seq > ?1 ORDER BY seq ASC LIMIT 1",
+                params![after_seq],
+            )?
+            .pop())
+    }
+
+    /// Settles a delivered operation in one step: `apply` stores the server's answer, then the
+    /// operation is removed. When the queued payload was edited while it was being sent,
+    /// `apply` is told so and the operation stays queued with the newer content.
+    pub(crate) fn complete_op(
+        &mut self,
+        op: &OutboxOp,
+        apply: impl FnOnce(&Transaction<'_>, SentOp) -> ClientResult<()>,
     ) -> ClientResult<bool> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, payload_json FROM outbox_ops
-             WHERE op_kind IN ('save_meeting_type', 'delete_meeting_type')
-               AND status IN ('pending', 'parked')",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-        for row in rows {
-            let (seq, payload) = row?;
-            if let Some(min_seq) = after_seq
-                && seq <= min_seq
-            {
-                continue;
+        self.transaction(|tx| {
+            let sent = match op_payload_conn(tx, op.seq)? {
+                Some(current) if current != op.payload_json => SentOp::EditedSince,
+                Some(_) => SentOp::Current,
+                None => SentOp::Withdrawn,
+            };
+            apply(tx, sent)?;
+            if sent == SentOp::Current {
+                tx.execute("DELETE FROM outbox_ops WHERE seq = ?1", params![op.seq])?;
             }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload)
-                && val.get("id").and_then(|v| v.as_str()) == Some(type_id)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+            Ok(sent != SentOp::EditedSince)
+        })
     }
 
     pub fn list_outbox_ops(&self) -> ClientResult<Vec<OutboxOp>> {
@@ -791,13 +793,22 @@ impl LocalStore {
     }
 
     fn list_outbox_ops_by_status(&self, status: OutboxOpStatus) -> ClientResult<Vec<OutboxOp>> {
-        let mut stmt = self.conn.prepare(
+        self.query_outbox_ops(
+            "WHERE status = ?1 ORDER BY seq ASC",
+            params![status.as_str()],
+        )
+    }
+
+    fn query_outbox_ops(
+        &self,
+        filter: &str,
+        args: impl rusqlite::Params,
+    ) -> ClientResult<Vec<OutboxOp>> {
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT seq, run_id, op_kind, payload_json, created_at, attempts, last_error, status
-             FROM outbox_ops
-             WHERE status = ?1
-             ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map(params![status.as_str()], |r| {
+             FROM outbox_ops {filter}"
+        ))?;
+        let rows = stmt.query_map(args, |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, Option<String>>(1)?,
@@ -827,24 +838,17 @@ impl LocalStore {
         Ok(out)
     }
 
-    pub fn parked_run_ids(&self) -> ClientResult<Vec<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT run_id
-             FROM outbox_ops
-             WHERE status = 'parked' AND run_id IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    }
-
-    pub fn remove_outbox_op(&self, seq: i64) -> ClientResult<()> {
-        self.conn
-            .execute("DELETE FROM outbox_ops WHERE seq = ?1", params![seq])?;
-        Ok(())
+    /// Change sequence the server reported when this run was last pulled in full.
+    pub(crate) fn pulled_change_seq(&self, run_id: &str) -> ClientResult<i64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT pulled_change_seq FROM local_meeting_runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
     }
 
     pub fn record_outbox_failure(&self, seq: i64, error: &str) -> ClientResult<()> {
@@ -892,21 +896,211 @@ impl LocalStore {
         }
         Ok(())
     }
+}
 
-    pub fn set_run_change_seq(
-        &self,
-        run_id: &str,
-        change_seq: i64,
-        updated_at: DateTime<Utc>,
-    ) -> ClientResult<()> {
-        self.conn.execute(
-            "UPDATE local_meeting_runs
-             SET change_seq = MAX(change_seq, ?2), updated_at = ?3
-             WHERE id = ?1",
-            params![run_id, change_seq, fmt_ts(updated_at)],
-        )?;
-        Ok(())
+/// What happened to a queued operation while it was being delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SentOp {
+    Current,
+    EditedSince,
+    Withdrawn,
+}
+
+pub(crate) fn op_payload_conn(conn: &Connection, seq: i64) -> ClientResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT payload_json FROM outbox_ops WHERE seq = ?1",
+            params![seq],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Replaces the content of a queued operation and makes it due again if it was parked.
+pub(crate) fn requeue_op_conn(conn: &Connection, seq: i64, payload_json: &str) -> ClientResult<()> {
+    conn.execute(
+        "UPDATE outbox_ops SET payload_json = ?2, status = 'pending', last_error = NULL
+         WHERE seq = ?1",
+        params![seq, payload_json],
+    )?;
+    Ok(())
+}
+
+/// Unsent (pending or parked) operations of `kind` queued after `after_seq`, newest last.
+/// `run_id` is `None` for meeting-type operations, which belong to no run.
+pub(crate) fn unsent_ops_conn(
+    conn: &Connection,
+    run_id: Option<&str>,
+    kind: OutboxOpKind,
+    after_seq: i64,
+) -> ClientResult<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, payload_json FROM outbox_ops
+         WHERE run_id IS ?1 AND op_kind = ?2 AND seq > ?3
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map(params![run_id, kind.as_str(), after_seq], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn has_unsent_op_conn(
+    conn: &Connection,
+    run_id: &str,
+    kind: OutboxOpKind,
+    after_seq: i64,
+) -> ClientResult<bool> {
+    Ok(!unsent_ops_conn(conn, Some(run_id), kind, after_seq)?.is_empty())
+}
+
+pub(crate) fn has_unsent_type_op_conn(
+    conn: &Connection,
+    type_id: &str,
+    after_seq: i64,
+) -> ClientResult<bool> {
+    #[derive(Deserialize)]
+    struct TypeRef {
+        id: String,
     }
+    for kind in [
+        OutboxOpKind::SaveMeetingType,
+        OutboxOpKind::DeleteMeetingType,
+    ] {
+        for (_, payload) in unsent_ops_conn(conn, None, kind, after_seq)? {
+            let target: TypeRef = serde_json::from_str(&payload)
+                .map_err(|e| ClientError::InvalidInput(format!("decode outbox payload: {e}")))?;
+            if target.id == type_id {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Drops everything still queued for `run_id`.
+pub(crate) fn withdraw_run_ops_conn(conn: &Connection, run_id: &str) -> ClientResult<()> {
+    conn.execute("DELETE FROM outbox_ops WHERE run_id = ?1", params![run_id])?;
+    Ok(())
+}
+
+pub(crate) fn set_run_change_seq_conn(
+    conn: &Connection,
+    run_id: &str,
+    change_seq: i64,
+    updated_at: DateTime<Utc>,
+) -> ClientResult<()> {
+    conn.execute(
+        "UPDATE local_meeting_runs
+         SET change_seq = MAX(change_seq, ?2), updated_at = ?3
+         WHERE id = ?1",
+        params![run_id, change_seq, fmt_ts(updated_at)],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn set_pulled_change_seq_conn(
+    conn: &Connection,
+    run_id: &str,
+    change_seq: i64,
+) -> ClientResult<()> {
+    conn.execute(
+        "UPDATE local_meeting_runs SET pulled_change_seq = ?2 WHERE id = ?1",
+        params![run_id, change_seq],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn replace_ratings_conn(
+    conn: &Connection,
+    run_id: &str,
+    ratings: &[RunRating],
+) -> ClientResult<()> {
+    conn.execute(
+        "DELETE FROM local_run_ratings WHERE run_id = ?1",
+        params![run_id],
+    )?;
+    for rating in ratings {
+        upsert_rating_conn(conn, rating)?;
+    }
+    Ok(())
+}
+
+fn count_unsent_read_only(path: &Path) -> ClientResult<usize> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    let has_outbox = conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outbox_ops'")?
+        .exists([])?;
+    if !has_outbox {
+        return Ok(0);
+    }
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM outbox_ops", [], |r| r.get(0))?;
+    Ok(usize::try_from(count.max(0)).unwrap_or(0))
+}
+
+/// Brings `source` up to the current schema, folds its write-ahead log into the main file, and
+/// returns the token that marks this exact file as claimed.
+fn prepare_claim(source: &Path) -> ClientResult<String> {
+    let store = LocalStore::open(source)?;
+    store.conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS claim_token (token TEXT NOT NULL);
+         INSERT INTO claim_token SELECT lower(hex(randomblob(16)))
+         WHERE NOT EXISTS (SELECT 1 FROM claim_token);",
+    )?;
+    let busy: i64 = store
+        .conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 {
+        return Err(ClientError::InvalidInput(format!(
+            "{} is open in another program; close it and try again",
+            source.display()
+        )));
+    }
+    Ok(store
+        .conn
+        .query_row("SELECT token FROM claim_token", [], |r| r.get(0))?)
+}
+
+fn copy_attached(tx: &Transaction<'_>, token: &str) -> ClientResult<()> {
+    let is_new = tx.execute(
+        "INSERT OR IGNORE INTO claimed_stores (token) VALUES (?1)",
+        params![token],
+    )? == 1;
+    if !is_new {
+        return Ok(());
+    }
+    for (table, columns) in CLAIMED_TABLES {
+        tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO main.{table} ({columns})
+                 SELECT {columns} FROM {ATTACHED}.{table}"
+            ),
+            [],
+        )?;
+    }
+    tx.execute(
+        &format!(
+            "INSERT INTO main.outbox_ops
+                (run_id, op_kind, payload_json, created_at, attempts, last_error, status)
+             SELECT run_id, op_kind, payload_json, created_at, attempts, last_error, status
+             FROM {ATTACHED}.outbox_ops ORDER BY seq ASC"
+        ),
+        [],
+    )?;
+    tx.execute(
+        &format!(
+            "UPDATE main.local_session_state
+             SET latest_run_id = COALESCE(latest_run_id,
+                (SELECT latest_run_id FROM {ATTACHED}.local_session_state WHERE singleton = 1))
+             WHERE singleton = 1"
+        ),
+        [],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn upsert_meeting_type_conn(conn: &Connection, mt: &MeetingType) -> ClientResult<()> {
@@ -1036,26 +1230,55 @@ pub(crate) fn upsert_event_conn(conn: &Connection, ev: &TimingEvent) -> ClientRe
     Ok(())
 }
 
-pub(crate) fn get_note_revision_conn(
-    conn: &Connection,
-    note_id: &str,
-) -> ClientResult<Option<i64>> {
-    let rev = conn
-        .query_row(
-            "SELECT revision FROM local_run_notes WHERE id = ?1",
-            params![note_id],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?;
-    Ok(rev)
+pub(crate) fn get_note_conn(conn: &Connection, note_id: &str) -> ClientResult<Option<RunNote>> {
+    Ok(query_notes(conn, "id", note_id)?.pop())
+}
+
+/// Notes whose `column` (`id` or `run_id`) equals `value`, oldest first.
+fn query_notes(conn: &Connection, column: &str, value: &str) -> ClientResult<Vec<RunNote>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, run_id, path, kind, body, revision, created_at, updated_at
+         FROM local_run_notes
+         WHERE {column} = ?1
+         ORDER BY created_at ASC, id ASC"
+    ))?;
+    let rows = stmt.query_map(params![value], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, run_id, path, kind, body, revision, created_at, updated_at) = row?;
+        out.push(RunNote {
+            id,
+            run_id,
+            path,
+            kind,
+            body,
+            revision,
+            created_at: parse_ts(&created_at)?,
+            updated_at: parse_ts(&updated_at)?,
+        });
+    }
+    Ok(out)
 }
 
 pub(crate) fn upsert_note_if_newer_conn(conn: &Connection, note: &RunNote) -> ClientResult<()> {
-    if let Some(existing_rev) = get_note_revision_conn(conn, &note.id)?
-        && note.revision < existing_rev
-    {
+    if get_note_conn(conn, &note.id)?.is_some_and(|existing| note.revision < existing.revision) {
         return Ok(());
     }
+    write_note_conn(conn, note)
+}
+
+pub(crate) fn write_note_conn(conn: &Connection, note: &RunNote) -> ClientResult<()> {
     conn.execute(
         "INSERT INTO local_run_notes
             (id, run_id, path, kind, body, revision, created_at, updated_at)
@@ -1119,18 +1342,13 @@ pub(crate) fn upsert_roll_call_if_newer_conn(
     conn: &Connection,
     rc: &RunRollCall,
 ) -> ClientResult<()> {
-    let existing_rev = conn
-        .query_row(
-            "SELECT revision FROM local_run_roll_calls WHERE run_id = ?1",
-            params![rc.run_id],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?;
-    if let Some(rev) = existing_rev
-        && rc.revision < rev
-    {
+    if get_roll_call_conn(conn, &rc.run_id)?.is_some_and(|old| rc.revision < old.revision) {
         return Ok(());
     }
+    write_roll_call_conn(conn, rc)
+}
+
+pub(crate) fn write_roll_call_conn(conn: &Connection, rc: &RunRollCall) -> ClientResult<()> {
     let data_json = serde_json::to_string(&rc.data)
         .map_err(|e| ClientError::InvalidInput(format!("encode roll call JSON: {e}")))?;
     conn.execute(
@@ -1255,17 +1473,6 @@ fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let mut sidecar = path.as_os_str().to_os_string();
     sidecar.push(suffix);
     PathBuf::from(sidecar)
-}
-
-fn move_file_preserving_data(src: &Path, dst: &Path) -> ClientResult<()> {
-    match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            fs::copy(src, dst)?;
-            fs::remove_file(src)?;
-            Ok(())
-        }
-    }
 }
 
 #[cfg(unix)]

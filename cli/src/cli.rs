@@ -148,6 +148,8 @@ pub enum MeetingCommand {
     Import(MeetingImportArgs),
     /// Flush pending offline changes and pull library state.
     Sync(MeetingSyncArgs),
+    /// Add changes made before an account was recorded to the account you are using now.
+    Claim(MeetingClaimArgs),
     /// Inspect, retry, or discard parked offline outbox operations.
     #[command(subcommand)]
     Outbox(MeetingOutboxCommand),
@@ -234,9 +236,17 @@ pub struct MeetingImportArgs {
     /// IANA timezone used to resolve conditional agendas during import.
     #[arg(long, default_value = "UTC")]
     pub tz: String,
-    /// Overwrite meeting types even if the server version changed since the last import.
+    /// Use this folder's version even when the server copy changed or was deleted since the
+    /// last import.
     #[arg(long)]
     pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MeetingClaimArgs {
+    /// Do not ask for confirmation.
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -438,7 +448,7 @@ pub fn dispatch(
             let item = read_write_item(&item, input)?;
             print(out, json, &ops::run_model(ctx, &item, seed)?)
         }
-        Command::Meeting(command) => dispatch_meeting(ctx, command, json, out, err),
+        Command::Meeting(command) => dispatch_meeting(ctx, command, json, input, out, err),
         Command::Watch(args) => crate::watch::run(
             ctx,
             &args.item,
@@ -454,10 +464,21 @@ fn dispatch_meeting(
     ctx: &Context,
     command: MeetingCommand,
     json: bool,
+    input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> CliResult<()> {
+    if !matches!(command, MeetingCommand::Claim(_) | MeetingCommand::Sync(_))
+        && let Some(warning) = crate::meeting::unassigned_warning(ctx)?
+    {
+        writeln!(err, "done-when: {warning}")?;
+    }
     match command {
+        MeetingCommand::Claim(args) => {
+            let report = crate::meeting::claim(ctx, args.yes, input, err)?;
+            print(out, json, &report)?;
+            report.check_outcome()
+        }
         MeetingCommand::Types(args) => {
             if let Some(id) = args.show {
                 print(out, json, &crate::meeting::show_type(ctx, &id)?)

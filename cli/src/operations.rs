@@ -23,7 +23,7 @@ pub const OPERATIONS: &[(&str, Coverage)] = &[
     ("BrowserLogin::run", Command("login")),
     (
         "DeviceLogin::run",
-        Deferred("hosted app sign-in uses NativeSignIn browser PKCE"),
+        Deferred("hosted app sign-in uses BrowserLogin (PKCE)"),
     ),
     (
         "DeviceLogin::refresh",

@@ -113,7 +113,7 @@ impl Poller {
             self.item_etag = etag;
             model.apply_item(&value);
         }
-        match empty_when_missing(link.latest_forecast(&since(&self.forecast_etag)))? {
+        match link.latest_forecast(&since(&self.forecast_etag))? {
             Some(Conditional::Modified { etag, value }) => {
                 self.forecast_etag = etag;
                 model.forecast = Some(value);
@@ -145,7 +145,7 @@ fn since(etag: &Option<String>) -> AppReadOptions {
     }
 }
 
-/// No forecast or story yet is an empty state, not an error.
+/// No story yet is an empty state, not an error.
 fn empty_when_missing<T>(result: done_when_client::ClientResult<T>) -> CliResult<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
