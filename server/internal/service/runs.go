@@ -280,7 +280,7 @@ func isValidEventType(kind string) bool {
 	}
 }
 
-// UpsertNote writes a note only when revision exceeds the stored revision.
+// UpsertNote writes a note only at the stored revision plus one.
 func (s *Service) UpsertNote(ctx context.Context, owner model.Owner, input UpsertNoteInput) (model.RunNote, int64, error) {
 	if !isValidOwner(owner) {
 		return model.RunNote{}, 0, fmt.Errorf("%w: invalid owner", model.ErrForbidden)
@@ -336,7 +336,7 @@ func isValidNoteKind(kind string) bool {
 	}
 }
 
-// UpsertRollCall writes roll call state only when revision exceeds the stored revision.
+// UpsertRollCall writes roll call state only at the stored revision plus one.
 func (s *Service) UpsertRollCall(ctx context.Context, owner model.Owner, input UpsertRollCallInput) (model.RunRollCall, int64, error) {
 	if !isValidOwner(owner) {
 		return model.RunRollCall{}, 0, fmt.Errorf("%w: invalid owner", model.ErrForbidden)

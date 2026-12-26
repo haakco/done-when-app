@@ -436,16 +436,6 @@ func TestServiceInvariants(t *testing.T) {
 		t.Fatalf("update bounds failed: %+v err=%v", updatedRun, err)
 	}
 
-	// Invariant 7: Higher-revision note and roll-call win.
-	note2, _, err := svc.UpsertNote(ctx, owner, UpsertNoteInput{RunID: run.ID, NoteID: "n1", Kind: model.NoteKindMeeting, Body: "rev2", Revision: 2})
-	if err != nil || note2.Body != "rev2" {
-		t.Fatalf("note rev2 failed: %+v err=%v", note2, err)
-	}
-	note1, _, err := svc.UpsertNote(ctx, owner, UpsertNoteInput{RunID: run.ID, NoteID: "n1", Kind: model.NoteKindMeeting, Body: "stale", Revision: 1})
-	if err != nil || note1.Body != "rev2" || note1.Revision != 2 {
-		t.Fatalf("stale note overwrote newer revision: %+v err=%v", note1, err)
-	}
-
 	// Rating validation rejects out-of-range scores.
 	badScore := 11
 	if _, _, err := svc.UpdateRatings(ctx, owner, run.ID, []model.RatingUpdate{{Path: "close/rate", Participant: "Alex", Score: &badScore}}); !errors.Is(err, model.ErrInvalidInput) {

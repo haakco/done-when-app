@@ -170,13 +170,13 @@ func TestPostgresTenantIsolationAndLifecycle(t *testing.T) {
 	}
 
 	// Revision-guarded note writes return *store.NoteConflictError on stale revisions.
-	n1, _, err := st.UpsertNote(ctx, acctA, service.UpsertNoteParams{ID: "n-" + suffix, RunID: r2ID, Kind: model.NoteKindItem, Body: "v2", Revision: 2, Now: now})
+	n1, _, err := st.UpsertNote(ctx, acctA, service.UpsertNoteParams{ID: "n-" + suffix, RunID: r2ID, Kind: model.NoteKindItem, Body: "v2", Revision: 1, Now: now})
 	if err != nil || n1.Body != "v2" {
 		t.Fatalf("insert note v2: %+v err=%v", n1, err)
 	}
 	_, _, err = st.UpsertNote(ctx, acctA, service.UpsertNoteParams{ID: "n-" + suffix, RunID: r2ID, Kind: model.NoteKindItem, Body: "v1", Revision: 1, Now: now})
 	var noteConflict *store.NoteConflictError
-	if !errors.As(err, &noteConflict) || !errors.Is(err, model.ErrConflict) || noteConflict.Current.Body != "v2" || noteConflict.Current.Revision != 2 {
+	if !errors.As(err, &noteConflict) || !errors.Is(err, model.ErrConflict) || noteConflict.Current.Body != "v2" || noteConflict.Current.Revision != 1 {
 		t.Fatalf("expected *store.NoteConflictError carrying v2, got err=%v", err)
 	}
 
@@ -667,19 +667,19 @@ func TestPostgresSaveMeetingTypeOptimisticConcurrencyAndRollCallConflict(t *test
 	if _, _, err := st.UpsertRollCall(ctx, owner, service.UpsertRollCallParams{
 		RunID:    runID,
 		Data:     model.RollCallData{Original: []string{"Alice", "Bob"}, Present: []string{"Alice", "Bob"}, Additional: []string{}},
-		Revision: 2,
+		Revision: 1,
 		Now:      now,
 	}); err != nil {
-		t.Fatalf("upsert roll call rev 2: %v", err)
+		t.Fatalf("upsert roll call rev 1: %v", err)
 	}
 	_, _, err := st.UpsertRollCall(ctx, owner, service.UpsertRollCallParams{
 		RunID:    runID,
 		Data:     model.RollCallData{Original: []string{"Alice"}, Present: []string{"Alice"}, Additional: []string{}},
-		Revision: 2,
+		Revision: 1,
 		Now:      now,
 	})
 	var rcConflict *store.RollCallConflictError
-	if !errors.As(err, &rcConflict) || !errors.Is(err, model.ErrConflict) || rcConflict.Current.Revision != 2 || len(rcConflict.Current.Data.Present) != 2 {
-		t.Fatalf("expected *store.RollCallConflictError with rev 2, got %v", err)
+	if !errors.As(err, &rcConflict) || !errors.Is(err, model.ErrConflict) || rcConflict.Current.Revision != 1 || len(rcConflict.Current.Data.Present) != 2 {
+		t.Fatalf("expected *store.RollCallConflictError with rev 1, got %v", err)
 	}
 }

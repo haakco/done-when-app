@@ -723,18 +723,18 @@ func TestStaleNoteAndRollCallReturn409WithCurrentRecord(t *testing.T) {
 		t.Fatalf("create run: %d", resp.StatusCode)
 	}
 
-	// Save note revision 2.
+	// Save note revision 1.
 	noteURL := srv.URL + "/api/v1/meeting-runs/" + runID + "/notes/note-1"
 	resp = doJSON(t, http.MethodPut, noteURL, headers, api.UpsertNoteRequest{
-		Kind: model.NoteKindMeeting, Body: "newer device A text", Revision: 2,
+		Kind: model.NoteKindMeeting, Body: "newer device A text", Revision: 1,
 	})
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("save note rev 2: %d", resp.StatusCode)
+		t.Fatalf("save note rev 1: %d", resp.StatusCode)
 	}
 
-	// Stale note writes (rev 1 and rev 2) MUST return 409 Conflict with current server note.
-	for _, staleRev := range []int64{1, 2} {
+	// Stale note writes (rev 1) and writes that skip a revision (rev 3) MUST return 409 Conflict with current server note.
+	for _, staleRev := range []int64{1, 3} {
 		staleResp := doJSON(t, http.MethodPut, noteURL, headers, api.UpsertNoteRequest{
 			Kind: model.NoteKindMeeting, Body: "stale device B text", Revision: staleRev,
 		})
@@ -748,24 +748,24 @@ func TestStaleNoteAndRollCallReturn409WithCurrentRecord(t *testing.T) {
 		if staleResp.StatusCode != http.StatusConflict {
 			t.Fatalf("stale note rev %d status = %d, want 409", staleRev, staleResp.StatusCode)
 		}
-		if body.Error != "conflict" || body.Note.Body != "newer device A text" || body.Note.Revision != 2 {
-			t.Fatalf("stale note rev %d conflict payload = %+v, want current rev 2 note", staleRev, body)
+		if body.Error != "conflict" || body.Note.Body != "newer device A text" || body.Note.Revision != 1 {
+			t.Fatalf("stale note rev %d conflict payload = %+v, want current rev 1 note", staleRev, body)
 		}
 	}
 
-	// Save roll-call revision 2.
+	// Save roll-call revision 1.
 	rcURL := srv.URL + "/api/v1/meeting-runs/" + runID + "/roll-call"
 	resp = doJSON(t, http.MethodPut, rcURL, headers, api.UpsertRollCallRequest{
 		Data:     model.RollCallData{Original: []string{"Alice", "Bob"}, Present: []string{"Alice", "Bob"}, Additional: []string{}},
-		Revision: 2,
+		Revision: 1,
 	})
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("save roll-call rev 2: %d", resp.StatusCode)
+		t.Fatalf("save roll-call rev 1: %d", resp.StatusCode)
 	}
 
-	// Stale roll-call writes (rev 1 and rev 2) MUST return 409 Conflict with current server rollCall.
-	for _, staleRev := range []int64{1, 2} {
+	// Stale roll-call writes (rev 1) and writes that skip a revision (rev 3) MUST return 409 Conflict with current server rollCall.
+	for _, staleRev := range []int64{1, 3} {
 		staleResp := doJSON(t, http.MethodPut, rcURL, headers, api.UpsertRollCallRequest{
 			Data:     model.RollCallData{Original: []string{"Alice"}, Present: []string{"Alice"}, Additional: []string{}},
 			Revision: staleRev,
@@ -780,8 +780,8 @@ func TestStaleNoteAndRollCallReturn409WithCurrentRecord(t *testing.T) {
 		if staleResp.StatusCode != http.StatusConflict {
 			t.Fatalf("stale roll-call rev %d status = %d, want 409", staleRev, staleResp.StatusCode)
 		}
-		if body.Error != "conflict" || body.RollCall.Revision != 2 || len(body.RollCall.Data.Present) != 2 {
-			t.Fatalf("stale roll-call rev %d conflict payload = %+v, want current rev 2 rollCall", staleRev, body)
+		if body.Error != "conflict" || body.RollCall.Revision != 1 || len(body.RollCall.Data.Present) != 2 {
+			t.Fatalf("stale roll-call rev %d conflict payload = %+v, want current rev 1 rollCall", staleRev, body)
 		}
 	}
 }

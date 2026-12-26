@@ -301,7 +301,11 @@ paths:
           $ref: "#/components/responses/Conflict"
   /api/v1/meeting-runs/{id}/notes/{noteId}:
     put:
-      summary: Upsert a note when revision strictly exceeds the stored revision
+      summary: Save a note at the stored revision plus one
+      description: >-
+        `revision` must be the stored revision plus one, or 1 for a new note. Content identical to the stored
+        note returns 200 with the stored note whatever the revision, so a retry is safe. Any other write returns
+        409 with the current note, or with `revision` 0 when the note is not stored yet.
       security:
         - bearerAuth: []
         - ownerLinkAuth: []
@@ -326,7 +330,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/NoteResponse"
         "409":
-          description: Stale revision conflict (returns current note) or finished run rejected mutation
+          description: Revision conflict (returns current note) or finished run rejected mutation
           content:
             application/json:
               schema:
@@ -335,7 +339,11 @@ paths:
                   - $ref: "#/components/schemas/ErrorResponse"
   /api/v1/meeting-runs/{id}/roll-call:
     put:
-      summary: Upsert roll call when revision strictly exceeds the stored revision
+      summary: Save roll call at the stored revision plus one
+      description: >-
+        `revision` must be the stored revision plus one, or 1 for the first roll call. Data identical to the
+        stored roll call returns 200 with the stored roll call whatever the revision, so a retry is safe. Any other
+        write returns 409 with the current roll call, or with `revision` 0 when none is stored yet.
       security:
         - bearerAuth: []
         - ownerLinkAuth: []
@@ -355,7 +363,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/RollCallResponse"
         "409":
-          description: Stale revision conflict (returns current roll call) or finished run rejected mutation
+          description: Revision conflict (returns current roll call) or finished run rejected mutation
           content:
             application/json:
               schema:
