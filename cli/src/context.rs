@@ -232,7 +232,9 @@ fn save_cached_client_id(config_dir: &Path, host: &str, client_id: &str) {
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
-    cache.client_ids.insert(host.to_owned(), client_id.to_owned());
+    cache
+        .client_ids
+        .insert(host.to_owned(), client_id.to_owned());
     let _ = fs::create_dir_all(config_dir);
     if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
         let _ = write_private_metadata(&path, &bytes);

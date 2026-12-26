@@ -600,10 +600,11 @@ impl SyncClient {
                 let resp = self
                     .api
                     .upsert_note(&payload.run_id, &payload.note_id, &payload.req)?;
-                if !self
-                    .store
-                    .has_unsent_note_op(&payload.run_id, &payload.note_id, Some(op.seq))?
-                {
+                if !self.store.has_unsent_note_op(
+                    &payload.run_id,
+                    &payload.note_id,
+                    Some(op.seq),
+                )? {
                     self.store.upsert_note_if_newer(&resp.note)?;
                 }
                 self.store.set_run_change_seq(
@@ -681,10 +682,9 @@ impl SyncClient {
             return Ok(());
         }
         let has_bounds = match after_seq {
-            Some(seq) => {
-                self.store
-                    .has_unsent_op_after(run_id, OutboxOpKind::UpdateBounds, seq)?
-            }
+            Some(seq) => self
+                .store
+                .has_unsent_op_after(run_id, OutboxOpKind::UpdateBounds, seq)?,
             None => self
                 .store
                 .has_unsent_op(run_id, OutboxOpKind::UpdateBounds)?,
@@ -696,10 +696,9 @@ impl SyncClient {
             None => self.store.has_unsent_op(run_id, OutboxOpKind::FinishRun)?,
         };
         let has_events = match after_seq {
-            Some(seq) => {
-                self.store
-                    .has_unsent_op_after(run_id, OutboxOpKind::AppendEvents, seq)?
-            }
+            Some(seq) => self
+                .store
+                .has_unsent_op_after(run_id, OutboxOpKind::AppendEvents, seq)?,
             None => self
                 .store
                 .has_unsent_op(run_id, OutboxOpKind::AppendEvents)?,
@@ -745,7 +744,8 @@ impl SyncClient {
                 });
         }
         let resp = self.api.get_meeting_type(id)?;
-        self.store.upsert_meeting_type_if_clean(&resp.meeting_type)?;
+        self.store
+            .upsert_meeting_type_if_clean(&resp.meeting_type)?;
         Ok(resp.meeting_type)
     }
 
@@ -817,9 +817,7 @@ impl SyncClient {
                     upsert_note_if_newer_conn(tx, note)?;
                 }
             }
-            if !has_unsent_roll_call
-                && let Some(rc) = &snap.roll_call
-            {
+            if !has_unsent_roll_call && let Some(rc) = &snap.roll_call {
                 upsert_roll_call_if_newer_conn(tx, rc)?;
             }
             if let Some(seq) = pulled_seq

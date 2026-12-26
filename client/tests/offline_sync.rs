@@ -747,11 +747,15 @@ fn f86_open_scoped_migrates_legacy_meetings_db_with_wal_and_0600_mode() {
     assert!(legacy_path.is_file());
 
     // First open of the new host/account-scoped DB must migrate legacy `meetings.db`!
-    let scoped_path = LocalStore::scoped_db_path(&base, "https://app.example.com", "account:sub:u1");
+    let scoped_path =
+        LocalStore::scoped_db_path(&base, "https://app.example.com", "account:sub:u1");
     assert!(!scoped_path.exists());
     let migrated = LocalStore::open_scoped(&base, "https://app.example.com", "account:sub:u1")
         .expect("open scoped with migration");
-    assert!(scoped_path.is_file(), "scoped DB must exist after migration");
+    assert!(
+        scoped_path.is_file(),
+        "scoped DB must exist after migration"
+    );
     assert!(
         !legacy_path.exists(),
         "legacy meetings.db must be moved, not left stranded"
@@ -759,7 +763,10 @@ fn f86_open_scoped_migrates_legacy_meetings_db_with_wal_and_0600_mode() {
     let types = migrated.list_meeting_types().expect("list migrated types");
     assert_eq!(types.len(), 1);
     assert_eq!(types[0].id, "legacy-type");
-    assert_eq!(migrated.pending_outbox_count().expect("pending preserved"), 1);
+    assert_eq!(
+        migrated.pending_outbox_count().expect("pending preserved"),
+        1
+    );
 
     #[cfg(unix)]
     {

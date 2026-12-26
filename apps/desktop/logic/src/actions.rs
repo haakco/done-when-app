@@ -437,12 +437,9 @@ pub fn restricted_interpreter_name(program: &str, args: &[String]) -> Option<Str
             return Some(current_prog);
         }
         if stem == "find"
-            && current_args.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "-exec" | "-execdir" | "-ok" | "-okdir"
-                )
-            })
+            && current_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
         {
             return Some(current_prog);
         }
@@ -480,7 +477,9 @@ fn unwrap_command(stem: &str, args: &[String]) -> UnwrapOutcome {
             unwrap_simple_flags(args)
         }
         "nice" => unwrap_with_value_flags(args, &["-n", "--adjustment"]),
-        "stdbuf" => unwrap_with_value_flags(args, &["-i", "-o", "-e", "--input", "--output", "--error"]),
+        "stdbuf" => {
+            unwrap_with_value_flags(args, &["-i", "-o", "-e", "--input", "--output", "--error"])
+        }
         "sudo" | "doas" => unwrap_sudo(args),
         "timeout" => unwrap_timeout(args),
         "arch" => unwrap_with_value_flags(args, &["-arch", "-e"]),

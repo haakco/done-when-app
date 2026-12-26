@@ -297,16 +297,18 @@ test.describe("Real Go server + Postgres browser E2E", () => {
       await page.getByRole("button", { name: "Start & open HUD" }).click();
       await expect(page).toHaveURL(/\/meet\/run\/[^/]+$/);
       const runId = page.url().split("/").at(-1) ?? "";
+      const noteArea = page.locator("textarea.hud-notes-textarea");
+      await expect(noteArea).toBeVisible();
 
       await context.setOffline(true);
-      await page.locator("textarea.hud-notes-textarea").fill(offlineNote);
+      await noteArea.fill(offlineNote);
       await page.waitForTimeout(500);
 
       await page.getByRole("button", { name: /Done — export meeting summary/ }).click();
       await page.getByRole("button", { name: "Confirm finish" }).click();
 
-      await expect(page.getByText("Finish waiting to send")).toBeVisible();
-      await expect(page.locator("textarea.hud-notes-textarea")).toBeDisabled();
+      await expect(page.getByText("Finish waiting to send").first()).toBeVisible();
+      await expect(noteArea).toBeDisabled();
 
       await context.setOffline(false);
       await page.evaluate(() => {

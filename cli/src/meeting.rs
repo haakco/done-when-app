@@ -254,7 +254,10 @@ impl Report for MeetingImportReport {
             self.ratings_imported
         )];
         for conflict in &self.skipped_conflicts {
-            lines.push(format!("Skipped type {}: {}", conflict.item, conflict.reason));
+            lines.push(format!(
+                "Skipped type {}: {}",
+                conflict.item, conflict.reason
+            ));
         }
         for failure in &self.failed_types {
             lines.push(format!("Failed type {}: {}", failure.item, failure.error));
@@ -716,10 +719,7 @@ pub(crate) fn load_run_snapshot(
     let id = match run_id {
         Some(explicit) => explicit.to_owned(),
         None => {
-            let remote_latest = sync
-                .pull_library()
-                .ok()
-                .and_then(|view| view.latest_run_id);
+            let remote_latest = sync.pull_library().ok().and_then(|view| view.latest_run_id);
             match remote_latest.or(sync.current_run_id()?) {
                 Some(found) => found,
                 None => {
@@ -741,9 +741,9 @@ pub(crate) fn load_run_snapshot(
         Err(ClientError::NotFound(_))
             if sync.store().has_unsent_op(&id, OutboxOpKind::CreateRun)? =>
         {
-            Ok(sync.load_local_run(&id)?.ok_or_else(|| {
-                ClientError::NotFound(format!("run {id} not found locally"))
-            })?)
+            Ok(sync
+                .load_local_run(&id)?
+                .ok_or_else(|| ClientError::NotFound(format!("run {id} not found locally")))?)
         }
         Err(err) => Err(err.into()),
     }

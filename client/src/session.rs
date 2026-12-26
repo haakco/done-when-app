@@ -153,10 +153,9 @@ impl ClientSession {
             return ("anonymous".to_owned(), None);
         };
         match self.token_store.load(&cid) {
-            Ok(Some(stored)) if !stored.access_token.trim().is_empty() => (
-                account_identity_from_token(&stored.access_token),
-                Some(cid),
-            ),
+            Ok(Some(stored)) if !stored.access_token.trim().is_empty() => {
+                (account_identity_from_token(&stored.access_token), Some(cid))
+            }
             _ => ("anonymous".to_owned(), Some(cid)),
         }
     }

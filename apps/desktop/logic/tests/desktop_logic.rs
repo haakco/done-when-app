@@ -704,7 +704,11 @@ fn f91_shell_and_interpreter_wrapper_bypasses_are_all_caught() {
             "expected restricted command for {program} {args:?}"
         );
         assert!(
-            restricted_interpreter_name(program, &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).is_some(),
+            restricted_interpreter_name(
+                program,
+                &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
+            )
+            .is_some(),
             "restricted_interpreter_name must catch {program} {args:?}"
         );
         assert_eq!(
@@ -728,7 +732,11 @@ fn f91_shell_and_interpreter_wrapper_bypasses_are_all_caught() {
     // Benign non-interpreter commands wrapped with env remain allowed under allow_everything.
     let env_git = ActionSpec::Command {
         program: "env".to_owned(),
-        args: vec!["GIT_PAGER=cat".to_owned(), "git".to_owned(), "status".to_owned()],
+        args: vec![
+            "GIT_PAGER=cat".to_owned(),
+            "git".to_owned(),
+            "status".to_owned(),
+        ],
     };
     assert!(!is_restricted_command(&env_git));
     assert_eq!(
@@ -751,10 +759,7 @@ fn f91_suggested_allow_pattern_is_exact_and_quotes_arguments() {
         !suggested.ends_with('*'),
         "suggested pattern must NEVER be a wildcard like `bash *`: {suggested}"
     );
-    assert_eq!(
-        suggested,
-        r#"bash -c "echo \"hello world\"; rm -f /tmp/x""#
-    );
+    assert_eq!(suggested, r#"bash -c "echo \"hello world\"; rm -f /tmp/x""#);
     assert_eq!(bash_spec.display_command(), suggested);
 
     // Round-trip parsing must recover the exact ActionPattern matching only this command.
@@ -769,9 +774,17 @@ fn f91_suggested_allow_pattern_is_exact_and_quotes_arguments() {
     // Display quoting catches metacharacters without whitespace too (e.g. `foo;bar`, `$HOME`, empty arg).
     let meta_spec = ActionSpec::Command {
         program: "echo".to_owned(),
-        args: vec!["".to_owned(), "a;b".to_owned(), "$HOME".to_owned(), "plain".to_owned()],
+        args: vec![
+            "".to_owned(),
+            "a;b".to_owned(),
+            "$HOME".to_owned(),
+            "plain".to_owned(),
+        ],
     };
-    assert_eq!(meta_spec.display_command(), r#"echo "" "a;b" "$HOME" plain"#);
+    assert_eq!(
+        meta_spec.display_command(),
+        r#"echo "" "a;b" "$HOME" plain"#
+    );
 
     // Shortcut suggestion is exact (no trailing `*`).
     let shortcut = ActionSpec::Shortcut {

@@ -1304,11 +1304,7 @@ sections:
         let initial_selected = app.selected;
 
         // Pasting outside note mode must NOT trigger shortcuts like `q`, `j`, `r`, or ` `.
-        assert!(!app.handle_event(
-            Event::Paste("qjr ".to_owned()),
-            started,
-            &mut sync
-        ));
+        assert!(!app.handle_event(Event::Paste("qjr ".to_owned()), started, &mut sync));
         assert_eq!(app.selected, initial_selected);
         assert!(!app.equalised_weights);
         assert!(!app.finished);

@@ -525,7 +525,12 @@ fn f69_delete_item_supports_confirmation_yes_flag_and_all_item_kinds() {
         "",
     );
     assert_eq!(code, 0, "{err}");
-    let (code, _, err) = run(base, &dir, &["dashboard", "create", "--name", "TempBoard"], "");
+    let (code, _, err) = run(
+        base,
+        &dir,
+        &["dashboard", "create", "--name", "TempBoard"],
+        "",
+    );
     assert_eq!(code, 0, "{err}");
 
     // Read-only share link must be refused before deleting.

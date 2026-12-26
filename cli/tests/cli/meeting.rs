@@ -1408,8 +1408,14 @@ fn f85_refused_parked_changes_never_print_synced_and_exit_nonzero() {
 
     // 2. `meeting sync` must also never print "synced", list the refused op, and exit non-zero!
     let (code, out, err) = run_meeting(&server.base_url, &config_dir, &["meeting", "sync"]);
-    assert_eq!(code, 1, "sync with parked ops must exit non-zero: {out}\n{err}");
-    assert!(!out.contains("synced"), "sync must NEVER print synced:\n{out}");
+    assert_eq!(
+        code, 1,
+        "sync with parked ops must exit non-zero: {out}\n{err}"
+    );
+    assert!(
+        !out.contains("synced"),
+        "sync must NEVER print synced:\n{out}"
+    );
     assert!(
         out.contains("server refused template"),
         "sync must display every refused/parked op:\n{out}"
@@ -1438,8 +1444,14 @@ fn f85_refused_parked_changes_never_print_synced_and_exit_nonzero() {
         "run creation refused",
     );
     let (code, out, err) = run_meeting(&server.base_url, &config_dir, &["meeting", "start", "ok"]);
-    assert_eq!(code, 1, "start with refused create_run must exit non-zero: {out}\n{err}");
-    assert!(!out.contains("synced"), "start must NEVER print synced:\n{out}");
+    assert_eq!(
+        code, 1,
+        "start with refused create_run must exit non-zero: {out}\n{err}"
+    );
+    assert!(
+        !out.contains("synced"),
+        "start must NEVER print synced:\n{out}"
+    );
     assert!(
         out.contains("run creation refused"),
         "start must display refused op:\n{out}"
@@ -1487,7 +1499,10 @@ fn f88_cli_import_skips_newer_server_edits_and_exits_nonzero_on_item_failure() {
         &config_dir,
         &["meeting", "import", workspace.to_str().unwrap(), "--json"],
     );
-    assert_eq!(code, 1, "import with failed item must exit non-zero: {out}\n{err}");
+    assert_eq!(
+        code, 1,
+        "import with failed item must exit non-zero: {out}\n{err}"
+    );
     let report: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(report["typesImported"], 0);
     assert_eq!(report["skippedConflicts"][0]["item"], "standup");
