@@ -121,9 +121,11 @@ func TestPatchStatusReopensTarget(t *testing.T) {
 	}
 }
 
+// recordingDispatcher records the alerts of one item, because a sweep takes every item in the shared database.
 type recordingDispatcher struct {
-	mu   sync.Mutex
-	jobs []items.AlertDeliveryJob
+	itemUUID string
+	mu       sync.Mutex
+	jobs     []items.AlertDeliveryJob
 }
 
 func (*recordingDispatcher) ChannelEnabled(string) bool { return true }
@@ -131,7 +133,9 @@ func (*recordingDispatcher) ChannelEnabled(string) bool { return true }
 func (d *recordingDispatcher) Dispatch(_ context.Context, job items.AlertDeliveryJob) items.AlertDispatchResult {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.jobs = append(d.jobs, job)
+	if job.ItemUUID == d.itemUUID {
+		d.jobs = append(d.jobs, job)
+	}
 	return items.AlertDispatchResult{StatusCode: http.StatusOK}
 }
 
@@ -147,7 +151,7 @@ func TestAlertIsSavedWithItsReadingAndSentAfterARestart(t *testing.T) {
 	if got := deliveries(t, env, counter.OwnerToken); len(got) != 1 || got[0].Outcome != items.AlertOutcomePending {
 		t.Fatalf("delivery must be saved with the reading, got %+v", got)
 	}
-	sent := &recordingDispatcher{}
+	sent := &recordingDispatcher{itemUUID: counter.Item.Item.ItemUUID}
 	env.svc.SetAlertDispatcher(sent)
 	sweep := func() {
 		if _, err := env.svc.RequeuePendingAlerts(t.Context(), env.svc.Now()); err != nil {
@@ -161,10 +165,10 @@ func TestAlertIsSavedWithItsReadingAndSentAfterARestart(t *testing.T) {
 	if len(sent.jobs) != 0 {
 		t.Fatal("a fresh delivery may still be in flight and must not be sent twice")
 	}
-	env.nowNano.Add(int64(11 * time.Minute))
+	env.nowNano.Add(int64(16 * time.Minute))
 	sweep()
 	sweep()
-	if len(sent.jobs) != 1 || sent.jobs[0].RecipientEmail != "a@example.com" || sent.jobs[0].ItemUUID != counter.Item.Item.ItemUUID {
+	if len(sent.jobs) != 1 || sent.jobs[0].RecipientEmail != "a@example.com" {
 		t.Fatalf("pending delivery must be sent once, got %+v", sent.jobs)
 	}
 	if got := deliveries(t, env, counter.OwnerToken); got[0].Outcome != items.AlertOutcomeSent {

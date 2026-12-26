@@ -371,7 +371,7 @@ func evaluateAlertsTx(ctx context.Context, tx pgx.Tx, itemID int64, ev AlertEven
 
 const (
 	// pendingAlertLease is longer than a full queue needs to drain, so a delivery still in flight is not sent twice.
-	pendingAlertLease = 10 * time.Minute
+	pendingAlertLease = 15 * time.Minute
 	// pendingAlertMaxAge stops an old alert from arriving long after it mattered.
 	pendingAlertMaxAge = 24 * time.Hour
 	pendingAlertBatch  = 100
