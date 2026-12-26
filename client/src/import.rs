@@ -216,6 +216,7 @@ pub fn import_workspace_with_options(
             &SaveMeetingTypeRequest {
                 title: parsed.title,
                 yaml_content,
+                expected_version: Some(existing_types.get(id).map_or(0, |existing| existing.2)),
             },
         ) {
             Ok(saved) => {
@@ -445,18 +446,16 @@ fn resume_existing_run(
 
     let needs_roll_call = roll_call.is_some() && existing_snap.roll_call.is_none();
 
-    let existing_ratings: HashMap<(&str, &str), i32> = existing_snap
+    let existing_ratings: HashSet<(&str, &str)> = existing_snap
         .ratings
         .iter()
-        .map(|r| ((r.path.as_str(), r.participant.as_str()), r.score))
+        .map(|r| (r.path.as_str(), r.participant.as_str()))
         .collect();
     let missing_ratings: Vec<RatingUpdate> = ratings
         .into_iter()
         .filter(|r| {
-            existing_ratings
-                .get(&(r.path.as_str(), r.participant.as_str()))
-                .copied()
-                != r.score
+            r.score.is_some()
+                && !existing_ratings.contains(&(r.path.as_str(), r.participant.as_str()))
         })
         .collect();
 

@@ -26,6 +26,7 @@ struct SaveMeetingTypeBody {
     #[serde(default)]
     title: String,
     yaml_content: String,
+    expected_version: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +115,8 @@ struct ServerState {
     get_run_queries: Vec<String>,
     clock_offset_secs: i64,
     next_create_conflict: bool,
+    lose_next_answer: bool,
+    frozen_run: Option<RunSnapshot>,
     fail_routes: HashMap<(String, String), (u16, String, String)>,
     required_bearer: Option<String>,
     last_auth_headers: Vec<(Option<String>, Option<String>)>,
@@ -195,6 +198,29 @@ impl MockServer {
 
     pub fn force_next_create_conflict(&self, value: bool) {
         self.state.lock().expect("lock state").next_create_conflict = value;
+    }
+
+    /// Applies the next write but drops its answer, as a broken connection does.
+    pub fn lose_next_answer(&self) {
+        self.state.lock().expect("lock state").lose_next_answer = true;
+    }
+
+    /// The run as the server would answer it now, for [`Self::serve_frozen`].
+    pub fn freeze_run(&self, id: &str) -> RunSnapshot {
+        let st = self.state.lock().expect("lock state");
+        RunSnapshot {
+            run: st.runs[id].clone(),
+            events: st.events.get(id).cloned().unwrap_or_default(),
+            notes: st.notes.get(id).cloned().unwrap_or_default(),
+            roll_call: st.roll_calls.get(id).cloned(),
+            ratings: st.ratings.get(id).cloned().unwrap_or_default(),
+            server_time: st.now(),
+        }
+    }
+
+    /// Answers the next read of a run with an older snapshot, as a slow request does.
+    pub fn serve_frozen(&self, snapshot: RunSnapshot) {
+        self.state.lock().expect("lock state").frozen_run = Some(snapshot);
     }
 
     pub fn fail_route(&self, method: &str, path: &str, status: u16, code: &str, message: &str) {
@@ -352,16 +378,28 @@ fn write_err(stream: &mut TcpStream, status: u16, reason: &str, code: &str, mess
     );
 }
 
-fn parse_since_seq(query: &str) -> i64 {
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == "sinceSeq"
-            && let Ok(n) = v.parse::<i64>()
-        {
-            return n.max(0);
-        }
+fn query_number(query: &str, name: &str) -> Option<usize> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name)
+        .and_then(|(_, value)| value.parse().ok())
+}
+
+/// A 409 answer carrying the row the server holds, as `field`.
+fn write_conflict<T: serde::Serialize>(
+    stream: &mut TcpStream,
+    field: &str,
+    current: Option<&T>,
+    now: DateTime<Utc>,
+) {
+    let mut body = serde_json::json!({
+        "error": "conflict", "message": "stale write", "changeSeq": 0, "serverTime": now,
+    });
+    if let Some(row) = current {
+        body[field] = serde_json::to_value(row).expect("serialize current row");
     }
-    0
+    write_json(stream, 409, "Conflict", &body);
 }
 
 fn sha256_hex(content: &str) -> String {
@@ -435,6 +473,13 @@ fn handle_connection(
         {
             write_err(&mut stream, *status, "Error", code, msg);
             return;
+        }
+    }
+
+    if req.method != "GET" {
+        let lose = std::mem::take(&mut state.lock().expect("lock state").lose_next_answer);
+        if lose {
+            let _ = stream.shutdown(Shutdown::Write);
         }
     }
 
@@ -521,6 +566,8 @@ fn handle_connection(
                     created_at: t.created_at,
                     updated_at: t.updated_at,
                 })
+                .skip(query_number(&req.query, "offset").unwrap_or(0))
+                .take(query_number(&req.query, "limit").unwrap_or(100).min(200))
                 .collect();
             write_json(
                 &mut stream,
@@ -555,6 +602,13 @@ fn handle_connection(
             let mut st = state.lock().expect("lock state");
             let now = st.now();
             let hash = sha256_hex(&body.yaml_content);
+            let current = st.types.get(*id).filter(|mt| mt.deleted_at.is_none());
+            if let Some(expected) = body.expected_version
+                && expected != current.map_or(0, |mt| mt.version)
+            {
+                write_conflict(&mut stream, "type", current, now);
+                return;
+            }
             if let Some(existing) = st.types.get(*id)
                 && existing.deleted_at.is_none()
                 && existing.content_hash == hash
@@ -685,7 +739,13 @@ fn handle_connection(
             } else {
                 format!("{id}?{}", req.query)
             });
-            let since = parse_since_seq(&req.query);
+            if let Some(old) = st.frozen_run.take() {
+                write_json(&mut stream, 200, "OK", &old);
+                return;
+            }
+            let since = query_number(&req.query, "sinceSeq")
+                .and_then(|seq| i64::try_from(seq).ok())
+                .unwrap_or(0);
             let Some(run) = st.runs.get(*id).cloned() else {
                 write_err(&mut stream, 404, "Not Found", "not_found", "run not found");
                 return;
@@ -813,32 +873,38 @@ fn handle_connection(
                 return;
             }
             let notes = st.notes.entry((*id).to_owned()).or_default();
-            let (saved, wrote) = if let Some(existing) = notes.iter_mut().find(|n| n.id == *note_id)
-            {
-                if body.revision <= existing.revision {
-                    (existing.clone(), false)
-                } else {
-                    existing.path = body.path;
-                    existing.kind = body.kind;
-                    existing.body = body.body;
-                    existing.revision = body.revision;
-                    existing.updated_at = now;
-                    (existing.clone(), true)
-                }
-            } else {
-                let note = RunNote {
-                    id: (*note_id).to_owned(),
-                    run_id: (*id).to_owned(),
-                    path: body.path,
-                    kind: body.kind,
-                    body: body.body,
-                    revision: body.revision,
-                    created_at: now,
-                    updated_at: now,
-                };
-                notes.push(note.clone());
-                (note, true)
+            let stored = notes.iter().position(|n| n.id == *note_id);
+            let mut note = RunNote {
+                id: (*note_id).to_owned(),
+                run_id: (*id).to_owned(),
+                path: body.path,
+                kind: body.kind,
+                body: body.body,
+                revision: body.revision,
+                created_at: now,
+                updated_at: now,
             };
+            let mut wrote = true;
+            if let Some(existing) = stored.map(|at| notes[at].clone()) {
+                if (&existing.path, &existing.kind, &existing.body)
+                    == (&note.path, &note.kind, &note.body)
+                {
+                    note = existing;
+                    wrote = false;
+                } else if note.revision != existing.revision + 1 {
+                    write_conflict(&mut stream, "note", Some(&existing), now);
+                    return;
+                }
+            } else if note.revision != 1 {
+                note.revision = 0;
+                write_conflict(&mut stream, "note", Some(&note), now);
+                return;
+            }
+            match stored {
+                Some(at) => notes[at] = note.clone(),
+                None => notes.push(note.clone()),
+            }
+            let saved = note;
             let run = st.runs.get_mut(*id).expect("run exists");
             if wrote {
                 run.change_seq += 1;
@@ -871,19 +937,30 @@ fn handle_connection(
                 write_err(&mut stream, 409, "Conflict", "run_finished", "run finished");
                 return;
             }
-            let (saved, wrote) = match st.roll_calls.get(*id) {
-                Some(existing) if body.revision <= existing.revision => (existing.clone(), false),
-                _ => {
-                    let rc = RunRollCall {
-                        run_id: (*id).to_owned(),
-                        data: body.data,
-                        revision: body.revision,
-                        updated_at: now,
-                    };
-                    st.roll_calls.insert((*id).to_owned(), rc.clone());
-                    (rc, true)
-                }
+            let stored = st.roll_calls.get(*id).cloned();
+            let mut saved = RunRollCall {
+                run_id: (*id).to_owned(),
+                data: body.data,
+                revision: body.revision,
+                updated_at: now,
             };
+            let mut wrote = true;
+            match stored {
+                Some(existing) if existing.data == saved.data => {
+                    saved = existing;
+                    wrote = false;
+                }
+                existing => {
+                    let revision = existing.as_ref().map_or(0, |rc| rc.revision);
+                    if saved.revision != revision + 1 {
+                        saved.revision = 0;
+                        let current = existing.unwrap_or(saved);
+                        write_conflict(&mut stream, "rollCall", Some(&current), now);
+                        return;
+                    }
+                }
+            }
+            st.roll_calls.insert((*id).to_owned(), saved.clone());
             let run = st.runs.get_mut(*id).expect("run exists");
             if wrote {
                 run.change_seq += 1;

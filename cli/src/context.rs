@@ -10,7 +10,7 @@ use std::sync::Arc;
 use custd_sdk::{HostedAppDiscovery, KeyringTokenStore, NativeSignIn, TokenStore};
 use done_when_client::{
     ANONYMOUS_OWNER_KEY, ClientResult, ClientSession, DoneWhenItemsClient, LocalStore,
-    MeetingApiClient, SyncClient,
+    MeetingApiClient, StrandedWork, SyncClient,
 };
 use serde::{Deserialize, Serialize};
 
@@ -225,6 +225,16 @@ impl Context {
     pub fn meeting_local_store(&self) -> CliResult<LocalStore> {
         let owner_key = self.meeting_owner_key()?;
         Ok(LocalStore::open_scoped(
+            &self.config_dir,
+            self.session.api_base_url(),
+            &owner_key,
+        )?)
+    }
+
+    /// Unsent changes on this device that the current identity does not own.
+    pub fn stranded_work(&self) -> CliResult<Vec<StrandedWork>> {
+        let owner_key = self.meeting_owner_key()?;
+        Ok(LocalStore::stranded_work(
             &self.config_dir,
             self.session.api_base_url(),
             &owner_key,

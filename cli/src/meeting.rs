@@ -12,7 +12,8 @@ use done_when_client::dto::{
 };
 use done_when_client::import::{ImportConflict, ImportFailure, ImportOptions};
 use done_when_client::{
-    ClientError, LocalRunSnapshot, OutboxOpKind, SyncClient, import_workspace_with_options,
+    ClientError, FlushReport, LocalRunSnapshot, OutboxOpKind, SyncClient,
+    import_workspace_with_options,
 };
 use done_when_core::{
     ExportInput, MeetingRunSummary, MeetingTemplate, NoteKind, RollCall as CoreRollCall,
@@ -26,6 +27,69 @@ use uuid::Uuid;
 use crate::context::Context;
 use crate::error::{CliError, CliResult};
 use crate::report::Report;
+
+/// Longest meeting the server accepts: one week.
+const MAX_DURATION_MINUTES: i32 = 10_080;
+
+/// Whether a change saved on this device also reached the server.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncOutcome {
+    pub pending_ops: usize,
+    /// Why changes still wait on this device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parked_ops: Vec<ParkedOpSummary>,
+    #[serde(skip)]
+    needs_sign_in: bool,
+}
+
+impl SyncOutcome {
+    fn of(sync: &SyncClient) -> CliResult<Self> {
+        let pending_ops = sync.pending_outbox_count()?;
+        let flush = sync.last_flush().filter(|_| pending_ops > 0);
+        Ok(Self {
+            pending_ops,
+            sync_error: flush.and_then(|flush| flush.last_error.clone()),
+            parked_ops: collect_parked_ops(sync)?,
+            needs_sign_in: flush.is_some_and(|flush| flush.needs_sign_in),
+        })
+    }
+
+    fn badge(&self) -> String {
+        match (self.parked_ops.len(), self.pending_ops) {
+            (0, 0) => "synced".to_owned(),
+            (0, pending) => format!("pending: {pending}"),
+            (parked, 0) => format!("refused/parked: {parked}"),
+            (parked, pending) => format!("refused/parked: {parked}, pending: {pending}"),
+        }
+    }
+
+    fn append_text(&self, out: &mut String) {
+        if self.pending_ops > 0 {
+            out.push_str(&format!(
+                "\nSaved on this device only: {} change(s) wait to be sent",
+                self.pending_ops
+            ));
+            if let Some(error) = &self.sync_error {
+                out.push_str(&format!(" ({error})"));
+            }
+        }
+        append_parked_ops_text(out, &self.parked_ops);
+    }
+
+    /// Work that waits for the network is a success; work the server refused is not.
+    fn check(&self) -> CliResult<()> {
+        if self.needs_sign_in {
+            return Err(CliError::Usage(format!(
+                "not signed in: {} change(s) are saved on this device only; run `done-when login`, then `done-when meeting outbox adopt`",
+                self.pending_ops
+            )));
+        }
+        check_parked_ops(&self.parked_ops)
+    }
+}
 
 /// List of meeting types (local cache or server).
 #[derive(Debug, Clone, Serialize)]
@@ -53,13 +117,14 @@ impl Report for MeetingTypesReport {
 pub struct MeetingTypeDetailReport {
     #[serde(rename = "type")]
     pub meeting_type: MeetingType,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parked_ops: Vec<ParkedOpSummary>,
+    /// What became of a save; absent when the type was only read.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncOutcome>,
 }
 
 impl MeetingTypeDetailReport {
     pub fn check_outcome(&self) -> CliResult<()> {
-        check_parked_ops(&self.parked_ops)
+        self.sync.as_ref().map_or(Ok(()), SyncOutcome::check)
     }
 }
 
@@ -73,7 +138,9 @@ impl Report for MeetingTypeDetailReport {
             short_hash(&self.meeting_type.content_hash),
             self.meeting_type.yaml_content
         );
-        append_parked_ops_text(&mut out, &self.parked_ops);
+        if let Some(sync) = &self.sync {
+            sync.append_text(&mut out);
+        }
         out
     }
 }
@@ -98,20 +165,20 @@ impl Report for MeetingExportReport {
 pub struct MeetingDeleteReport {
     pub id: String,
     pub deleted: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parked_ops: Vec<ParkedOpSummary>,
+    #[serde(flatten)]
+    pub sync: SyncOutcome,
 }
 
 impl MeetingDeleteReport {
     pub fn check_outcome(&self) -> CliResult<()> {
-        check_parked_ops(&self.parked_ops)
+        self.sync.check()
     }
 }
 
 impl Report for MeetingDeleteReport {
     fn text(&self) -> String {
         let mut out = format!("Deleted meeting type {}", self.id);
-        append_parked_ops_text(&mut out, &self.parked_ops);
+        self.sync.append_text(&mut out);
         out
     }
 }
@@ -126,20 +193,18 @@ pub struct MeetingStartReport {
     pub started_at: DateTime<Utc>,
     pub duration_minutes: i32,
     pub active_path: String,
-    pub pending_ops: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parked_ops: Vec<ParkedOpSummary>,
+    #[serde(flatten)]
+    pub sync: SyncOutcome,
 }
 
 impl MeetingStartReport {
     pub fn check_outcome(&self) -> CliResult<()> {
-        check_parked_ops(&self.parked_ops)
+        self.sync.check()
     }
 }
 
 impl Report for MeetingStartReport {
     fn text(&self) -> String {
-        let sync = format_sync_badge(self.pending_ops, self.parked_ops.len());
         let mut out = format!(
             "Started {} ({})\nRun ID: {}\nDuration: {}m · Active: {} · {}",
             self.title,
@@ -147,9 +212,9 @@ impl Report for MeetingStartReport {
             self.run_id,
             self.duration_minutes,
             self.active_path,
-            sync
+            self.sync.badge()
         );
-        append_parked_ops_text(&mut out, &self.parked_ops);
+        self.sync.append_text(&mut out);
         out
     }
 }
@@ -161,14 +226,13 @@ pub struct MeetingFinishReport {
     pub run_id: String,
     pub completed_at: DateTime<Utc>,
     pub actual_duration_seconds: i64,
-    pub pending_ops: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parked_ops: Vec<ParkedOpSummary>,
+    #[serde(flatten)]
+    pub sync: SyncOutcome,
 }
 
 impl MeetingFinishReport {
     pub fn check_outcome(&self) -> CliResult<()> {
-        check_parked_ops(&self.parked_ops)
+        self.sync.check()
     }
 }
 
@@ -176,12 +240,14 @@ impl Report for MeetingFinishReport {
     fn text(&self) -> String {
         let mins = self.actual_duration_seconds / 60;
         let secs = self.actual_duration_seconds % 60;
-        let sync = format_sync_badge(self.pending_ops, self.parked_ops.len());
         let mut out = format!(
             "Finished meeting run {} ({}m {:02}s) · {}",
-            self.run_id, mins, secs, sync
+            self.run_id,
+            mins,
+            secs,
+            self.sync.badge()
         );
-        append_parked_ops_text(&mut out, &self.parked_ops);
+        self.sync.append_text(&mut out);
         out
     }
 }
@@ -289,7 +355,14 @@ pub struct MeetingSyncReport {
 
 impl MeetingSyncReport {
     pub fn check_outcome(&self) -> CliResult<()> {
-        check_parked_ops(&self.parked_ops)
+        check_parked_ops(&self.parked_ops)?;
+        if self.remaining == 0 {
+            return Ok(());
+        }
+        Err(CliError::Usage(format!(
+            "{} change(s) are still saved on this device only",
+            self.remaining
+        )))
     }
 }
 
@@ -340,13 +413,17 @@ pub struct ParkedOpSummary {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeetingOutboxListReport {
+    /// Changes that wait for the server; they are sent by the next command.
+    pub pending: usize,
     pub parked: Vec<ParkedOpSummary>,
 }
 
 impl Report for MeetingOutboxListReport {
     fn text(&self) -> String {
+        let waiting =
+            (self.pending > 0).then(|| format!("{} change(s) wait to be sent.", self.pending));
         if self.parked.is_empty() {
-            return "No parked outbox operations.".to_owned();
+            return waiting.unwrap_or_else(|| "No parked outbox operations.".to_owned());
         }
         self.parked
             .iter()
@@ -358,6 +435,7 @@ impl Report for MeetingOutboxListReport {
                     op.id, op.op_kind, run, op.attempts, err
                 )
             })
+            .chain(waiting)
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -396,13 +474,13 @@ pub fn show_type(ctx: &Context, id: &str) -> CliResult<MeetingTypeDetailReport> 
     match sync.pull_meeting_type(id) {
         Ok(meeting_type) => Ok(MeetingTypeDetailReport {
             meeting_type,
-            parked_ops: Vec::new(),
+            sync: None,
         }),
         Err(err) if err.is_network() => {
             let local = load_live_local_type(&sync, id)?.ok_or(err)?;
             Ok(MeetingTypeDetailReport {
                 meeting_type: local,
-                parked_ops: Vec::new(),
+                sync: None,
             })
         }
         Err(err) => Err(err.into()),
@@ -417,10 +495,9 @@ pub fn save_type(ctx: &Context, id: &str, file: &Path) -> CliResult<MeetingTypeD
         .map_err(|e| CliError::Usage(format!("invalid meeting YAML: {e}")))?;
     let mut sync = ctx.meeting_sync_client()?;
     let meeting_type = sync.save_meeting_type(id, &parsed.title, &yaml_content)?;
-    let parked_ops = collect_parked_ops(&sync)?;
     Ok(MeetingTypeDetailReport {
         meeting_type,
-        parked_ops,
+        sync: Some(SyncOutcome::of(&sync)?),
     })
 }
 
@@ -447,11 +524,10 @@ pub fn export_type(ctx: &Context, id: &str) -> CliResult<MeetingExportReport> {
 pub fn delete_type(ctx: &Context, id: &str) -> CliResult<MeetingDeleteReport> {
     let mut sync = ctx.meeting_sync_client()?;
     sync.delete_meeting_type(id)?;
-    let parked_ops = collect_parked_ops(&sync)?;
     Ok(MeetingDeleteReport {
         id: id.to_owned(),
         deleted: true,
-        parked_ops,
+        sync: SyncOutcome::of(&sync)?,
     })
 }
 
@@ -492,7 +568,13 @@ pub fn start_run(
         ));
     }
     let duration_i32 = i32::try_from(duration_minutes)
-        .map_err(|_| CliError::Usage("duration is too large".to_owned()))?;
+        .ok()
+        .filter(|minutes| *minutes <= MAX_DURATION_MINUTES)
+        .ok_or_else(|| {
+            CliError::Usage(format!(
+                "duration must be at most {MAX_DURATION_MINUTES} minutes (one week)"
+            ))
+        })?;
     let initial_path = materialized
         .all_paths()
         .first()
@@ -517,9 +599,6 @@ pub fn start_run(
         initial_path: initial_path.clone(),
         initial_timestamp: Some(started_at),
     })?;
-    let pending_ops = sync.pending_outbox_count()?;
-    let parked_ops = collect_parked_ops(&sync)?;
-
     Ok(MeetingStartReport {
         run_id: snap.run.id,
         template_id: mt.id,
@@ -527,8 +606,7 @@ pub fn start_run(
         started_at: snap.run.started_at,
         duration_minutes: snap.run.duration_minutes,
         active_path: snap.run.active_path.unwrap_or(initial_path),
-        pending_ops,
-        parked_ops,
+        sync: SyncOutcome::of(&sync)?,
     })
 }
 
@@ -537,18 +615,22 @@ pub fn start_run(
 pub fn finish_run(ctx: &Context, run_id: Option<&str>) -> CliResult<MeetingFinishReport> {
     let mut sync = ctx.meeting_sync_client()?;
     let snap = load_run_snapshot(&mut sync, run_id)?;
+    if let Some(completed_at) = snap.run.completed_at {
+        return Err(CliError::Usage(format!(
+            "meeting run {} is already finished ({})",
+            snap.run.id,
+            completed_at.to_rfc3339()
+        )));
+    }
     let now = sync.api().server_now();
     let summary = build_finish_summary(&snap, now)?;
     let actual_duration_seconds = summary.actual_duration_seconds;
     let finished = sync.finish_run(&snap.run.id, Some(now), summary)?;
-    let pending_ops = sync.pending_outbox_count()?;
-    let parked_ops = collect_parked_ops(&sync)?;
     Ok(MeetingFinishReport {
         run_id: finished.id,
         completed_at: finished.completed_at.unwrap_or(now),
         actual_duration_seconds,
-        pending_ops,
-        parked_ops,
+        sync: SyncOutcome::of(&sync)?,
     })
 }
 
@@ -677,15 +759,40 @@ pub fn sync_now(ctx: &Context, run_id: Option<&str>) -> CliResult<MeetingSyncRep
 /// List parked outbox operations purely from the local SQLite store (no network required).
 pub fn list_parked_ops(ctx: &Context) -> CliResult<MeetingOutboxListReport> {
     let store = ctx.meeting_local_store()?;
-    let parked = parked_ops_from_store(&store)?;
-    Ok(MeetingOutboxListReport { parked })
+    Ok(MeetingOutboxListReport {
+        pending: store.pending_outbox_count()?,
+        parked: parked_ops_from_store(&store)?,
+    })
 }
 
 /// Move a parked outbox operation back to pending and flush the outbox.
 pub fn retry_parked_op(ctx: &Context, id: i64) -> CliResult<MeetingSyncReport> {
     let mut sync = ctx.meeting_sync_client()?;
     let flush = sync.retry_parked_op(id)?;
-    let parked_ops = collect_parked_ops(&sync)?;
+    flush_report(&sync, flush)
+}
+
+/// Move unsent changes that belong to no signed-in identity (see
+/// [`done_when_client::LocalStore::stranded_work`]) into the current one and send them.
+pub fn adopt_stranded(ctx: &Context) -> CliResult<MeetingSyncReport> {
+    let stranded = ctx.stranded_work()?;
+    if stranded.is_empty() {
+        return Err(CliError::Usage(
+            "no unsent changes from before you signed in are saved on this device".to_owned(),
+        ));
+    }
+    let mut store = ctx.meeting_local_store()?;
+    for work in &stranded {
+        store.adopt(&work.path)?;
+    }
+    drop(store);
+    let mut sync = ctx.meeting_sync_client()?;
+    let flush = sync.flush_outbox()?;
+    flush_report(&sync, flush)
+}
+
+fn flush_report(sync: &SyncClient, flush: FlushReport) -> CliResult<MeetingSyncReport> {
+    let parked_ops = collect_parked_ops(sync)?;
     Ok(MeetingSyncReport {
         flushed: flush.flushed,
         remaining: flush.remaining,
@@ -699,10 +806,9 @@ pub fn retry_parked_op(ctx: &Context, id: i64) -> CliResult<MeetingSyncReport> {
     })
 }
 
-/// Permanently discard a parked outbox operation from the local SQLite store (no network required).
+/// Permanently discard a parked change and take the server's copy back when it is reachable.
 pub fn discard_parked_op(ctx: &Context, id: i64) -> CliResult<MeetingOutboxDiscardReport> {
-    let store = ctx.meeting_local_store()?;
-    store.discard_parked_op(id)?;
+    ctx.meeting_sync_client()?.discard_parked_op(id)?;
     Ok(MeetingOutboxDiscardReport {
         id,
         discarded: true,
@@ -719,7 +825,12 @@ pub(crate) fn load_run_snapshot(
     let id = match run_id {
         Some(explicit) => explicit.to_owned(),
         None => {
-            let remote_latest = sync.pull_library().ok().and_then(|view| view.latest_run_id);
+            // A run the server has never seen cannot be its latest one.
+            let remote_latest = if sync.current_run_is_unsent()? {
+                None
+            } else {
+                sync.pull_library().ok().and_then(|view| view.latest_run_id)
+            };
             match remote_latest.or(sync.current_run_id()?) {
                 Some(found) => found,
                 None => {
@@ -732,19 +843,17 @@ pub(crate) fn load_run_snapshot(
         }
     };
 
+    if sync.store().has_unsent_op(&id, OutboxOpKind::CreateRun)? {
+        return Ok(sync
+            .load_local_run(&id)?
+            .ok_or_else(|| ClientError::NotFound(format!("run {id} not found locally")))?);
+    }
     match sync.pull_run(&id) {
         Ok(fresh) => {
             let _ = sync.store().set_latest_run_id(Some(&fresh.run.id));
             Ok(fresh)
         }
         Err(err) if err.is_network() => Ok(sync.load_local_run(&id)?.ok_or(err)?),
-        Err(ClientError::NotFound(_))
-            if sync.store().has_unsent_op(&id, OutboxOpKind::CreateRun)? =>
-        {
-            Ok(sync
-                .load_local_run(&id)?
-                .ok_or_else(|| ClientError::NotFound(format!("run {id} not found locally")))?)
-        }
         Err(err) => Err(err.into()),
     }
 }
@@ -761,18 +870,6 @@ pub(crate) fn format_parked_ops_lines(parked: &[ParkedOpSummary]) -> Vec<String>
             )
         })
         .collect()
-}
-
-fn format_sync_badge(pending_ops: usize, parked_ops: usize) -> String {
-    if parked_ops > 0 && pending_ops > 0 {
-        format!("refused/parked: {parked_ops}, pending: {pending_ops}")
-    } else if parked_ops > 0 {
-        format!("refused/parked: {parked_ops}")
-    } else if pending_ops > 0 {
-        format!("pending: {pending_ops}")
-    } else {
-        "synced".to_owned()
-    }
 }
 
 fn append_parked_ops_text(out: &mut String, parked: &[ParkedOpSummary]) {

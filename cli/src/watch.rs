@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use custd_sdk::{AppForecastStoryObservation, AppReadOptions, Conditional, MeasurementForecastRun};
 use done_when_client::AppItemRead;
 use ratatui::Frame;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::symbols::Marker;
@@ -211,6 +211,7 @@ fn event_loop(
             continue;
         }
         match key.code {
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
             KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
             KeyCode::Char('p') => {
                 poller.paused = !poller.paused;

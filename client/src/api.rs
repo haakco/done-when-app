@@ -6,25 +6,30 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use ureq::http::StatusCode;
 
 use crate::dto::{
     AppendEventsRequest, AppendEventsResponse, ClaimOwnerLinkResponse, CreateRunRequest,
     CreateRunResponse, ErrorResponse, FinishRunRequest, FinishRunResponse,
-    ImportMeetingTypesRequest, ImportMeetingTypesResponse, LibraryView, MeetingTypeListResponse,
-    MeetingTypeResponse, NoteResponse, OwnerLinkResponse, RatingsResponse, RealtimeGrantResponse,
-    RollCallResponse, RunResponse, RunSnapshot, SaveMeetingTypeRequest, ShareLinkResponse,
-    UpdateBoundsRequest, UpdateRatingsRequest, UpsertNoteRequest, UpsertRollCallRequest,
+    ImportMeetingTypesRequest, ImportMeetingTypesResponse, LibraryView, MeetingType,
+    MeetingTypeListResponse, MeetingTypeResponse, NoteResponse, OwnerLinkResponse, RatingsResponse,
+    RealtimeGrantResponse, RollCallResponse, RunNote, RunResponse, RunRollCall, RunSnapshot,
+    SaveMeetingTypeRequest, ShareLinkResponse, UpdateBoundsRequest, UpdateRatingsRequest,
+    UpsertNoteRequest, UpsertRollCallRequest,
 };
-use crate::error::{ClientError, ClientResult};
+use crate::error::{ClientError, ClientResult, CurrentRow};
 use crate::session::ClientSession;
 
 /// HTTP header carrying an opaque owner-link capability token.
 pub const OWNER_TOKEN_HEADER: &str = "X-DoneWhen-Owner-Token";
 
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Error code used when an error answer is not Done When's own problem JSON.
+pub(crate) const UNKNOWN_ANSWER_CODE: &str = "unknown_answer";
+/// Largest page the server's list routes serve.
+const TYPE_PAGE_SIZE: usize = 200;
 const MAX_RESPONSE_BYTES: u64 = 16 << 20;
 
 #[derive(Clone, Copy)]
@@ -170,11 +175,25 @@ impl MeetingApiClient {
         Ok(resp)
     }
 
+    /// Every meeting type of this owner, read page by page.
     pub fn list_meeting_types(&self) -> ClientResult<MeetingTypeListResponse> {
-        let resp: MeetingTypeListResponse =
-            self.get_json("/api/v1/meeting-types", AuthMode::Owner)?;
-        self.record_server_time(resp.server_time);
-        Ok(resp)
+        let mut types = Vec::new();
+        loop {
+            let path = format!(
+                "/api/v1/meeting-types?limit={TYPE_PAGE_SIZE}&offset={}",
+                types.len()
+            );
+            let page: MeetingTypeListResponse = self.get_json(&path, AuthMode::Owner)?;
+            self.record_server_time(page.server_time);
+            let is_last = page.types.len() < TYPE_PAGE_SIZE;
+            types.extend(page.types);
+            if is_last {
+                return Ok(MeetingTypeListResponse {
+                    types,
+                    server_time: page.server_time,
+                });
+            }
+        }
     }
 
     pub fn get_meeting_type(&self, id: &str) -> ClientResult<MeetingTypeResponse> {
@@ -517,37 +536,63 @@ pub(crate) fn map_transport_error(err: ureq::Error) -> ClientError {
     ClientError::Network(err.to_string())
 }
 
+/// Maps an error answer. Only Done When's own problem JSON becomes `NotFound`, `Conflict` or
+/// `RunFinished`: the same status from a proxy or sign-in portal says nothing about the data.
 fn map_http_error(status: StatusCode, body: &[u8]) -> ClientError {
-    let parsed = serde_json::from_slice::<ErrorResponse>(body).ok();
-    let code = parsed
-        .as_ref()
-        .map(|e| e.error.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("http_{}", status.as_u16()));
-    let message = parsed
-        .as_ref()
-        .map(|e| e.message.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            let text = String::from_utf8_lossy(body);
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                status.canonical_reason().unwrap_or("error").to_owned()
-            } else {
-                trimmed.to_owned()
-            }
-        });
+    let problem = serde_json::from_slice::<ErrorResponse>(body)
+        .ok()
+        .filter(|problem| !problem.error.is_empty() && !problem.message.is_empty());
+    let Some(ErrorResponse {
+        error: code,
+        message,
+    }) = problem
+    else {
+        let text = String::from_utf8_lossy(body);
+        let message = match text.trim() {
+            "" => status.canonical_reason().unwrap_or("error"),
+            trimmed => trimmed,
+        }
+        .to_owned();
+        return match status.as_u16() {
+            401 => ClientError::Unauthorized(message),
+            status => ClientError::Http {
+                status,
+                code: UNKNOWN_ANSWER_CODE.to_owned(),
+                message,
+            },
+        };
+    };
     match status.as_u16() {
         401 => ClientError::Unauthorized(message),
         404 => ClientError::NotFound(message),
         409 if code == "run_finished" => ClientError::RunFinished(message),
-        409 => ClientError::Conflict(message),
-        code_num => ClientError::Http {
-            status: code_num,
+        409 => ClientError::Conflict {
+            message,
+            current: parse_current_row(body).map(Box::new),
+        },
+        status => ClientError::Http {
+            status,
             code,
             message,
         },
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConflictBody {
+    #[serde(rename = "type")]
+    meeting_type: Option<MeetingType>,
+    note: Option<RunNote>,
+    roll_call: Option<RunRollCall>,
+}
+
+fn parse_current_row(body: &[u8]) -> Option<CurrentRow> {
+    let body: ConflictBody = serde_json::from_slice(body).ok()?;
+    body.meeting_type
+        .map(CurrentRow::MeetingType)
+        .or(body.note.map(CurrentRow::Note))
+        .or(body.roll_call.map(CurrentRow::RollCall))
 }
 
 pub(crate) fn encode_segment(raw: &str) -> String {

@@ -2,10 +2,11 @@
 //! spin-offs, in-memory weight equalisation, and offline-first sync.
 
 use std::collections::HashSet;
-use std::io;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
 use chrono_tz::Tz;
@@ -28,16 +29,19 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use uuid::Uuid;
 
 use crate::context::Context;
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use crate::meeting::{
     build_finish_summary, load_run_snapshot, materialize_for_run, parse_tz, to_core_events,
 };
 use crate::meeting_live::{
     LiveMode, LiveUpdate, LiveWatcherConfig, MeetingLiveWatcher, UpdateSource, WatchTarget,
 };
+use crate::signals;
 
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
-const MAX_INPUT_LEN: usize = 4096;
+/// How long closing the HUD waits for just-saved work to be sent.
+const EXIT_FLUSH_WAIT: Duration = Duration::from_secs(5);
+const FINISHED_MESSAGE: &str = "Meeting already finished";
 
 /// Display timezone for HUD wall-clock times (system local by default, or explicit IANA zone).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,9 +180,17 @@ impl SyncWorkerHandle {
         let _ = self.tx.send(SyncCommand::Flush);
     }
 
-    /// Ask the worker thread to exit cleanly once idle (does not block UI exit).
-    pub fn shutdown(&self) {
+    /// Send what is still waiting and stop the worker, giving up after `wait`.
+    pub fn flush_and_stop(self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        let _ = self.tx.send(SyncCommand::Flush);
         let _ = self.tx.send(SyncCommand::Shutdown);
+        // The worker drops its sender when it is done.
+        while self
+            .rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+        {}
     }
 }
 
@@ -186,6 +198,8 @@ impl SyncWorkerHandle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputMode {
     Note {
+        /// The note as it was when the editor opened; later changes to it are a conflict.
+        edited: Option<(String, i64)>,
         path: Option<String>,
         buffer: String,
     },
@@ -281,6 +295,9 @@ impl HudApp {
         while let Ok(update) = rx.try_recv() {
             self.sync_status =
                 SyncStatus::from_counts(update.remaining, update.parked, update.online);
+            if self.input_mode.is_some() {
+                continue;
+            }
             if update.parked > 0 {
                 self.message = Some(format!(
                     "{} change(s) refused/parked{}",
@@ -302,6 +319,10 @@ impl HudApp {
     /// Merge a remote snapshot received from the live watcher into the HUD state without
     /// disrupting any active note/spin-off input buffer or in-memory weight equalisation.
     pub fn apply_remote_snapshot(&mut self, snap: LocalRunSnapshot) {
+        if self.finished && snap.run.completed_at.is_none() {
+            // Read before the meeting was finished here; a finished meeting never reopens.
+            return;
+        }
         let template_changed = snap.run.resolved_template_yaml != self.run.resolved_template_yaml
             || snap.roll_call != self.roll_call
             || snap.run.duration_minutes != self.run.duration_minutes;
@@ -379,20 +400,12 @@ impl HudApp {
             return;
         };
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut count = buffer.chars().count();
         for ch in normalized.chars() {
-            if count >= MAX_INPUT_LEN {
-                break;
-            }
-            if ch == '\n' {
-                buffer.push('\n');
-                count += 1;
-            } else if ch == '\t' {
-                buffer.push(' ');
-                count += 1;
-            } else if !ch.is_control() {
-                buffer.push(ch);
-                count += 1;
+            match ch {
+                '\t' => buffer.push(' '),
+                '\n' => buffer.push(ch),
+                _ if ch.is_control() => {}
+                _ => buffer.push(ch),
             }
         }
     }
@@ -417,11 +430,9 @@ impl HudApp {
             return false;
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            // F89: Save any in-progress note/spin-off durably to local storage/outbox before exit.
-            if let Some(mode) = self.input_mode.take() {
-                self.commit_input(mode, sync);
-            }
-            return true;
+            // F89: Save any in-progress note/spin-off durably to local storage/outbox before exit,
+            // and stay open when that fails so the text is not lost.
+            return self.save_open_input(sync);
         }
 
         if self.input_mode.is_some() {
@@ -447,14 +458,7 @@ impl HudApp {
                     self.open_note_editor();
                 }
             }
-            KeyCode::Char('p') => {
-                let path = self.rows.get(self.selected).map(|r| r.path.clone());
-                self.input_mode = Some(InputMode::SpinOff {
-                    path,
-                    buffer: String::new(),
-                });
-                self.message = None;
-            }
+            KeyCode::Char('p') => self.open_spin_off_editor(),
             KeyCode::Char('r') => self.toggle_equalise_weights(),
             KeyCode::Char('s') => self.flush_sync(sync),
             _ => {}
@@ -469,10 +473,7 @@ impl HudApp {
                 self.message = Some("Cancelled".to_owned());
             }
             KeyCode::Enter => {
-                let Some(mode) = self.input_mode.take() else {
-                    return;
-                };
-                self.commit_input(mode, sync);
+                self.save_open_input(sync);
             }
             KeyCode::Backspace => {
                 if let Some(InputMode::Note { buffer, .. } | InputMode::SpinOff { buffer, .. }) =
@@ -484,7 +485,6 @@ impl HudApp {
             KeyCode::Char(ch) if !ch.is_control() => {
                 if let Some(InputMode::Note { buffer, .. } | InputMode::SpinOff { buffer, .. }) =
                     &mut self.input_mode
-                    && buffer.chars().count() < MAX_INPUT_LEN
                 {
                     buffer.push(ch);
                 }
@@ -493,72 +493,101 @@ impl HudApp {
         }
     }
 
-    fn open_note_editor(&mut self) {
-        let path = self.rows.get(self.selected).map(|r| r.path.clone());
-        let existing_body = self
-            .notes
-            .iter()
-            .find(|n| n.kind == "item" && n.path == path)
-            .map(|n| n.body.clone())
-            .unwrap_or_default();
-        self.input_mode = Some(InputMode::Note {
-            path,
-            buffer: existing_body,
+    fn open_spin_off_editor(&mut self) {
+        if self.finished {
+            self.message = Some(FINISHED_MESSAGE.to_owned());
+            return;
+        }
+        self.input_mode = Some(InputMode::SpinOff {
+            path: self.rows.get(self.selected).map(|r| r.path.clone()),
+            buffer: String::new(),
         });
         self.message = None;
     }
 
-    fn commit_input(&mut self, mode: InputMode, sync: &mut SyncClient) {
-        let (path, kind, body, existing_id) = match mode {
-            InputMode::Note { path, buffer } => {
+    fn open_note_editor(&mut self) {
+        if self.finished {
+            self.message = Some(FINISHED_MESSAGE.to_owned());
+            return;
+        }
+        let path = self.rows.get(self.selected).map(|r| r.path.clone());
+        let existing = self
+            .notes
+            .iter()
+            .find(|n| n.kind == "item" && n.path == path);
+        self.input_mode = Some(InputMode::Note {
+            edited: existing.map(|n| (n.id.clone(), n.revision)),
+            buffer: existing.map(|n| n.body.clone()).unwrap_or_default(),
+            path,
+        });
+        self.message = None;
+    }
+
+    /// Saves the open editor and closes it; on failure it stays open with its text.
+    /// Returns whether nothing is left to save.
+    fn save_open_input(&mut self, sync: &mut SyncClient) -> bool {
+        let Some(mode) = self.input_mode.take() else {
+            return true;
+        };
+        match self.commit_input(&mode, sync) {
+            Ok(()) => true,
+            Err(err) => {
+                self.input_mode = Some(mode);
+                self.message = Some(format!("Not saved: {err}"));
+                self.refresh_sync_status(sync, true);
+                false
+            }
+        }
+    }
+
+    fn commit_input(&mut self, mode: &InputMode, sync: &mut SyncClient) -> CliResult<()> {
+        let (path, kind, body, edited) = match mode {
+            InputMode::Note {
+                edited,
+                path,
+                buffer,
+            } => {
                 let trimmed = buffer.trim().to_owned();
                 if trimmed.is_empty() {
                     self.message = Some("Note cancelled (empty)".to_owned());
-                    return;
+                    return Ok(());
                 }
-                let existing = self
-                    .notes
-                    .iter()
-                    .find(|n| n.kind == "item" && n.path == path)
-                    .map(|n| n.id.clone());
-                (path, "item", trimmed, existing)
+                (path, "item", trimmed, edited.clone())
             }
             InputMode::SpinOff { path, buffer } => {
                 let trimmed = buffer.trim().to_owned();
                 if trimmed.is_empty() {
                     self.message = Some("Spin-off cancelled (empty)".to_owned());
-                    return;
+                    return Ok(());
                 }
                 (path, "spin-off", trimmed, None)
             }
         };
 
-        let note_id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        match sync.save_note_local(&self.run.id, &note_id, path, kind, &body) {
-            Ok(saved) => {
-                if let Some(slot) = self.notes.iter_mut().find(|n| n.id == saved.id) {
-                    *slot = saved;
-                } else {
-                    self.notes.push(saved);
-                }
-                let label = if kind == "spin-off" {
-                    "Spin-off saved"
-                } else {
-                    "Note saved"
-                };
-                self.message = Some(label.to_owned());
-                self.trigger_background_sync(sync);
-            }
-            Err(err) => {
-                self.message = Some(format!("Save failed: {err}"));
-                self.refresh_sync_status(sync, !err.is_network());
-            }
+        let is_edit = edited.is_some();
+        let (note_id, revision) = edited.unwrap_or_else(|| (Uuid::new_v4().to_string(), 0));
+        let saved =
+            sync.save_note_local(&self.run.id, &note_id, revision, path.clone(), kind, &body)?;
+        let label = if kind == "spin-off" {
+            "Spin-off saved"
+        } else if is_edit && saved.id != note_id {
+            "The note changed while you typed; yours is saved as a second note"
+        } else {
+            "Note saved"
+        };
+        if let Some(slot) = self.notes.iter_mut().find(|n| n.id == saved.id) {
+            *slot = saved;
+        } else {
+            self.notes.push(saved);
         }
+        self.message = Some(label.to_owned());
+        self.trigger_background_sync(sync);
+        Ok(())
     }
 
     fn handle_space(&mut self, now: DateTime<Utc>, sync: &mut SyncClient) {
         if self.finished {
-            self.message = Some("Meeting already finished".to_owned());
+            self.message = Some(FINISHED_MESSAGE.to_owned());
             return;
         }
         if self.selected >= self.rows.len() {
@@ -629,7 +658,7 @@ impl HudApp {
 
     fn finish_meeting(&mut self, now: DateTime<Utc>, sync: &mut SyncClient) {
         if self.finished {
-            self.message = Some("Meeting already finished".to_owned());
+            self.message = Some(FINISHED_MESSAGE.to_owned());
             return;
         }
         let snap = LocalRunSnapshot {
@@ -743,7 +772,7 @@ impl HudApp {
         let (pacing, rail) = self.compute_view_state(effective_now);
         let completed = self.completed_paths();
 
-        let footer_height = if self.input_mode.is_some() { 4 } else { 3 };
+        let footer_height = if self.input_mode.is_some() { 5 } else { 3 };
         let [header_area, body_area, footer_area] = Layout::vertical([
             Constraint::Length(4),
             Constraint::Min(4),
@@ -956,14 +985,24 @@ impl HudApp {
             Some(mode) => format!("{} · {}", mode.as_str(), self.sync_status.label()),
             None => self.sync_status.label(),
         };
+        // An open editor shows a message only when its text could not be saved.
+        let failure = self
+            .message
+            .as_deref()
+            .map(|message| format!("{message}\n"))
+            .unwrap_or_default();
         let text = match &self.input_mode {
-            Some(InputMode::Note { path, buffer }) => {
+            Some(InputMode::Note { path, buffer, .. }) => {
                 let target = path.as_deref().unwrap_or("meeting");
-                format!("Note ({target}): {buffer}_\nEnter Save · Esc Cancel · {sync_label}")
+                format!(
+                    "{failure}Note ({target}): {buffer}_\nEnter Save · Esc Cancel · {sync_label}"
+                )
             }
             Some(InputMode::SpinOff { path, buffer }) => {
                 let target = path.as_deref().unwrap_or("meeting");
-                format!("Spin-off ({target}): {buffer}_\nEnter Save · Esc Cancel · {sync_label}")
+                format!(
+                    "{failure}Spin-off ({target}): {buffer}_\nEnter Save · Esc Cancel · {sync_label}"
+                )
             }
             None => {
                 let hints =
@@ -1016,20 +1055,37 @@ pub fn run(ctx: &Context, run_id: Option<&str>, tz_raw: Option<&str>) -> CliResu
         None
     };
 
+    let stop = signals::stop_requested()?;
     let mut terminal = ratatui::try_init()?;
     let _ = execute!(io::stdout(), EnableBracketedPaste);
     let result = run_loop(
         &mut terminal,
         &mut app,
         &mut sync,
+        &stop,
         &worker.rx,
         live_watcher.as_ref().map(|w| &w.rx),
     );
+    // A signal or a lost terminal ends the loop with the editor still open.
+    let saved = app.save_open_input(&mut sync);
     let _ = execute!(io::stdout(), DisableBracketedPaste);
-    ratatui::restore();
-    worker.shutdown();
+    let _ = ratatui::try_restore();
     if let Some(watcher) = live_watcher {
         watcher.shutdown();
+    }
+    if !saved {
+        return Err(CliError::Usage(app.message.unwrap_or_default()));
+    }
+    if sync.pending_outbox_count()? > 0 {
+        worker.flush_and_stop(EXIT_FLUSH_WAIT);
+    }
+    let waiting = sync.pending_outbox_count()?;
+    if waiting > 0 {
+        // The terminal may be gone, so a failed write is not an error of its own.
+        let _ = writeln!(
+            io::stderr(),
+            "{waiting} change(s) are saved on this device only; `done-when meeting sync` sends them."
+        );
     }
     result
 }
@@ -1038,10 +1094,11 @@ fn run_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut HudApp,
     sync: &mut SyncClient,
+    stop: &AtomicBool,
     sync_rx: &mpsc::Receiver<SyncUpdate>,
     live_rx: Option<&mpsc::Receiver<LiveUpdate>>,
 ) -> CliResult<()> {
-    loop {
+    while !stop.load(Ordering::Relaxed) {
         app.poll_sync_updates(sync_rx);
         if let Some(rx) = live_rx {
             app.poll_live_updates(rx);
@@ -1053,9 +1110,10 @@ fn run_loop(
         }
         let ev = event::read()?;
         if app.handle_event(ev, sync.api().server_now(), sync) {
-            return Ok(());
+            break;
         }
     }
+    Ok(())
 }
 
 fn collect_rows(template: &MeetingTemplate) -> Vec<LeafRow> {
@@ -1522,8 +1580,103 @@ sections:
             "TUI input must never freeze on a stalled server (took {elapsed:?})"
         );
         assert_eq!(ui_sync.store().list_notes("run-stalled")?.len(), 1);
-        worker.shutdown();
+        let t0 = Instant::now();
+        worker.flush_and_stop(Duration::from_millis(200));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "leaving must not wait for a stalled server"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn open_draft(
+        app: &mut HudApp,
+        sync: &mut SyncClient,
+        now: DateTime<Utc>,
+        text: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert!(!app.handle_key(press(KeyCode::Char('n')), now, sync));
+        app.handle_paste(text);
+        assert_eq!(buffer_of(app)?, text);
+        Ok(())
+    }
+
+    fn buffer_of(app: &HudApp) -> Result<&str, Box<dyn std::error::Error>> {
+        match &app.input_mode {
+            Some(InputMode::Note { buffer, .. } | InputMode::SpinOff { buffer, .. }) => Ok(buffer),
+            None => Err("no open editor".into()),
+        }
+    }
+
+    #[test]
+    fn text_that_cannot_be_saved_stays_in_the_open_editor() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (mut app, mut sync, now) = setup()?;
+        let long = "x".repeat(512 * 1024 + 1);
+        open_draft(&mut app, &mut sync, now, &long)?;
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        for key in [press(KeyCode::Enter), ctrl_c] {
+            assert!(!app.handle_key(key, now, &mut sync), "must not exit");
+            assert_eq!(buffer_of(&app)?.len(), long.len());
+            assert!(render_to_string(&app, now)?.contains("Not saved"));
+        }
+        assert!(!app.handle_key(press(KeyCode::Backspace), now, &mut sync));
+        assert!(app.handle_key(ctrl_c, now, &mut sync));
+        assert_eq!(
+            sync.store().list_notes(&app.run.id)?[0].body.len(),
+            512 * 1024
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_finished_meeting_opens_no_editor_and_never_reopens()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, mut sync, now) = setup()?;
+        let before = sync.load_local_run(&app.run.id)?.ok_or("missing run")?;
+        app.finish_meeting(now, &mut sync);
+        app.apply_remote_snapshot(before);
+        assert!(app.finished && app.run.completed_at.is_some());
+        for key in ['n', 'p'] {
+            assert!(!app.handle_key(press(KeyCode::Char(key)), now, &mut sync));
+            assert!(app.input_mode.is_none());
+            assert_eq!(app.message.as_deref(), Some(FINISHED_MESSAGE));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_changed_elsewhere_while_typing_keeps_both_texts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut app, mut sync, now) = setup()?;
+        open_draft(&mut app, &mut sync, now, "first")?;
+        assert!(!app.handle_key(press(KeyCode::Enter), now, &mut sync));
+
+        assert!(!app.handle_key(press(KeyCode::Char('n')), now, &mut sync));
+        app.handle_paste(" and mine");
+        let note = app.notes[0].clone();
+        sync.save_note_local(
+            &app.run.id,
+            &note.id,
+            note.revision,
+            note.path,
+            "item",
+            "theirs",
+        )?;
+        let snap = sync.load_local_run(&app.run.id)?.ok_or("missing run")?;
+        app.apply_remote_snapshot(snap);
+        assert!(!app.handle_key(press(KeyCode::Enter), now, &mut sync));
+
+        let mut bodies: Vec<_> = sync
+            .store()
+            .list_notes(&app.run.id)?
+            .into_iter()
+            .map(|note| note.body)
+            .collect();
+        bodies.sort();
+        assert_eq!(bodies, ["first and mine", "theirs"]);
+        assert_eq!(app.notes.len(), 2);
         Ok(())
     }
 }

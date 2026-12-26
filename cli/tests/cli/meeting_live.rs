@@ -701,6 +701,7 @@ fn meeting_tui_hud_applies_live_push_updates_within_two_seconds() {
 
     // Start typing a note to prove remote live push never wipes an active draft.
     app.input_mode = Some(done_when::meeting_tui::InputMode::Note {
+        edited: None,
         path: Some("check-in/wins".to_owned()),
         buffer: "draft in progress".to_owned(),
     });
@@ -770,6 +771,7 @@ fn meeting_tui_hud_applies_live_push_updates_within_two_seconds() {
     assert_eq!(
         app.input_mode,
         Some(done_when::meeting_tui::InputMode::Note {
+            edited: None,
             path: Some("check-in/wins".to_owned()),
             buffer: "draft in progress".to_owned(),
         }),

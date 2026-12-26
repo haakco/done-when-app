@@ -469,6 +469,7 @@ sections:
         &done_when_client::SaveMeetingTypeRequest {
             title: "Standup Edited On Server".into(),
             yaml_content: server_updated_yaml.into(),
+            expected_version: None,
         },
     )
     .expect("edit on server");
@@ -501,4 +502,34 @@ sections:
 
     let after_force = api.get_meeting_type("standup").expect("get after force");
     assert_eq!(after_force.meeting_type.title, "Standup (YAML Wins)");
+}
+
+#[test]
+fn import_sees_an_agenda_beyond_the_first_page() {
+    let dir = TempDir::new("import-pages");
+    let meetings = dir.path().join("meetings");
+    fs::create_dir_all(&meetings).expect("create meetings dir");
+    fs::write(meetings.join("zz-last.yaml"), STANDUP_YAML).expect("write agenda");
+
+    let server = MockServer::start();
+    let api = MeetingApiClient::new(
+        server.base_url(),
+        None,
+        Some("owner-token-pages-1234".into()),
+    );
+    let save = |id: &str| {
+        let req = done_when_client::SaveMeetingTypeRequest {
+            title: "On the server".into(),
+            yaml_content: RETRO_YML.into(),
+            expected_version: Some(0),
+        };
+        api.save_meeting_type(id, &req).expect("seed agenda");
+    };
+    (0..200).for_each(|n| save(&format!("a-{n:03}")));
+    save("zz-last");
+
+    assert_eq!(api.list_meeting_types().expect("list").types.len(), 201);
+    let report = import_workspace(dir.path(), &api, UTC).expect("import");
+    assert_eq!(report.types_imported, 0);
+    assert_eq!(report.skipped_conflicts.len(), 1);
 }

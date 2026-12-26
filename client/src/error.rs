@@ -3,6 +3,8 @@
 use done_when_core::{RatingError, TemplateError, TemplateParseFailure};
 use thiserror::Error;
 
+use crate::dto::{MeetingType, RunNote, RunRollCall};
+
 /// Unified error type returned by `done-when-client`.
 /// Error messages must never include bearer tokens, owner tokens, or share tokens.
 #[derive(Debug, Error)]
@@ -20,8 +22,12 @@ pub enum ClientError {
     #[error("run is already finished: {0}")]
     RunFinished(String),
 
-    #[error("conflict: {0}")]
-    Conflict(String),
+    /// The server holds something else, returned in `current` when it said what.
+    #[error("conflict: {message}")]
+    Conflict {
+        message: String,
+        current: Option<Box<CurrentRow>>,
+    },
 
     #[error("not found: {0}")]
     NotFound(String),
@@ -49,6 +55,14 @@ pub enum ClientError {
     Sdk(custd_sdk::Error),
 }
 
+/// The server's own row, sent with a 409 answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CurrentRow {
+    MeetingType(MeetingType),
+    Note(RunNote),
+    RollCall(RunRollCall),
+}
+
 impl ClientError {
     /// Returns `true` when the server could not be reached or cannot answer right now
     /// (transport failure, 408, 429 or 5xx), so the same request may work later.
@@ -65,7 +79,7 @@ impl ClientError {
             Self::Http { status, .. } => Some(*status),
             Self::Unauthorized(_) => Some(401),
             Self::NotFound(_) => Some(404),
-            Self::Conflict(_) | Self::RunFinished(_) => Some(409),
+            Self::Conflict { .. } | Self::RunFinished(_) => Some(409),
             Self::Sdk(custd_sdk::Error::Api(error)) => Some(error.status),
             _ => None,
         }

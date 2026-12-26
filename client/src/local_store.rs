@@ -1,11 +1,12 @@
 //! Local SQLite cache and durable FIFO outbox for offline-first Done When clients.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Params, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::dto::{
@@ -13,6 +14,7 @@ use crate::dto::{
     RunRollCall, TimingEvent,
 };
 use crate::error::{ClientError, ClientResult};
+use crate::session::ANONYMOUS_OWNER_KEY;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS local_meeting_types (
@@ -98,6 +100,33 @@ CREATE TABLE IF NOT EXISTS outbox_ops (
     status TEXT NOT NULL DEFAULT 'pending'
 );
 "#;
+
+/// Database every identity shared before databases were separated by host and owner.
+const LEGACY_DB_FILE: &str = "meetings.db";
+
+/// Copies the cached rows of the attached `source` database; rows already here win.
+const ADOPT_SQL: &str = r#"
+INSERT OR IGNORE INTO main.local_meeting_types SELECT * FROM source.local_meeting_types;
+INSERT OR IGNORE INTO main.local_meeting_runs
+    (id, template_id, template_hash, resolved_template_yaml, started_at, duration_minutes,
+     active_path, completed_at, change_seq, last_pulled_seq, finish_summary_json, created_at,
+     updated_at)
+SELECT id, template_id, template_hash, resolved_template_yaml, started_at, duration_minutes,
+     active_path, completed_at, change_seq, last_pulled_seq, finish_summary_json, created_at,
+     updated_at
+FROM source.local_meeting_runs;
+INSERT OR IGNORE INTO main.local_timing_events SELECT * FROM source.local_timing_events;
+INSERT OR IGNORE INTO main.local_run_notes SELECT * FROM source.local_run_notes;
+INSERT OR IGNORE INTO main.local_run_roll_calls SELECT * FROM source.local_run_roll_calls;
+INSERT OR IGNORE INTO main.local_run_ratings SELECT * FROM source.local_run_ratings;
+UPDATE main.local_session_state
+SET latest_run_id = COALESCE(
+    latest_run_id, (SELECT latest_run_id FROM source.local_session_state WHERE singleton = 1));
+"#;
+
+/// How long a flush waits for another process that is already sending from the same database.
+const FLUSH_LOCK_WAIT: Duration = Duration::from_secs(5);
+const FLUSH_LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// Local projection of a meeting run and all child records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,9 +229,55 @@ pub struct OutboxOp {
     pub status: OutboxOpStatus,
 }
 
+impl OutboxOp {
+    fn payload_field(&self, field: &str) -> Option<String> {
+        let payload: serde_json::Value = serde_json::from_str(&self.payload_json).ok()?;
+        Some(payload.get(field)?.as_str()?.to_owned())
+    }
+
+    /// Whether later changes to the same run must wait for this one when it is refused.
+    pub(crate) fn blocks_run(&self) -> bool {
+        !matches!(
+            self.op_kind,
+            OutboxOpKind::UpsertNote | OutboxOpKind::UpsertRollCall
+        )
+    }
+
+    pub(crate) fn targets_note(&self, run_id: &str, note_id: &str) -> bool {
+        self.op_kind == OutboxOpKind::UpsertNote
+            && self.run_id.as_deref() == Some(run_id)
+            && self.payload_field("note_id").as_deref() == Some(note_id)
+    }
+
+    pub(crate) fn targets_roll_call(&self, run_id: &str) -> bool {
+        self.op_kind == OutboxOpKind::UpsertRollCall && self.run_id.as_deref() == Some(run_id)
+    }
+
+    pub(crate) fn targets_type(&self, type_id: &str) -> bool {
+        matches!(
+            self.op_kind,
+            OutboxOpKind::SaveMeetingType | OutboxOpKind::DeleteMeetingType
+        ) && self.payload_field("id").as_deref() == Some(type_id)
+    }
+}
+
 /// SQLite-backed local cache and durable outbox queue.
 pub struct LocalStore {
     conn: Connection,
+    /// Lock file shared by every process that sends from this database; none in memory.
+    flush_lock_path: Option<PathBuf>,
+}
+
+/// A local database with unsent changes that belong to no signed-in identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrandedWork {
+    pub path: PathBuf,
+    pub unsent: usize,
+}
+
+/// Held while one process sends from a database.
+pub(crate) struct FlushLock {
+    _file: Option<fs::File>,
 }
 
 impl LocalStore {
@@ -227,8 +302,8 @@ impl LocalStore {
     }
 
     /// Open (or create) the isolated local SQLite database for `(host, owner_key)`.
-    /// On first open of a new scoped path, migrates a legacy `<data_dir>/meetings.db`
-    /// (and its `-wal`/`-shm` sidecars) if present, preserving `0600` permissions.
+    /// On first open of a new scoped path, takes over a legacy `<data_dir>/meetings.db` that
+    /// holds no unsent changes; one that does stays for [`Self::stranded_work`].
     pub fn open_scoped(
         data_dir: impl AsRef<Path>,
         host: &str,
@@ -236,15 +311,73 @@ impl LocalStore {
     ) -> ClientResult<Self> {
         let data_dir = data_dir.as_ref();
         let target_path = Self::scoped_db_path(data_dir, host, owner_key);
-        let legacy_path = data_dir.join("meetings.db");
+        let legacy_path = data_dir.join(LEGACY_DB_FILE);
         Self::migrate_legacy_db(&legacy_path, &target_path)?;
         Self::open(target_path)
     }
 
+    /// Unsent changes on this device that belong to no signed-in identity: those of the
+    /// anonymous database for `host`, and those of a database written before databases were
+    /// separated by owner. They are only ever sent after [`Self::adopt`].
+    pub fn stranded_work(
+        data_dir: impl AsRef<Path>,
+        host: &str,
+        owner_key: &str,
+    ) -> ClientResult<Vec<StrandedWork>> {
+        let data_dir = data_dir.as_ref();
+        let own_path = Self::scoped_db_path(data_dir, host, owner_key);
+        let mut found = Vec::new();
+        for path in [
+            data_dir.join(LEGACY_DB_FILE),
+            Self::scoped_db_path(data_dir, host, ANONYMOUS_OWNER_KEY),
+        ] {
+            if path == own_path || !path.is_file() {
+                continue;
+            }
+            let unsent = Self::open(&path)?.unsent_outbox_count()?;
+            if unsent > 0 {
+                found.push(StrandedWork { path, unsent });
+            }
+        }
+        Ok(found)
+    }
+
+    /// Moves everything in the database at `source` into this one, its unsent changes behind
+    /// the ones already queued, and removes `source`. Returns the number of unsent changes.
+    pub fn adopt(&mut self, source: &Path) -> ClientResult<usize> {
+        // Opening it brings an older database up to the current schema.
+        drop(Self::open(source)?);
+        let name = source.to_str().ok_or_else(|| {
+            ClientError::InvalidInput(format!("unreadable path {}", source.display()))
+        })?;
+        self.conn
+            .execute("ATTACH DATABASE ?1 AS source", params![name])?;
+        let moved = self.transaction(|tx| {
+            tx.execute_batch(ADOPT_SQL)?;
+            let moved = tx.execute(
+                "INSERT INTO outbox_ops
+                    (run_id, op_kind, payload_json, created_at, attempts, last_error, status)
+                 SELECT run_id, op_kind, payload_json, created_at, attempts, last_error, status
+                 FROM source.outbox_ops ORDER BY seq",
+                [],
+            )?;
+            tx.execute("DELETE FROM source.outbox_ops", [])?;
+            Ok(moved)
+        });
+        self.conn.execute_batch("DETACH DATABASE source")?;
+        let moved = moved?;
+        Self::remove_db_files(source)?;
+        Ok(moved)
+    }
+
     /// Migrates a legacy SQLite database file (and optional `-wal` / `-shm` sidecars) to
-    /// `target_path` if `legacy_path` exists and `target_path` does not yet exist.
+    /// `target_path` if `legacy_path` exists without unsent changes and `target_path` does not
+    /// yet exist. Nobody knows whose unsent changes a legacy database holds.
     pub fn migrate_legacy_db(legacy_path: &Path, target_path: &Path) -> ClientResult<bool> {
         if legacy_path == target_path || target_path.exists() || !legacy_path.is_file() {
+            return Ok(false);
+        }
+        if Self::open(legacy_path)?.unsent_outbox_count()? > 0 {
             return Ok(false);
         }
         if let Some(parent) = target_path.parent()
@@ -270,6 +403,7 @@ impl LocalStore {
             path.to_path_buf(),
             sidecar_path(path, "-wal"),
             sidecar_path(path, "-shm"),
+            sidecar_path(path, "-flush.lock"),
         ] {
             if let Err(err) = fs::remove_file(&candidate)
                 && err.kind() != std::io::ErrorKind::NotFound
@@ -292,7 +426,7 @@ impl LocalStore {
         }
         ensure_private_file(path)?;
         let conn = Connection::open(path)?;
-        let store = Self::init(conn)?;
+        let store = Self::init(conn, Some(sidecar_path(path, "-flush.lock")))?;
         tighten_db_permissions(path)?;
         Ok(store)
     }
@@ -300,10 +434,10 @@ impl LocalStore {
     /// Open an isolated in-memory SQLite database for tests.
     pub fn open_in_memory() -> ClientResult<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::init(conn)
+        Self::init(conn, None)
     }
 
-    fn init(conn: Connection) -> ClientResult<Self> {
+    fn init(conn: Connection, flush_lock_path: Option<PathBuf>) -> ClientResult<Self> {
         conn.busy_timeout(Duration::from_millis(3000))?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA_SQL)?;
@@ -319,7 +453,35 @@ impl LocalStore {
             "last_pulled_seq",
             "ALTER TABLE local_meeting_runs ADD COLUMN last_pulled_seq INTEGER NOT NULL DEFAULT 0",
         )?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            flush_lock_path,
+        })
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Claims the right to send from this database until the lock is dropped. Returns `None`
+    /// when another process is still sending after a short wait.
+    pub(crate) fn lock_flush(&self) -> ClientResult<Option<FlushLock>> {
+        let Some(path) = &self.flush_lock_path else {
+            return Ok(Some(FlushLock { _file: None }));
+        };
+        ensure_private_file(path)?;
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        let deadline = Instant::now() + FLUSH_LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(FlushLock { _file: Some(file) })),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(FLUSH_LOCK_POLL);
+                }
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
     }
 
     /// Run `f` inside an immediate SQLite transaction.
@@ -327,7 +489,9 @@ impl LocalStore {
         &mut self,
         f: impl FnOnce(&Transaction<'_>) -> ClientResult<T>,
     ) -> ClientResult<T> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = f(&tx)?;
         tx.commit()?;
         Ok(value)
@@ -366,49 +530,7 @@ impl LocalStore {
     }
 
     pub fn get_meeting_type(&self, id: &str) -> ClientResult<Option<MeetingType>> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT id, title, yaml_content, content_hash, version, created_at, updated_at, deleted_at
-                 FROM local_meeting_types
-                 WHERE id = ?1",
-                params![id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, Option<String>>(7)?,
-                    ))
-                },
-            )
-            .optional()?;
-        match row {
-            None => Ok(None),
-            Some((
-                id,
-                title,
-                yaml_content,
-                content_hash,
-                version,
-                created_at,
-                updated_at,
-                deleted_at,
-            )) => Ok(Some(MeetingType {
-                id,
-                title,
-                yaml_content,
-                content_hash,
-                version,
-                created_at: parse_ts(&created_at)?,
-                updated_at: parse_ts(&updated_at)?,
-                deleted_at: deleted_at.as_deref().map(parse_ts).transpose()?,
-            })),
-        }
+        get_meeting_type_conn(&self.conn, id)
     }
 
     pub fn upsert_meeting_type(&self, mt: &MeetingType) -> ClientResult<()> {
@@ -507,19 +629,6 @@ impl LocalStore {
         Ok(out)
     }
 
-    pub fn upsert_event(&self, ev: &TimingEvent) -> ClientResult<()> {
-        upsert_event_conn(&self.conn, ev)
-    }
-
-    pub fn max_event_seq(&self, run_id: &str) -> ClientResult<i64> {
-        let max_seq: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM local_timing_events WHERE run_id = ?1",
-            params![run_id],
-            |r| r.get(0),
-        )?;
-        Ok(max_seq)
-    }
-
     /// Highest server-confirmed event sequence pulled by `pull_run` for `run_id`.
     pub fn last_pulled_seq(&self, run_id: &str) -> ClientResult<i64> {
         let seq = self
@@ -534,57 +643,12 @@ impl LocalStore {
         Ok(seq)
     }
 
-    /// Advance `last_pulled_seq` for `run_id` monotonically from server-confirmed pull responses.
-    pub fn set_last_pulled_seq(&self, run_id: &str, seq: i64) -> ClientResult<()> {
-        set_last_pulled_seq_conn(&self.conn, run_id, seq)
-    }
-
     pub fn list_notes(&self, run_id: &str) -> ClientResult<Vec<RunNote>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, run_id, path, kind, body, revision, created_at, updated_at
-             FROM local_run_notes
-             WHERE run_id = ?1
-             ORDER BY created_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map(params![run_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, run_id, path, kind, body, revision, created_at, updated_at) = row?;
-            out.push(RunNote {
-                id,
-                run_id,
-                path,
-                kind,
-                body,
-                revision,
-                created_at: parse_ts(&created_at)?,
-                updated_at: parse_ts(&updated_at)?,
-            });
-        }
-        Ok(out)
-    }
-
-    pub fn upsert_note_if_newer(&self, note: &RunNote) -> ClientResult<()> {
-        upsert_note_if_newer_conn(&self.conn, note)
+        query_notes(&self.conn, "run_id = ?1", params![run_id])
     }
 
     pub fn get_roll_call(&self, run_id: &str) -> ClientResult<Option<RunRollCall>> {
         get_roll_call_conn(&self.conn, run_id)
-    }
-
-    pub fn upsert_roll_call_if_newer(&self, rc: &RunRollCall) -> ClientResult<()> {
-        upsert_roll_call_if_newer_conn(&self.conn, rc)
     }
 
     pub fn list_ratings(&self, run_id: &str) -> ClientResult<Vec<RunRating>> {
@@ -615,17 +679,6 @@ impl LocalStore {
             });
         }
         Ok(out)
-    }
-
-    pub fn replace_ratings(&self, run_id: &str, ratings: &[RunRating]) -> ClientResult<()> {
-        self.conn.execute(
-            "DELETE FROM local_run_ratings WHERE run_id = ?1",
-            params![run_id],
-        )?;
-        for rating in ratings {
-            upsert_rating_conn(&self.conn, rating)?;
-        }
-        Ok(())
     }
 
     pub fn latest_run_id(&self) -> ClientResult<Option<String>> {
@@ -672,114 +725,16 @@ impl LocalStore {
         Ok(usize::try_from(count.max(0)).unwrap_or(0))
     }
 
-    pub fn has_pending_op(&self, run_id: &str, kind: OutboxOpKind) -> ClientResult<bool> {
-        let exists: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM outbox_ops WHERE run_id = ?1 AND op_kind = ?2 AND status = 'pending' LIMIT 1",
-                params![run_id, kind.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(exists.is_some())
-    }
-
-    /// Returns true if any `pending` or `parked` outbox entry matches `(run_id, kind)`.
+    /// Whether a pending or parked change of `kind` exists for `run_id`.
     pub fn has_unsent_op(&self, run_id: &str, kind: OutboxOpKind) -> ClientResult<bool> {
-        let exists: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM outbox_ops
-                 WHERE run_id = ?1 AND op_kind = ?2 AND status IN ('pending', 'parked')
-                 LIMIT 1",
-                params![run_id, kind.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(exists.is_some())
+        Ok(unsent_kinds_conn(&self.conn, run_id, 0)?.contains(&kind))
     }
 
-    /// Returns true if any `pending` or `parked` outbox entry after `after_seq` matches `(run_id, kind)`.
-    pub fn has_unsent_op_after(
-        &self,
-        run_id: &str,
-        kind: OutboxOpKind,
-        after_seq: i64,
-    ) -> ClientResult<bool> {
-        let exists: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM outbox_ops
-                 WHERE run_id = ?1 AND op_kind = ?2 AND seq > ?3 AND status IN ('pending', 'parked')
-                 LIMIT 1",
-                params![run_id, kind.as_str(), after_seq],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(exists.is_some())
-    }
-
-    /// Returns true if any `pending` or `parked` `UpsertNote` targets `(run_id, note_id)`.
-    pub fn has_unsent_note_op(
-        &self,
-        run_id: &str,
-        note_id: &str,
-        after_seq: Option<i64>,
-    ) -> ClientResult<bool> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, payload_json FROM outbox_ops
-             WHERE run_id = ?1 AND op_kind = 'upsert_note' AND status IN ('pending', 'parked')",
-        )?;
-        let rows = stmt.query_map(params![run_id], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (seq, payload) = row?;
-            if let Some(min_seq) = after_seq
-                && seq <= min_seq
-            {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload)
-                && val.get("note_id").and_then(|v| v.as_str()) == Some(note_id)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Returns true if any `pending` or `parked` meeting-type save/delete targets `type_id`.
+    /// Whether a pending or parked save or delete targets the meeting type `type_id`.
     pub fn has_unsent_meeting_type_op(&self, type_id: &str) -> ClientResult<bool> {
-        self.has_unsent_meeting_type_op_after(type_id, None)
-    }
-
-    /// Returns true if any `pending` or `parked` meeting-type save/delete (optionally after `after_seq`) targets `type_id`.
-    pub fn has_unsent_meeting_type_op_after(
-        &self,
-        type_id: &str,
-        after_seq: Option<i64>,
-    ) -> ClientResult<bool> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, payload_json FROM outbox_ops
-             WHERE op_kind IN ('save_meeting_type', 'delete_meeting_type')
-               AND status IN ('pending', 'parked')",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-        for row in rows {
-            let (seq, payload) = row?;
-            if let Some(min_seq) = after_seq
-                && seq <= min_seq
-            {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload)
-                && val.get("id").and_then(|v| v.as_str()) == Some(type_id)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(unsent_ops_conn(&self.conn, 0)?
+            .iter()
+            .any(|op| op.targets_type(type_id)))
     }
 
     pub fn list_outbox_ops(&self) -> ClientResult<Vec<OutboxOp>> {
@@ -791,47 +746,31 @@ impl LocalStore {
     }
 
     fn list_outbox_ops_by_status(&self, status: OutboxOpStatus) -> ClientResult<Vec<OutboxOp>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, run_id, op_kind, payload_json, created_at, attempts, last_error, status
-             FROM outbox_ops
-             WHERE status = ?1
-             ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map(params![status.as_str()], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, String>(7)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (seq, run_id, op_kind, payload_json, created_at, attempts, last_error, status_raw) =
-                row?;
-            out.push(OutboxOp {
-                seq,
-                run_id,
-                op_kind: OutboxOpKind::parse(&op_kind)?,
-                payload_json,
-                created_at: parse_ts(&created_at)?,
-                attempts,
-                last_error,
-                status: OutboxOpStatus::parse(&status_raw)?,
-            });
-        }
-        Ok(out)
+        query_ops(&self.conn, "status = ?1", params![status.as_str()])
     }
 
-    pub fn parked_run_ids(&self) -> ClientResult<Vec<String>> {
+    /// Next pending operation after `after_seq`, read fresh so a rewritten payload is never
+    /// sent from a stale copy.
+    pub(crate) fn next_pending_op(&self, after_seq: i64) -> ClientResult<Option<OutboxOp>> {
+        let next: Option<i64> = self.conn.query_row(
+            "SELECT MIN(seq) FROM outbox_ops WHERE status = 'pending' AND seq > ?1",
+            params![after_seq],
+            |r| r.get(0),
+        )?;
+        match next {
+            Some(seq) => get_op_conn(&self.conn, seq),
+            None => Ok(None),
+        }
+    }
+
+    /// Runs whose later changes must wait for a parked one. A parked note or roll call stands
+    /// alone, so it never holds back the rest of its meeting.
+    pub fn blocked_run_ids(&self) -> ClientResult<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT run_id
              FROM outbox_ops
-             WHERE status = 'parked' AND run_id IS NOT NULL",
+             WHERE status = 'parked' AND run_id IS NOT NULL
+               AND op_kind NOT IN ('upsert_note', 'upsert_roll_call')",
         )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -841,9 +780,12 @@ impl LocalStore {
         Ok(out)
     }
 
-    pub fn remove_outbox_op(&self, seq: i64) -> ClientResult<()> {
-        self.conn
-            .execute("DELETE FROM outbox_ops WHERE seq = ?1", params![seq])?;
+    /// Removes a sent operation. One whose content changed while it was being sent stays queued.
+    pub(crate) fn remove_sent_op(&self, op: &OutboxOp) -> ClientResult<()> {
+        self.conn.execute(
+            "DELETE FROM outbox_ops WHERE seq = ?1 AND payload_json = ?2",
+            params![op.seq, op.payload_json],
+        )?;
         Ok(())
     }
 
@@ -865,7 +807,7 @@ impl LocalStore {
         Ok(())
     }
 
-    pub fn retry_parked_op(&self, seq: i64) -> ClientResult<()> {
+    pub(crate) fn retry_parked_op(&self, seq: i64) -> ClientResult<()> {
         let updated = self.conn.execute(
             "UPDATE outbox_ops
              SET status = 'pending', last_error = NULL
@@ -877,34 +819,6 @@ impl LocalStore {
                 "parked outbox op {seq} not found"
             )));
         }
-        Ok(())
-    }
-
-    pub fn discard_parked_op(&self, seq: i64) -> ClientResult<()> {
-        let deleted = self.conn.execute(
-            "DELETE FROM outbox_ops WHERE seq = ?1 AND status = 'parked'",
-            params![seq],
-        )?;
-        if deleted == 0 {
-            return Err(ClientError::NotFound(format!(
-                "parked outbox op {seq} not found"
-            )));
-        }
-        Ok(())
-    }
-
-    pub fn set_run_change_seq(
-        &self,
-        run_id: &str,
-        change_seq: i64,
-        updated_at: DateTime<Utc>,
-    ) -> ClientResult<()> {
-        self.conn.execute(
-            "UPDATE local_meeting_runs
-             SET change_seq = MAX(change_seq, ?2), updated_at = ?3
-             WHERE id = ?1",
-            params![run_id, change_seq, fmt_ts(updated_at)],
-        )?;
         Ok(())
     }
 }
@@ -934,6 +848,54 @@ pub(crate) fn upsert_meeting_type_conn(conn: &Connection, mt: &MeetingType) -> C
         ],
     )?;
     Ok(())
+}
+
+pub(crate) fn get_meeting_type_conn(
+    conn: &Connection,
+    id: &str,
+) -> ClientResult<Option<MeetingType>> {
+    let row = conn
+        .query_row(
+            "SELECT id, title, yaml_content, content_hash, version, created_at, updated_at, deleted_at
+             FROM local_meeting_types
+             WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    match row {
+        None => Ok(None),
+        Some((
+            id,
+            title,
+            yaml_content,
+            content_hash,
+            version,
+            created_at,
+            updated_at,
+            deleted_at,
+        )) => Ok(Some(MeetingType {
+            id,
+            title,
+            yaml_content,
+            content_hash,
+            version,
+            created_at: parse_ts(&created_at)?,
+            updated_at: parse_ts(&updated_at)?,
+            deleted_at: deleted_at.as_deref().map(parse_ts).transpose()?,
+        })),
+    }
 }
 
 pub(crate) fn mark_meeting_type_deleted_conn(
@@ -1036,26 +998,19 @@ pub(crate) fn upsert_event_conn(conn: &Connection, ev: &TimingEvent) -> ClientRe
     Ok(())
 }
 
-pub(crate) fn get_note_revision_conn(
-    conn: &Connection,
-    note_id: &str,
-) -> ClientResult<Option<i64>> {
-    let rev = conn
-        .query_row(
-            "SELECT revision FROM local_run_notes WHERE id = ?1",
-            params![note_id],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?;
-    Ok(rev)
+pub(crate) fn get_note_conn(conn: &Connection, note_id: &str) -> ClientResult<Option<RunNote>> {
+    Ok(query_notes(conn, "id = ?1", params![note_id])?.pop())
 }
 
-pub(crate) fn upsert_note_if_newer_conn(conn: &Connection, note: &RunNote) -> ClientResult<()> {
-    if let Some(existing_rev) = get_note_revision_conn(conn, &note.id)?
-        && note.revision < existing_rev
-    {
-        return Ok(());
-    }
+pub(crate) fn delete_note_conn(conn: &Connection, note_id: &str) -> ClientResult<()> {
+    conn.execute(
+        "DELETE FROM local_run_notes WHERE id = ?1",
+        params![note_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn upsert_note_conn(conn: &Connection, note: &RunNote) -> ClientResult<()> {
     conn.execute(
         "INSERT INTO local_run_notes
             (id, run_id, path, kind, body, revision, created_at, updated_at)
@@ -1115,22 +1070,7 @@ pub(crate) fn get_roll_call_conn(
     }
 }
 
-pub(crate) fn upsert_roll_call_if_newer_conn(
-    conn: &Connection,
-    rc: &RunRollCall,
-) -> ClientResult<()> {
-    let existing_rev = conn
-        .query_row(
-            "SELECT revision FROM local_run_roll_calls WHERE run_id = ?1",
-            params![rc.run_id],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?;
-    if let Some(rev) = existing_rev
-        && rc.revision < rev
-    {
-        return Ok(());
-    }
+pub(crate) fn upsert_roll_call_conn(conn: &Connection, rc: &RunRollCall) -> ClientResult<()> {
     let data_json = serde_json::to_string(&rc.data)
         .map_err(|e| ClientError::InvalidInput(format!("encode roll call JSON: {e}")))?;
     conn.execute(
@@ -1160,6 +1100,21 @@ pub(crate) fn upsert_rating_conn(conn: &Connection, rating: &RunRating) -> Clien
             fmt_ts(rating.updated_at),
         ],
     )?;
+    Ok(())
+}
+
+pub(crate) fn replace_ratings_conn(
+    conn: &Connection,
+    run_id: &str,
+    ratings: &[RunRating],
+) -> ClientResult<()> {
+    conn.execute(
+        "DELETE FROM local_run_ratings WHERE run_id = ?1",
+        params![run_id],
+    )?;
+    for rating in ratings {
+        upsert_rating_conn(conn, rating)?;
+    }
     Ok(())
 }
 
@@ -1247,7 +1202,12 @@ fn ensure_private_file(path: &Path) -> ClientResult<()> {
 }
 
 #[cfg(not(unix))]
-fn ensure_private_file(_path: &Path) -> ClientResult<()> {
+fn ensure_private_file(path: &Path) -> ClientResult<()> {
+    fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
     Ok(())
 }
 
@@ -1285,6 +1245,140 @@ fn tighten_db_permissions(path: &Path) -> ClientResult<()> {
 
 #[cfg(not(unix))]
 fn tighten_db_permissions(_path: &Path) -> ClientResult<()> {
+    Ok(())
+}
+
+fn query_notes(
+    conn: &Connection,
+    condition: &str,
+    params: impl Params,
+) -> ClientResult<Vec<RunNote>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, run_id, path, kind, body, revision, created_at, updated_at
+         FROM local_run_notes
+         WHERE {condition}
+         ORDER BY created_at ASC, id ASC"
+    ))?;
+    let rows = stmt.query_map(params, |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, run_id, path, kind, body, revision, created_at, updated_at) = row?;
+        out.push(RunNote {
+            id,
+            run_id,
+            path,
+            kind,
+            body,
+            revision,
+            created_at: parse_ts(&created_at)?,
+            updated_at: parse_ts(&updated_at)?,
+        });
+    }
+    Ok(out)
+}
+
+fn query_ops(
+    conn: &Connection,
+    condition: &str,
+    params: impl Params,
+) -> ClientResult<Vec<OutboxOp>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT seq, run_id, op_kind, payload_json, created_at, attempts, last_error, status
+         FROM outbox_ops
+         WHERE {condition}
+         ORDER BY seq ASC"
+    ))?;
+    let rows = stmt.query_map(params, |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, String>(7)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (seq, run_id, op_kind, payload_json, created_at, attempts, last_error, status) = row?;
+        out.push(OutboxOp {
+            seq,
+            run_id,
+            op_kind: OutboxOpKind::parse(&op_kind)?,
+            payload_json,
+            created_at: parse_ts(&created_at)?,
+            attempts,
+            last_error,
+            status: OutboxOpStatus::parse(&status)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Every pending or parked operation queued after `after_seq`, oldest first.
+pub(crate) fn unsent_ops_conn(conn: &Connection, after_seq: i64) -> ClientResult<Vec<OutboxOp>> {
+    query_ops(conn, "seq > ?1", params![after_seq])
+}
+
+/// Kinds of change to `run_id` still unsent after `after_seq`.
+pub(crate) fn unsent_kinds_conn(
+    conn: &Connection,
+    run_id: &str,
+    after_seq: i64,
+) -> ClientResult<HashSet<OutboxOpKind>> {
+    let ops = query_ops(conn, "seq > ?1 AND run_id = ?2", params![after_seq, run_id])?;
+    Ok(ops.into_iter().map(|op| op.op_kind).collect())
+}
+
+pub(crate) fn get_op_conn(conn: &Connection, seq: i64) -> ClientResult<Option<OutboxOp>> {
+    Ok(query_ops(conn, "seq = ?1", params![seq])?.pop())
+}
+
+pub(crate) fn set_op_payload_conn(
+    conn: &Connection,
+    seq: i64,
+    payload_json: &str,
+) -> ClientResult<()> {
+    conn.execute(
+        "UPDATE outbox_ops SET payload_json = ?2 WHERE seq = ?1",
+        params![seq, payload_json],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_op_conn(conn: &Connection, seq: i64) -> ClientResult<()> {
+    conn.execute("DELETE FROM outbox_ops WHERE seq = ?1", params![seq])?;
+    Ok(())
+}
+
+pub(crate) fn delete_run_ops_conn(conn: &Connection, run_id: &str) -> ClientResult<()> {
+    conn.execute("DELETE FROM outbox_ops WHERE run_id = ?1", params![run_id])?;
+    Ok(())
+}
+
+pub(crate) fn delete_meeting_type_conn(conn: &Connection, id: &str) -> ClientResult<()> {
+    conn.execute("DELETE FROM local_meeting_types WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+pub(crate) fn delete_roll_call_conn(conn: &Connection, run_id: &str) -> ClientResult<()> {
+    conn.execute(
+        "DELETE FROM local_run_roll_calls WHERE run_id = ?1",
+        params![run_id],
+    )?;
     Ok(())
 }
 

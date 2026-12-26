@@ -725,7 +725,7 @@ fn local_store_migrates_legacy_outbox_and_runs_schema() {
 }
 
 #[test]
-fn f86_open_scoped_migrates_legacy_meetings_db_with_wal_and_0600_mode() {
+fn legacy_unsent_work_waits_until_it_is_adopted() {
     let base = std::env::temp_dir().join(format!("done-when-f86-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&base).expect("create temp dir");
     let legacy_path = base.join("meetings.db");
@@ -746,27 +746,36 @@ fn f86_open_scoped_migrates_legacy_meetings_db_with_wal_and_0600_mode() {
     }
     assert!(legacy_path.is_file());
 
-    // First open of the new host/account-scoped DB must migrate legacy `meetings.db`!
-    let scoped_path =
-        LocalStore::scoped_db_path(&base, "https://app.example.com", "account:sub:u1");
-    assert!(!scoped_path.exists());
-    let migrated = LocalStore::open_scoped(&base, "https://app.example.com", "account:sub:u1")
-        .expect("open scoped with migration");
-    assert!(
-        scoped_path.is_file(),
-        "scoped DB must exist after migration"
-    );
-    assert!(
-        !legacy_path.exists(),
-        "legacy meetings.db must be moved, not left stranded"
-    );
-    let types = migrated.list_meeting_types().expect("list migrated types");
-    assert_eq!(types.len(), 1);
-    assert_eq!(types[0].id, "legacy-type");
+    // Nobody knows whose the unsent change is, so signing in must not take it along.
+    const HOST: &str = "https://app.example.com";
+    let scoped_path = LocalStore::scoped_db_path(&base, HOST, "account:sub:u1");
+    let mut store = LocalStore::open_scoped(&base, HOST, "account:sub:u1").expect("open scoped");
+    assert!(legacy_path.is_file());
+    assert_eq!(store.pending_outbox_count().expect("pending"), 0);
+
+    let stranded = LocalStore::stranded_work(&base, HOST, "account:sub:u1").expect("stranded");
+    assert_eq!(stranded.len(), 1);
     assert_eq!(
-        migrated.pending_outbox_count().expect("pending preserved"),
-        1
+        (&stranded[0].path, stranded[0].unsent),
+        (&legacy_path, 1),
+        "the unsent change is kept and can be named"
     );
+    assert_eq!(store.adopt(&legacy_path).expect("adopt"), 1);
+    assert!(!legacy_path.exists());
+    assert_eq!(store.pending_outbox_count().expect("pending"), 1);
+    let types = store.list_meeting_types().expect("list adopted types");
+    assert_eq!(types[0].id, "legacy-type");
+    assert!(
+        LocalStore::stranded_work(&base, HOST, "account:sub:u1")
+            .expect("stranded")
+            .is_empty()
+    );
+    drop(store);
+
+    // A legacy database without unsent changes is only a cache and moves by itself.
+    drop(LocalStore::open(&legacy_path).expect("open legacy store"));
+    drop(LocalStore::open_scoped(&base, HOST, "account:sub:u2").expect("open scoped"));
+    assert!(!legacy_path.exists());
 
     #[cfg(unix)]
     {
