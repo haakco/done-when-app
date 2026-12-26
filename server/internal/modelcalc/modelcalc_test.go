@@ -406,3 +406,24 @@ func assertNear(t *testing.T, label string, got, want, tol float64) {
 		t.Fatalf("%s = %v, want %v (±%v)", label, got, want, tol)
 	}
 }
+
+func TestHugeValuesNeverReachTheResult(t *testing.T) {
+	quantities := []Quantity{
+		{Name: "huge", Kind: KindInput, Input: &QuantityInput{Shape: ShapeFixed, Value: f64(1e308)}},
+		{Name: "fine", Kind: KindInput, Input: &QuantityInput{Shape: ShapeFixed, Value: f64(2)}},
+	}
+	res, err := Run(RunRequest{Seed: 1, SampleCount: 50, Quantities: quantities})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Quantities[0].Error == nil || res.Quantities[0].Error.Code != ErrNonFinite || res.Quantities[1].Error != nil {
+		t.Fatalf("only the huge quantity must fail, got %+v", res.Quantities)
+	}
+	_, err = Run(RunRequest{
+		Seed: 1, SampleCount: 50, Quantities: quantities,
+		Decision: &Decision{Output: "fine", Threshold: 1e200, ValuePerUnit: 1e200},
+	})
+	if !hasErrorCode(err, ErrInvalidDecision) {
+		t.Fatalf("want %s, got %v", ErrInvalidDecision, err)
+	}
+}

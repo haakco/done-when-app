@@ -16,6 +16,7 @@ import {
   createTauriFetch,
   isTauriDesktop,
 } from "../components/desktop/desktop-bridge";
+import { hostStorage, type KeyValueStorage } from "../lib/app-host";
 import type {
   FinishSummary,
   NoteKind,
@@ -28,8 +29,6 @@ import type {
 export const OWNER_TOKEN_HEADER = "X-DoneWhen-Owner-Token";
 export const OWNER_TOKEN_STORAGE_KEY = "done-when:owner-token";
 export const DEFAULT_SHARED_POLL_MS = 2000;
-/** A request without an answer by then counts as a lost connection. */
-const REQUEST_TIMEOUT_MS = 30_000;
 
 // ── Server DTOs (mirroring model.go & dto.go) ────────────────────────────────
 
@@ -330,8 +329,9 @@ export class MeetingApiError extends Error {
     code: string,
     message: string,
     conflictData?: MeetingApiConflictData,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = "MeetingApiError";
     this.status = status;
     this.code = code;
@@ -354,6 +354,11 @@ export class MeetingApiError extends Error {
     return this.status === 0 && this.code === "network_error";
   }
 
+  /** Worth trying again later: no answer arrived, sign-in could not be renewed, or the server is busy. */
+  get isTransient(): boolean {
+    return this.status === 0 || this.status === 429 || this.status >= 500;
+  }
+
   /** The server answered that this request can never succeed, however often it is sent. */
   get isPermanentRefusal(): boolean {
     return this.status >= 400 && this.status < 500 && ![401, 408, 429].includes(this.status);
@@ -361,6 +366,12 @@ export class MeetingApiError extends Error {
 }
 
 // ── HTTP Client ──────────────────────────────────────────────────────────────
+
+/** A request with no answer by now is given up, so one stuck request never blocks later saves. */
+const REQUEST_TIMEOUT_MS = 15_000;
+
+/** Marks changes made with this browser's own owner link, before anyone signed in. */
+const LINK_OWNER_KEY = "link";
 
 export type BearerTokenProvider = (options?: {
   readonly forceRefresh?: boolean;
@@ -371,6 +382,8 @@ export interface MeetingHudApiClientOptions {
   readonly bearerToken?: string | undefined;
   readonly bearerTokenProvider?: BearerTokenProvider | undefined;
   readonly ownerToken?: string | undefined;
+  /** Identifies the signed-in account, so changes queued by one account are never sent by another. */
+  readonly accountKey?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
 }
 
@@ -422,11 +435,25 @@ function extractConflictData(value: unknown): MeetingApiConflictData | undefined
   return { note, rollCall, type };
 }
 
+function noAnswerError(cause: unknown): MeetingApiError {
+  const timedOut = cause instanceof DOMException && cause.name === "TimeoutError";
+  const detail = cause instanceof Error ? cause.message : "Network request failed";
+  return new MeetingApiError(
+    0,
+    "network_error",
+    timedOut ? "The server took too long to answer." : detail,
+    undefined,
+    { cause },
+  );
+}
+
 export class MeetingHudApiClient {
   private readonly baseUrl: string;
   private readonly bearerToken: string | undefined;
   private readonly bearerTokenProvider: BearerTokenProvider | undefined;
   private ownerToken: string | undefined;
+  private readonly accountKey: string | undefined;
+  private linkClaimPending = false;
   private readonly fetchImpl: typeof fetch;
   private serverTimeOffsetMs = 0;
 
@@ -435,11 +462,32 @@ export class MeetingHudApiClient {
     this.bearerToken = options.bearerToken;
     this.bearerTokenProvider = options.bearerTokenProvider;
     this.ownerToken = options.ownerToken;
+    this.accountKey = options.accountKey;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   }
 
   hasBearerAuth(): boolean {
     return Boolean(this.bearerToken || this.bearerTokenProvider);
+  }
+
+  /** Who a change queued now belongs to. */
+  get ownerKey(): string | undefined {
+    return this.hasBearerAuth() ? this.accountKey : LINK_OWNER_KEY;
+  }
+
+  /** While true, this browser's own meetings have not joined the signed-in account yet. */
+  setLinkClaimPending(pending: boolean): void {
+    this.linkClaimPending = pending;
+  }
+
+  /** A change queued by an account that is not signed in now; it waits for that account. */
+  isFromOtherAccount(op: { readonly owner?: string | undefined }): boolean {
+    return op.owner !== undefined && op.owner !== LINK_OWNER_KEY && op.owner !== this.ownerKey;
+  }
+
+  canSend(op: { readonly owner?: string | undefined }): boolean {
+    const awaitsClaim = this.hasBearerAuth() && this.linkClaimPending && op.owner !== this.accountKey;
+    return !awaitsClaim && !this.isFromOtherAccount(op);
   }
 
   getServerTimeOffsetMs(): number {
@@ -468,16 +516,22 @@ export class MeetingHudApiClient {
 
   private async resolveBearerToken(forceRefresh = false): Promise<string | undefined> {
     if (this.bearerTokenProvider) {
-      const fresh = await this.bearerTokenProvider(
-        forceRefresh ? { forceRefresh: true } : undefined,
-      );
+      let fresh: string | undefined;
+      try {
+        fresh = await this.bearerTokenProvider(forceRefresh ? { forceRefresh: true } : undefined);
+      } catch (cause) {
+        // Never fall back to an unsigned request: the server would refuse it for good.
+        throw new MeetingApiError(
+          0,
+          "sign_in_unavailable",
+          "Your sign-in could not be renewed. Changes are kept here and sent when it works again.",
+          undefined,
+          { cause },
+        );
+      }
       if (fresh && fresh.trim().length > 0) return fresh.trim();
     }
     return this.bearerToken;
-  }
-
-  async refreshBearerToken(): Promise<string | undefined> {
-    return this.resolveBearerToken(true);
   }
 
   private async buildHeaders(
@@ -528,8 +582,7 @@ export class MeetingHudApiClient {
     try {
       response = await this.fetchImpl(url, init);
     } catch (err) {
-      const detail = err instanceof Error ? err.message : "Network request failed";
-      throw new MeetingApiError(0, "network_error", detail);
+      throw noAnswerError(err);
     }
     return { response, usedAuth };
   }
@@ -578,13 +631,26 @@ export class MeetingHudApiClient {
       return undefined as T;
     }
 
-    if (options.expectText) {
-      return (await response.text()) as T;
+    let raw: string;
+    try {
+      raw = await response.text();
+    } catch (err) {
+      throw noAnswerError(err);
     }
+    if (options.expectText) return raw as T;
 
-    const data: unknown = await response.json().catch(() => {
-      throw new MeetingApiError(0, "network_error", "The server's answer did not arrive in full.");
-    });
+    let data: unknown;
+    try {
+      data = JSON.parse(raw);
+    } catch (cause) {
+      throw new MeetingApiError(
+        0,
+        "network_error",
+        "The server's answer did not arrive in full.",
+        undefined,
+        { cause },
+      );
+    }
     this.recordServerTime(data);
     return data as T;
   }
@@ -808,10 +874,10 @@ export function noteIdForPath(path: string): string {
 
 // ── SSR-Safe Browser Storage ──────────
 
-function getStorage(): Storage | null {
+function getStorage(): KeyValueStorage | null {
   if (typeof window === "undefined") return null;
   try {
-    return window.localStorage;
+    return hostStorage(window.localStorage);
   } catch {
     return null;
   }
@@ -861,24 +927,38 @@ export async function claimStoredOwnerTokenIfSignedIn(
   const stored = loadStoredOwnerToken();
   if (!stored) return null;
 
-  const existing = inFlightOwnerClaims.get(stored);
-  if (existing) return existing;
+  client.setLinkClaimPending(true);
+  let promise = inFlightOwnerClaims.get(stored);
+  if (!promise) {
+    promise = startOwnerLinkClaim(client, stored);
+    inFlightOwnerClaims.set(stored, promise);
+  }
+  try {
+    const claimed = await promise;
+    client.setLinkClaimPending(false);
+    client.setOwnerToken(undefined);
+    return claimed;
+  } catch (err) {
+    client.setLinkClaimPending(err instanceof MeetingApiError && err.isTransient);
+    throw err;
+  }
+}
 
-  const promise = client
+function startOwnerLinkClaim(
+  client: MeetingHudApiClient,
+  stored: string,
+): Promise<ClaimOwnerLinkResponseDto> {
+  return client
     .claimOwnerLink(stored)
     .then((response) => {
       if (loadStoredOwnerToken() === stored) {
         clearStoredOwnerToken();
       }
-      client.setOwnerToken(undefined);
       return response;
     })
     .finally(() => {
       inFlightOwnerClaims.delete(stored);
     });
-
-  inFlightOwnerClaims.set(stored, promise);
-  return promise;
 }
 
 /** Links the server refused to claim, e.g. another account's; asking again cannot help. */
@@ -914,6 +994,7 @@ export function createBrowserMeetingClient(options?: {
   readonly baseUrl?: string | undefined;
   readonly bearerToken?: string | undefined;
   readonly bearerTokenProvider?: BearerTokenProvider | undefined;
+  readonly accountKey?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
 }): MeetingHudApiClient {
   const bearerToken = options?.bearerToken;
@@ -925,6 +1006,7 @@ export function createBrowserMeetingClient(options?: {
     baseUrl: options?.baseUrl,
     bearerToken,
     bearerTokenProvider,
+    accountKey: options?.accountKey,
     ownerToken,
     fetchImpl,
   });

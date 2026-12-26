@@ -9,7 +9,7 @@ import { DownloadMenu } from "../components/DownloadMenu";
 import { Field } from "../components/Field";
 import { ImportPanel } from "../components/ImportPanel";
 import { ItemHeader } from "../components/ItemHeader";
-import { Loading, ReadOnlyNotice, WriteError } from "../components/ItemStates";
+import { ChangedElsewhere, Loading, ReadOnlyNotice, WriteError } from "../components/ItemStates";
 import { LiveLine } from "../components/LiveLine";
 import { DeleteItemSection, KeepInMyItems, LinksAndExpiry } from "../components/OwnerSettings";
 import type { DoneWhenData, ItemAccess, Model } from "../data";
@@ -18,6 +18,7 @@ import { formatDate } from "../lib/dates";
 import { modelWorkbook } from "../lib/exports";
 import { absoluteUrl, ownerPath, sharePath } from "../lib/links";
 import { mergeQuantities, parseQuantityTable } from "../lib/imports";
+import { useEditBase } from "../lib/use-edit-base";
 import type { Table } from "../lib/table";
 import type { ItemViewProps } from "./view-props";
 
@@ -246,14 +247,10 @@ function ModelOwnerTools({ data, access, model }: { data: DoneWhenData; access: 
         <summary>Edit quantities</summary>
         <div className="more__body">
           <p className="small muted"><a href="/help/forecasting#models">Choose input types and range shapes</a>.</p>
-          <ModelEditor
-            key={model.latestVersion}
-            quantities={model.version?.quantities ?? []}
-            onSave={(request) => data.saveModelVersion(access, request)}
-          />
+          <GuardedModelEditor data={data} access={access} model={model} />
         </div>
       </details>
-      {modelInputs(model).length > 0 ? <CounterBinding key={model.latestVersion} data={data} access={access} model={model} /> : null}
+      {modelInputs(model).length > 0 ? <CounterBinding data={data} access={access} model={model} /> : null}
       {model.version ? (
         <div className="button-row">
           <button type="button" className="button" disabled={copy.isPending} onClick={() => { copy.mutate(); }}>
@@ -288,9 +285,32 @@ function ModelOwnerTools({ data, access, model }: { data: DoneWhenData; access: 
   );
 }
 
+function GuardedModelEditor({ data, access, model }: { data: DoneWhenData; access: ItemAccess; model: Model }) {
+  const { base, hold, release } = useEditBase(model);
+  return (
+    <div
+      onChange={hold}
+      onClickCapture={(event) => {
+        // Adding and removing rows changes no field, so it is seen as a press of those buttons.
+        if (event.target instanceof Element && event.target.closest("button[type=button]")) hold();
+      }}
+    >
+      <ModelEditor
+        key={base.latestVersion}
+        quantities={base.version?.quantities ?? []}
+        onSave={async (request) => {
+          await data.saveModelVersion(access, { ...request, expectedVersion: base.latestVersion });
+          release();
+        }}
+      />
+      {base.latestVersion !== model.latestVersion ? <ChangedElsewhere what="model" onLoadLatest={release} /> : null}
+    </div>
+  );
+}
+
 function CounterBinding({ data, access, model }: { data: DoneWhenData; access: ItemAccess; model: Model }) {
   const save = useMutation({
-    mutationFn: async ({ name, link, field }: { name: string; link: string; field: AppModelForecastField }) => {
+    mutationFn: async ({ name, link, field }: { name: string; link: string; field: AppModelForecastField; form: HTMLFormElement }) => {
       const { projectUuid, token } = await data.readCounterForecastSource(link);
       const quantities = (model.version?.quantities ?? []).map((quantity) =>
         quantity.name === name && quantity.kind === APP_MODEL_QUANTITY_KINDS.input
@@ -303,8 +323,9 @@ function CounterBinding({ data, access, model }: { data: DoneWhenData; access: I
           }
           : quantity,
       );
-      await data.saveModelVersion(access, { quantities, counterLinks: [token] });
+      await data.saveModelVersion(access, { quantities, counterLinks: [token], expectedVersion: model.latestVersion });
     },
+    onSuccess: (_saved, { form }) => { form.reset(); },
   });
 
   return (
@@ -316,7 +337,7 @@ function CounterBinding({ data, access, model }: { data: DoneWhenData; access: I
         const field = Object.values(APP_MODEL_FORECAST_FIELDS).find((value) => value === fields.get("field"));
         const name = fields.get("quantity");
         const link = fields.get("link");
-        if (field && typeof name === "string" && typeof link === "string") save.mutate({ name, link, field });
+        if (field && typeof name === "string" && typeof link === "string") save.mutate({ name, link, field, form: event.currentTarget });
       }}>
         <p className="small muted"><a href="/help/forecasting#models">Understand linked forecast values</a>.</p>
         <label className="field">
@@ -352,7 +373,7 @@ function QuantityImport({ data, access, model }: { data: DoneWhenData; access: I
       placeholder={"name,value,unit,description\nhours,5 to 10,h,\nrate,40,$/h,\ntotal,=hours * rate,$,"}
       parse={parse}
       onImport={async (quantities) => {
-        await data.saveModelVersion(access, { quantities: mergeQuantities(existing ?? [], quantities), note: `Imported ${quantities.length} quantities` });
+        await data.saveModelVersion(access, { quantities: mergeQuantities(existing ?? [], quantities), note: `Imported ${quantities.length} quantities`, expectedVersion: model.latestVersion });
         return { landed: quantities.length, refused: 0, failure: null };
       }}
     />

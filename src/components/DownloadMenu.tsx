@@ -45,8 +45,7 @@ export function DownloadMenu({ name, build, note = null, runSummaryCsv }: Downlo
         const workbook = await build();
         blob = format === "xlsx" ? await writeXlsx(workbook) : new Blob([workbookCsv(workbook)], { type: "text/csv;charset=utf-8" });
       }
-      saveFile(blob, file);
-      setStatus({ text: `Downloaded ${file}.`, failed: false });
+      setStatus({ text: await saveFile(blob, file), failed: false });
       if (menu.current) menu.current.open = false;
     } catch (error) {
       setStatus({ text: `Could not make the file. ${explainError(error)}`, failed: true });

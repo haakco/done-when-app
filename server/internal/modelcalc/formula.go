@@ -600,6 +600,8 @@ func scanIdent(src string, start int) (token, int, error) {
 	return token{kind: tokIdent, text: text}, i, nil
 }
 
-func isDigit(ch byte) bool      { return ch >= '0' && ch <= '9' }
-func isIdentStart(ch byte) bool { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' }
-func isIdentPart(ch byte) bool  { return isIdentStart(ch) || isDigit(ch) }
+func isDigit(ch byte) bool { return ch >= '0' && ch <= '9' }
+func isIdentStart(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+}
+func isIdentPart(ch byte) bool { return isIdentStart(ch) || isDigit(ch) }

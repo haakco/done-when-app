@@ -110,13 +110,13 @@ func Load() (Config, error) {
 // LoadFrom parses and validates server configuration using the provided lookup function.
 func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	cfg := Config{
-		Port:                 getString(lookup, "PORT", defaultPort),
-		DatabaseURL:          strings.TrimSpace(getString(lookup, "DATABASE_URL", "")),
-		DBMaxConnLifetime:    defaultDBMaxConnLifetime,
-		DBMaxConnIdleTime:    defaultDBMaxConnIdleTime,
-		AuthIssuer:           strings.TrimRight(firstNonEmpty(lookup, "CUSTD_ISSUER", "CUSTD_AUTH_ISSUER"), "/"),
-		AuthEnvironmentID:    firstNonEmpty(lookup, "CUSTD_ENVIRONMENT_ID", "CUSTD_AUTH_ENVIRONMENT_ID"),
-		AuthJWKSURL:          strings.TrimSpace(getString(lookup, "CUSTD_AUTH_JWKS_URL", "")),
+		Port:                    getString(lookup, "PORT", defaultPort),
+		DatabaseURL:             strings.TrimSpace(getString(lookup, "DATABASE_URL", "")),
+		DBMaxConnLifetime:       defaultDBMaxConnLifetime,
+		DBMaxConnIdleTime:       defaultDBMaxConnIdleTime,
+		AuthIssuer:              strings.TrimRight(firstNonEmpty(lookup, "CUSTD_ISSUER", "CUSTD_AUTH_ISSUER"), "/"),
+		AuthEnvironmentID:       firstNonEmpty(lookup, "CUSTD_ENVIRONMENT_ID", "CUSTD_AUTH_ENVIRONMENT_ID"),
+		AuthJWKSURL:             strings.TrimSpace(getString(lookup, "CUSTD_AUTH_JWKS_URL", "")),
 		RealtimeAPIURL:          strings.TrimRight(firstNonEmpty(lookup, "CUSTD_API_URL", "CUSTD_REALTIME_API_URL"), "/"),
 		RealtimeEnvironmentID:   firstNonEmpty(lookup, "CUSTD_ENVIRONMENT_ID", "CUSTD_REALTIME_ENVIRONMENT_ID"),
 		RealtimeAppSlug:         firstNonEmpty(lookup, "CUSTD_APP_SLUG", "CUSTD_REALTIME_APP_SLUG"),

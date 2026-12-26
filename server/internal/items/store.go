@@ -12,10 +12,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const tokenRandomBytes = 32
+const (
+	tokenRandomBytes = 32
+	deadlockDetected = "40P01" // PostgreSQL error code
+)
 
 // Store provides PostgreSQL persistence for Done When items.
 type Store struct {
@@ -361,15 +365,31 @@ func (s *Store) DeleteLink(ctx context.Context, itemID int64, linkUUID string, n
 	if err := validateUUID(linkUUID, "linkUuid"); err != nil {
 		return err
 	}
-	tag, err := s.pool.Exec(ctx, `DELETE FROM dw_item_links WHERE item_id = $1 AND uuid = $2::uuid`, itemID, linkUUID)
-	if err != nil {
-		return fmt.Errorf("delete link: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return newProblem(404, CodeNotFound, "Not found", "Link not found for this item.")
-	}
-	_ = s.touchItem(ctx, itemID, now)
-	return nil
+	return s.inTx(ctx, func(tx pgx.Tx) error {
+		if err := lockItemTx(ctx, tx, itemID); err != nil {
+			return err
+		}
+		var lastWayIn bool
+		if err := tx.QueryRow(ctx, `
+			SELECT i.owner_principal_id IS NULL
+			   AND EXISTS (SELECT 1 FROM dw_item_links WHERE item_id = $1 AND uuid = $2::uuid AND link_role = $3)
+			   AND NOT EXISTS (SELECT 1 FROM dw_item_links WHERE item_id = $1 AND uuid <> $2::uuid AND link_role = $3)
+			FROM dw_items i WHERE i.id = $1
+		`, itemID, linkUUID, RoleOwner).Scan(&lastWayIn); err != nil {
+			return fmt.Errorf("check last owner link: %w", err)
+		}
+		if lastWayIn {
+			return newProblem(409, CodeConflict, "Last owner link", "Nobody could edit this item without its last owner link. Rotate the link, or claim or delete the item.")
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM dw_item_links WHERE item_id = $1 AND uuid = $2::uuid`, itemID, linkUUID)
+		if err != nil {
+			return fmt.Errorf("delete link: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return newProblem(404, CodeNotFound, "Not found", "Link not found for this item.")
+		}
+		return touchItemTx(ctx, tx, itemID, now)
+	})
 }
 
 // ClaimItem assigns an unowned item to principalID; repeat by same principal succeeds.
@@ -446,17 +466,23 @@ func (s *Store) ListOwnedItems(ctx context.Context, principalID string, now time
 	return out, rows.Err()
 }
 
-// UpdateItemSettings updates top-level name and/or idleExpirySeconds and optional project settings.
-func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind string, req UpdateSettingsRequest, now time.Time) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin update settings: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if err := lockItemTx(ctx, tx, itemID); err != nil {
+// UpdateItemSettings updates top-level name and/or idleExpirySeconds and optional project settings,
+// and returns how many alert deliveries the change recorded.
+func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind string, req UpdateSettingsRequest, now time.Time) (int, error) {
+	var recorded int
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		if err := lockItemTx(ctx, tx, itemID); err != nil {
+			return err
+		}
+		var err error
+		recorded, err = updateItemSettingsTx(ctx, tx, itemID, kind, req, now)
 		return err
-	}
+	})
+	return recorded, err
+}
+
+func updateItemSettingsTx(ctx context.Context, tx pgx.Tx, itemID int64, kind string, req UpdateSettingsRequest, now time.Time) (int, error) {
+	recorded := 0
 	if req.IdleExpirySeconds != nil {
 		var maxStaleDays int
 		if err := tx.QueryRow(ctx, `
@@ -464,17 +490,17 @@ func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind strin
 			FROM dw_item_alert_rules
 			WHERE item_id = $1 AND rule_type = $2
 		`, itemID, AlertRuleEstimateStale).Scan(&maxStaleDays); err != nil {
-			return fmt.Errorf("check stale alert window: %w", err)
+			return 0, fmt.Errorf("check stale alert window: %w", err)
 		}
 		if maxStaleDays > 0 {
 			if *req.IdleExpirySeconds <= maxStaleDays*86400 {
-				return newProblem(400, CodeInvalid, "Invalid idleExpirySeconds",
+				return 0, newProblem(400, CodeInvalid, "Invalid idleExpirySeconds",
 					fmt.Sprintf("idleExpirySeconds cannot be shorter than the %d-day estimate_stale alert window.", maxStaleDays))
 			}
 		}
 	}
 	if req.Name != nil || req.IdleExpirySeconds != nil {
-		_, err = tx.Exec(ctx, `
+		_, err := tx.Exec(ctx, `
 			UPDATE dw_items
 			SET name = COALESCE($2, name),
 			    idle_expiry_seconds = COALESCE($3, idle_expiry_seconds),
@@ -484,26 +510,32 @@ func (s *Store) UpdateItemSettings(ctx context.Context, itemID int64, kind strin
 			WHERE id = $1
 		`, itemID, req.Name, req.IdleExpirySeconds, now)
 		if err != nil {
-			return fmt.Errorf("update dw_items settings: %w", err)
+			return 0, fmt.Errorf("update dw_items settings: %w", err)
 		}
 		if kind == KindPlan && req.Name != nil {
 			if _, err := tx.Exec(ctx, `UPDATE dw_plans SET name = $2, updated_at = $3 WHERE item_id = $1`, itemID, *req.Name, now); err != nil {
-				return fmt.Errorf("update dw_plans name: %w", err)
+				return 0, fmt.Errorf("update dw_plans name: %w", err)
+			}
+		}
+		if kind == KindUncertaintyModel && req.Name != nil {
+			if _, err := tx.Exec(ctx, `UPDATE dw_uncertainty_models SET name = $2, updated_at = $3 WHERE item_id = $1`, itemID, *req.Name, now); err != nil {
+				return 0, fmt.Errorf("update dw_uncertainty_models name: %w", err)
 			}
 		}
 	}
 	if req.Project != nil {
 		if kind != KindMeasurementProject {
-			return newProblem(400, CodeWrongKind, "Wrong item kind", "Project settings apply only to measurement projects.")
+			return 0, newProblem(400, CodeWrongKind, "Wrong item kind", "Project settings apply only to measurement projects.")
 		}
-		if err := updateMeasurementProjectTx(ctx, tx, itemID, req.Project, now); err != nil {
-			return err
+		var err error
+		if recorded, err = updateMeasurementProjectTx(ctx, tx, itemID, req.Project, now); err != nil {
+			return 0, err
 		}
 	}
 	if err := touchItemTx(ctx, tx, itemID, now); err != nil {
-		return err
+		return 0, err
 	}
-	return tx.Commit(ctx)
+	return recorded, nil
 }
 
 // AddCollectionEntry appends a link reference to a link_collection item.
@@ -605,16 +637,52 @@ func (s *Store) ListCollectionEntries(ctx context.Context, collectionItemID int6
 	return out, rows.Err()
 }
 
-// ItemThroughContainer returns a live item that a dashboard or plan includes, so its readers can open it.
-// containerItemID names one container; ownerPrincipalID instead means any container that account owns.
-// A plan part added without a link stays readable only while the plan's owner also owns the part.
-func (s *Store) ItemThroughContainer(ctx context.Context, containerItemID *int64, ownerPrincipalID *string, itemUUID string, now time.Time) (ItemRecord, error) {
+// CollectionContainsItem checks whether itemUUID is a live entry of collectionItemID.
+func (s *Store) CollectionContainsItem(ctx context.Context, collectionItemID int64, itemUUID string, now time.Time) (ItemRecord, error) {
 	if err := validateUUID(itemUUID, "item"); err != nil {
 		return ItemRecord{}, err
 	}
 	var rec ItemRecord
 	err := s.pool.QueryRow(ctx, `
 		SELECT i.id, i.uuid::text, i.kind, i.owner_principal_id, i.name, i.revision, i.idle_expiry_seconds, i.created_at, i.updated_at, i.expires_at
+		FROM dw_link_collection_entries e
+		JOIN dw_item_links l ON l.id = e.link_id
+		JOIN dw_items i ON i.id = l.item_id
+		WHERE e.collection_item_id = $1 AND i.uuid = $2::uuid AND i.expires_at > $3
+		LIMIT 1
+	`, collectionItemID, itemUUID, now).Scan(
+		&rec.ID, &rec.UUID, &rec.Kind, &rec.OwnerPrincipalID, &rec.Name,
+		&rec.Revision, &rec.IdleExpirySeconds, &rec.CreatedAt, &rec.UpdatedAt, &rec.ExpiresAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ItemRecord{}, newProblem(404, CodeNotFound, "Not found", "Item is not in this dashboard or has expired.")
+	}
+	if err != nil {
+		return ItemRecord{}, fmt.Errorf("check collection membership: %w", err)
+	}
+	return rec, nil
+}
+
+// ItemThroughContainer returns a live item that a dashboard or plan includes, so its readers can open it.
+// containerItemID names one container; ownerPrincipalID instead means any container that account owns.
+// A plan part added through a link stops being readable once that link is revoked, even if the plan's owner owns it.
+// viaPlan is true when the item was reached only through a plan (not a dashboard).
+func (s *Store) ItemThroughContainer(ctx context.Context, containerItemID *int64, ownerPrincipalID *string, itemUUID string, now time.Time) (ItemRecord, bool, error) {
+	if err := validateUUID(itemUUID, "item"); err != nil {
+		return ItemRecord{}, false, err
+	}
+	var rec ItemRecord
+	var inDashboard bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT i.id, i.uuid::text, i.kind, i.owner_principal_id, i.name, i.revision, i.idle_expiry_seconds, i.created_at, i.updated_at, i.expires_at,
+		       EXISTS (
+		           SELECT 1
+		           FROM dw_link_collection_entries e
+		           JOIN dw_item_links l ON l.id = e.link_id
+		           JOIN dw_items c ON c.id = e.collection_item_id
+		           WHERE l.item_id = i.id AND c.expires_at > $2
+		             AND (c.id = $3::bigint OR c.owner_principal_id = $4::text)
+		       ) AS in_dashboard
 		FROM dw_items i
 		WHERE i.uuid = $1::uuid AND i.expires_at > $2 AND (
 			EXISTS (
@@ -631,20 +699,21 @@ func (s *Store) ItemThroughContainer(ctx context.Context, containerItemID *int64
 				LEFT JOIN dw_item_links l ON l.id = p.part_link_id
 				WHERE p.part_item_uuid = i.uuid AND c.expires_at > $2
 					AND (c.id = $3::bigint OR c.owner_principal_id = $4::text)
-					AND (l.item_id = i.id OR NULLIF(i.owner_principal_id, '') = c.owner_principal_id)
+					AND (l.item_id = i.id OR (NOT p.via_link AND NULLIF(i.owner_principal_id, '') = c.owner_principal_id))
 			)
 		)
 	`, itemUUID, now, containerItemID, ownerPrincipalID).Scan(
 		&rec.ID, &rec.UUID, &rec.Kind, &rec.OwnerPrincipalID, &rec.Name,
 		&rec.Revision, &rec.IdleExpirySeconds, &rec.CreatedAt, &rec.UpdatedAt, &rec.ExpiresAt,
+		&inDashboard,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ItemRecord{}, newProblem(404, CodeNotFound, "Not found", "Item is not part of this dashboard or plan, or has expired.")
+		return ItemRecord{}, false, newProblem(404, CodeNotFound, "Not found", "Item is not part of this dashboard or plan, or has expired.")
 	}
 	if err != nil {
-		return ItemRecord{}, fmt.Errorf("find item through its container: %w", err)
+		return ItemRecord{}, false, fmt.Errorf("find item through its container: %w", err)
 	}
-	return rec, nil
+	return rec, !inDashboard, nil
 }
 
 // ExpireIdle deletes all items with expires_at <= now; ON DELETE CASCADE clears every child row.
@@ -716,6 +785,16 @@ func (s *Store) PruneOldRuns(ctx context.Context, now time.Time, maxKeepPerItem 
 	}
 	res.ModelRunsDeleted = tag.RowsAffected()
 	return res, nil
+}
+
+// inTx runs fn in a transaction and retries once when PostgreSQL picked it as a deadlock victim.
+func (s *Store) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
+	err := pgx.BeginFunc(ctx, s.pool, fn)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == deadlockDetected {
+		return pgx.BeginFunc(ctx, s.pool, fn)
+	}
+	return err
 }
 
 func (s *Store) touchItem(ctx context.Context, itemID int64, now time.Time) error {

@@ -55,6 +55,18 @@ export function ReadOnlyNotice() {
   );
 }
 
+/** Another device saved while this one has unsaved changes. */
+export function ChangedElsewhere({ what, onLoadLatest }: { what: string; onLoadLatest: () => void }) {
+  return (
+    <div className="notice notice--warn" role="status">
+      <p>This {what} changed elsewhere while you were editing. Your unsaved changes are still here.</p>
+      <button type="button" className="button" onClick={onLoadLatest}>
+        Load latest
+      </button>
+    </div>
+  );
+}
+
 export function WriteError({ error }: { error: unknown }) {
   if (!error) return null;
   return (

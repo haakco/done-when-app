@@ -156,6 +156,52 @@ describe("DoneWhenItemsClient", () => {
     unsubscribe();
   });
 
+  it("treats 204 as nothing yet for new counters without a forecast", async () => {
+    vi.useFakeTimers();
+    const { fetchMock, requests } = createMockFetch((req) => {
+      if (req.url === "/api/v1/app/forecast/latest") {
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    const client = new DoneWhenItemsClient({ baseUrl: "", fetch: fetchMock });
+    const watch = client.watchLatestForecast("share-tok", { intervalMs: 1_000 });
+    const unsubscribe = watch.subscribe(() => {});
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(watch.getState().status).toBe(LIVE_STATUSES.empty);
+    expect(requests).toHaveLength(1);
+    unsubscribe();
+  });
+
+  it("reads a part through the signed-in person's own plan", async () => {
+    const { fetchMock, requests } = createMockFetch(() => new Response("{}", { status: 200 }));
+    const client = new DoneWhenItemsClient({ baseUrl: "", fetch: fetchMock });
+    await client.readItem({ item: "plan" }, { item: "part" });
+    await client.readItem({ item: "plan" });
+    await client.readItem("plan-link", { item: "part" });
+    expect(requests.map(({ url }) => url)).toEqual([
+      "/api/v1/app/item?item=part&via=plan",
+      "/api/v1/app/item?item=plan",
+      "/api/v1/app/item?item=part",
+    ]);
+  });
+
+  it("sends no write unsigned when the account's token cannot be renewed, but still opens links", async () => {
+    const { fetchMock, requests } = createMockFetch(() => new Response("{}", { status: 200 }));
+    const client = new DoneWhenItemsClient({
+      baseUrl: "",
+      fetch: fetchMock,
+      userToken: () => Promise.reject(new AppItemError(null, "app_user_check_unavailable")),
+    });
+    await expect(client.deleteItem("own-tok")).rejects.toThrow("app_user_check_unavailable");
+    await expect(client.listMyItems()).rejects.toThrow("app_user_check_unavailable");
+    expect(requests).toHaveLength(0);
+    await client.readItem("share-tok");
+    expect(requests[0]?.headers).not.toHaveProperty("x-custd-user-token");
+  });
+
   it("stops reading an item once it is deleted", async () => {
     vi.useFakeTimers();
     let deleted = false;

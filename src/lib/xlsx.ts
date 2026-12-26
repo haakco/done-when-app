@@ -1,6 +1,7 @@
 // Excel files, written and read in the browser. The libraries load only when someone downloads
 // or imports an .xlsx, so the main bundle does not carry them.
 
+import { getDesktopBridge } from "../components/desktop/desktop-bridge";
 import type { Sheet as XlsxSheet, CellObject } from "write-excel-file/browser";
 import type { ColumnKind, Sheet, SheetCell, Workbook } from "./exports";
 import { sheetTable, type CellValue, type Table } from "./table";
@@ -59,8 +60,16 @@ export function isXlsxFile(file: File): boolean {
   return /\.xlsx$/i.test(file.name) || file.type === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 }
 
-/** Hands the browser a file to save. */
-export function saveFile(blob: Blob, fileName: string): void {
+/**
+ * Gives the person a file and returns the sentence that says where it went. The desktop window has
+ * no downloads of its own, so there the app writes the file itself.
+ */
+export async function saveFile(blob: Blob, fileName: string): Promise<string> {
+  const desktop = getDesktopBridge();
+  if (desktop) {
+    const path = await desktop.saveExport(fileName, new Uint8Array(await blob.arrayBuffer()));
+    return `Saved to ${path}.`;
+  }
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
@@ -70,4 +79,5 @@ export function saveFile(blob: Blob, fileName: string): void {
   link.remove();
   // Revoke after the click is handled, or some browsers cancel the download.
   setTimeout(() => { URL.revokeObjectURL(url); }, 0);
+  return `Downloaded ${fileName}.`;
 }

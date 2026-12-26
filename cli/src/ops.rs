@@ -11,14 +11,14 @@ use custd_sdk::{
     ProjectEstimateCreate,
 };
 use done_when_client::{
-    APP_ITEM_KIND_PLAN, AppItemRead, AppPlanForecast, ClientError, DoneWhenItemLink,
-    DoneWhenItemsClient, UnsentWork,
+    APP_ITEM_KIND_PLAN, AppItemRead, AppPlanForecast, ClientError, CounterCreate,
+    CounterProjectCreate, DoneWhenItemLink, DoneWhenItemsClient, UnsentWork,
 };
 use serde::Serialize;
 
 use crate::context::Context;
 use crate::error::{CliError, CliResult};
-use crate::links::{Access, ItemKind, card_url, item_url, parse_link};
+use crate::links::{Access, ItemKind, card_url, is_on_host, item_url, parse_link};
 use crate::store::StoredItem;
 use crate::time::{now_rfc3339, now_seconds, parse_rfc3339};
 
@@ -70,7 +70,8 @@ impl Resolved {
 /// pasted link or token.
 pub fn resolve(ctx: &Context, reference: &str) -> CliResult<Resolved> {
     let store = ctx.load_store()?;
-    if let Some(stored) = store.find(&ctx.host, reference) {
+    let saved = store.find(&ctx.host, reference);
+    if let Some(stored) = only_match(reference, &saved, |item| &item.item_uuid)? {
         let token = stored
             .owner_token
             .clone()
@@ -82,11 +83,12 @@ pub fn resolve(ctx: &Context, reference: &str) -> CliResult<Resolved> {
     }
     if !reference.contains("://") && ctx.signed_in()? {
         let mine = ctx.items_client()?.list_my_items()?;
-        let found = mine
-            .items
-            .iter()
-            .find(|summary| summary.item.item_uuid == reference || summary.name == reference);
-        if let Some(summary) = found {
+        let by_uuid = mine.items.iter().find(|s| s.item.item_uuid == reference);
+        let found = match by_uuid {
+            Some(summary) => vec![summary],
+            None => mine.items.iter().filter(|s| s.name == reference).collect(),
+        };
+        if let Some(summary) = only_match(reference, &found, |s| &s.item.item_uuid)? {
             return Ok(Resolved {
                 reach: Reach::Owned(summary.item.item_uuid.clone()),
                 stored: None,
@@ -94,10 +96,39 @@ pub fn resolve(ctx: &Context, reference: &str) -> CliResult<Resolved> {
         }
     }
     let link = parse_link(reference).ok_or(CliError::UnknownItem)?;
+    require_host(ctx, reference)?;
     Ok(Resolved {
         stored: store.find_by_token(&ctx.host, &link.token).cloned(),
         reach: Reach::Link(link.token),
     })
+}
+
+/// The single match, if any. A name that several items share never picks one of them.
+fn only_match<'a, T>(
+    name: &str,
+    found: &[&'a T],
+    uuid: impl Fn(&T) -> &str,
+) -> CliResult<Option<&'a T>> {
+    if found.len() > 1 {
+        let ids: Vec<&str> = found.iter().map(|item| uuid(item)).collect();
+        return Err(CliError::Usage(format!(
+            "{} items are named {name:?}; use one of these IDs instead: {}",
+            found.len(),
+            ids.join(", ")
+        )));
+    }
+    Ok(found.first().copied())
+}
+
+/// Refuses a link of another Done When host, so its token is never sent to this one.
+pub fn require_host(ctx: &Context, link: &str) -> CliResult<()> {
+    if is_on_host(link, &ctx.host) {
+        return Ok(());
+    }
+    Err(CliError::Usage(format!(
+        "that link is not on {}; pass its own address with --host",
+        ctx.host
+    )))
 }
 
 /// Reads an item with any link, or as its signed-in owner.
@@ -272,6 +303,20 @@ pub struct CreatedReport {
     /// The owner link is saved locally under this name; print it with `share --owner`.
     pub owner_link_saved: bool,
     pub start_measurement_added: bool,
+    /// Why the counter, which exists, lacks its first measurement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_error: Option<String>,
+}
+
+impl CreatedReport {
+    pub fn check_outcome(&self) -> CliResult<()> {
+        match &self.start_error {
+            None => Ok(()),
+            Some(error) => Err(CliError::Usage(format!(
+                "the counter was created, but its start value was not recorded as a measurement: {error}; add it with `done-when add`, do not create the counter again"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -478,12 +523,19 @@ pub fn create_counter(ctx: &Context, draft: &CounterDraft) -> CliResult<CreatedR
     if !draft.target.is_finite() {
         return Err(CliError::Usage("target must be a number".to_owned()));
     }
-    let request = AppItemCreate {
+    let start = draft
+        .start
+        .map(|value| (started_at.unwrap_or_else(now_rfc3339), value));
+    let request = CounterCreate {
         kind: APP_ITEM_KIND_MEASUREMENT_PROJECT.to_owned(),
-        measurement_project: Some(counter_project(draft, deadline)),
-        ..AppItemCreate::default()
+        measurement_project: CounterProjectCreate {
+            project: counter_project(draft, deadline),
+            start_value: draft.start,
+            started_at: start.as_ref().map(|(at, _)| at.clone()),
+        },
     };
-    let created = ctx.items_client()?.create_item(&request)?;
+    require_writable_store(ctx)?;
+    let created = ctx.items_client()?.create_counter(&request)?;
     let item_uuid = created.item.item.item_uuid.clone();
     save_item(
         ctx,
@@ -505,15 +557,18 @@ pub fn create_counter(ctx: &Context, draft: &CounterDraft) -> CliResult<CreatedR
         )),
         owner_link_saved: true,
         start_measurement_added: false,
+        start_error: None,
     };
-    if let Some(start) = draft.start {
-        let at = started_at.unwrap_or_else(now_rfc3339);
+    if let Some(start) = start {
         let owner = Resolved {
             reach: Reach::Link(created.owner_token.clone()),
             stored: None,
         };
-        add_rows(ctx, &owner, &created.item, &[(at, start)], None)?.check_outcome()?;
-        report.start_measurement_added = true;
+        report.start_error = add_rows(ctx, &owner, &created.item, &[start], None)
+            .and_then(|added| added.check_outcome())
+            .err()
+            .map(|error| error.to_string());
+        report.start_measurement_added = report.start_error.is_none();
     }
     Ok(report)
 }
@@ -541,6 +596,11 @@ fn counter_project(draft: &CounterDraft, deadline: Option<String>) -> AppMeasure
     }
 }
 
+/// Fails before an item is created whose only owner link could then not be saved.
+fn require_writable_store(ctx: &Context) -> CliResult<()> {
+    ctx.update_store(|_| ())
+}
+
 fn save_item(
     ctx: &Context,
     item_uuid: &str,
@@ -549,8 +609,7 @@ fn save_item(
     owner_token: Option<&str>,
     share_token: Option<&str>,
 ) -> CliResult<()> {
-    let mut store = ctx.load_store()?;
-    store.upsert(StoredItem {
+    let item = StoredItem {
         host: ctx.host.clone(),
         item_uuid: item_uuid.to_owned(),
         kind,
@@ -558,8 +617,8 @@ fn save_item(
         owner_token: owner_token.map(str::to_owned),
         share_token: share_token.map(str::to_owned),
         saved_at: now_rfc3339(),
-    });
-    ctx.save_store(&store)
+    };
+    ctx.update_store(|store| store.upsert(item))
 }
 
 /// Adds measurements as `(RFC 3339 time, value)` rows, then runs the forecast.
@@ -673,30 +732,70 @@ pub fn parse_csv(text: &str) -> CliResult<Vec<(String, f64)>> {
         if line.trim().is_empty() {
             continue;
         }
-        let cells: Vec<&str> = line
-            .split(',')
-            .map(|c| c.trim().trim_matches('"'))
-            .collect();
+        let cells = split_csv_line(line);
         let parsed = match cells.as_slice() {
-            [at, value] => {
-                parse_rfc3339(at).zip(value.parse::<f64>().ok().filter(|v| v.is_finite()))
+            [at, value, rest @ ..] if rest.iter().all(String::is_empty) => {
+                parse_rfc3339(at).zip(parse_csv_number(value))
             }
             _ => None,
         };
         match parsed {
             Some((at, value)) => rows.push((crate::time::format_rfc3339(at), value)),
-            None if index == first_line(text) && cells.as_slice() == ["timestamp", "value"] => {
+            None if index == first_line(text) && is_csv_header(&cells) => {
                 continue;
             }
             None => {
                 return Err(CliError::Usage(format!(
-                    "CSV line {}: expected an ISO timestamp and a number",
+                    "CSV line {}: expected an ISO timestamp and a number; quote a number that contains a comma",
                     index + 1
                 )));
             }
         }
     }
     Ok(rows)
+}
+
+/// The trimmed cells of one CSV line. A comma inside double quotes belongs to its cell.
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut quoted = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            ',' if !quoted => cells.push(std::mem::take(&mut cell)),
+            _ => cell.push(ch),
+        }
+    }
+    cells.push(cell);
+    cells.iter().map(|cell| cell.trim().to_owned()).collect()
+}
+
+/// A number, plain or with commas between groups of three digits (`1,200.5`), as the server reads it.
+fn parse_csv_number(text: &str) -> Option<f64> {
+    let whole = text
+        .trim_start_matches(['+', '-'])
+        .split('.')
+        .next()
+        .unwrap_or("");
+    let mut groups = whole.split(',');
+    let first_fits = groups
+        .next()
+        .is_some_and(|group| (1..=3).contains(&group.len()));
+    let plain = if first_fits && groups.all(|group| group.len() == 3) {
+        text.replacen(',', "", whole.matches(',').count())
+    } else {
+        text.to_owned()
+    };
+    plain.parse().ok().filter(|value: &f64| value.is_finite())
+}
+
+/// A first row whose two columns are both words, for example `date,count`.
+fn is_csv_header(cells: &[String]) -> bool {
+    let is_word = |cell: &String| {
+        cell.contains(|c: char| c.is_ascii_alphabetic()) && parse_rfc3339(cell).is_none()
+    };
+    matches!(cells, [at, value, ..] if is_word(at) && is_word(value))
 }
 
 fn first_line(text: &str) -> usize {
@@ -1024,6 +1123,7 @@ pub fn create_dashboard(ctx: &Context, name: &str) -> CliResult<CreatedReport> {
         kind: APP_ITEM_KIND_LINK_COLLECTION.to_owned(),
         ..AppItemCreate::default()
     };
+    require_writable_store(ctx)?;
     let created = ctx.items_client()?.create_item(&request)?;
     let item_uuid = created.item.item.item_uuid.clone();
     save_item(
@@ -1046,6 +1146,7 @@ pub fn create_dashboard(ctx: &Context, name: &str) -> CliResult<CreatedReport> {
         )),
         owner_link_saved: true,
         start_measurement_added: false,
+        start_error: None,
     })
 }
 
@@ -1147,10 +1248,7 @@ pub fn delete_item(
     }
     let client = ctx.items_client()?;
     resolved.link(&client).delete()?;
-    let mut store = ctx.load_store()?;
-    if store.remove(&ctx.host, &report.item_uuid) {
-        ctx.save_store(&store)?;
-    }
+    ctx.update_store(|store| store.remove(&ctx.host, &report.item_uuid))?;
     Ok(DeleteReport {
         item_uuid: report.item_uuid,
         kind,

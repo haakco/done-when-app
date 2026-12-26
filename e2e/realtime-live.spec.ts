@@ -825,6 +825,9 @@ test.describe("Meeting HUD real WebSocket push & polling fallback (two browsers)
       );
       await ownerPage.locator("textarea.hud-notes-textarea").fill(noteText);
       await noteSaved;
+      await expect(viewerPage.locator("textarea.hud-notes-textarea")).toHaveValue(noteText, {
+        timeout: 10_000,
+      });
 
       const eventSaved = ownerPage.waitForResponse(
         (res) => res.request().method() === "POST" && res.url().endsWith("/events") && res.status() === 200,

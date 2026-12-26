@@ -25,7 +25,7 @@ import { MeetingShareHudPage } from "../../pages/MeetingShareHudPage";
 import { MeetingSummaryPage } from "../../pages/MeetingSummaryPage";
 import { DeleteItemSection } from "../OwnerSettings";
 import { MeetingTypePage } from "../../pages/MeetingTypePage";
-import { GuardedPlanView } from "../../pages/ItemPage";
+import { PlanView } from "../../pages/PlanView";
 import { HudView } from "./HudView";
 import { MeetingOutboxSync } from "./MeetingOutboxSync";
 import type { DoneWhenData } from "../../data";
@@ -437,27 +437,27 @@ describe("F90 & F92 Desktop bridge normalization & wiring", () => {
         }),
       ),
       describeAction: vi.fn(() =>
-      Promise.resolve({ decision: "willAsk" as const, displayCommand: "/usr/bin/git pull" }),
-    ),
-    getActionsInventory: vi.fn(() =>
-      Promise.resolve({
-        groups: [],
-        rules: [],
-        allowEverything: false,
-        totalActions: 0,
-        willAskCount: 0,
-        blockedCount: 0,
-        allowedCount: 0,
-      }),
-    ),
-    approveAction: vi.fn(() => Promise.resolve()),
-    blockAction: vi.fn(() => Promise.resolve()),
-    deleteActionRule: vi.fn(() => Promise.resolve()),
-    setAllowEverything: vi.fn(() => Promise.resolve()),
-    runAction: vi.fn(() =>
+        Promise.resolve({ decision: "willAsk" as const, displayCommand: "/usr/bin/git pull" }),
+      ),
+      getActionsInventory: vi.fn(() =>
+        Promise.resolve({
+          groups: [],
+          rules: [],
+          allowEverything: false,
+          totalActions: 0,
+          willAskCount: 0,
+          blockedCount: 0,
+          allowedCount: 0,
+        }),
+      ),
+      approveAction: vi.fn(() => Promise.resolve()),
+      blockAction: vi.fn(() => Promise.resolve()),
+      deleteActionRule: vi.fn(() => Promise.resolve()),
+      setAllowEverything: vi.fn(() => Promise.resolve()),
+      runAction: vi.fn(() =>
         Promise.resolve({ exitCode: 0, stdout: "", stderr: "", success: true }),
       ),
-      saveSummaryMarkdown: vi.fn(() => Promise.resolve()),
+      saveSummaryMarkdown: vi.fn((path: string) => Promise.resolve(path)),
       revealInFileManager: vi.fn(() => Promise.resolve()),
       getLocalLibrary,
       syncLocalNow,
@@ -484,7 +484,7 @@ describe("F90 & F92 Desktop bridge normalization & wiring", () => {
     expect(screen.getByText(/2 pending local/i)).toBeTruthy();
 
     // Sync now
-    fireEvent.click(screen.getByRole("button", { name: "Sync now" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Sync now" }));
     await waitFor(() => {
       expect(syncLocalNow).toHaveBeenCalledTimes(1);
       expect(screen.getByText(/Synced 2 changes/i)).toBeTruthy();
@@ -594,7 +594,7 @@ describe("F96, F98, F99, F100, F101 page-level guarantees", () => {
     );
   });
 
-  it("F101: GuardedPlanView keeps the very first input into Part name without clearing it", () => {
+  it("F101: PlanView keeps the very first input into Part name without clearing it", () => {
     const planRead: AppItemRead = {
       item: {
         itemUuid: "plan-f101",
@@ -630,7 +630,7 @@ describe("F96, F98, F99, F100, F101 page-level guarantees", () => {
       <CustdHostedAppProvider>
         <QueryClientProvider client={queryClient}>
           <MemoryRouter>
-            <GuardedPlanView
+            <PlanView
               data={data}
               access="own-tok"
               read={planRead}
@@ -856,7 +856,7 @@ describe("F96, F98, F99, F100, F101 page-level guarantees", () => {
     expect(screen.getByRole("link", { name: "Open meeting" })).toBeTruthy();
 
     failSync = false;
-    fireEvent.click(screen.getByRole("button", { name: "Sync now" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Sync now" }));
     await waitFor(() => {
       expect(screen.queryByText(/Unsent changes/i)).toBeNull();
     });
@@ -1088,5 +1088,44 @@ describe("F96, F98, F99, F100, F101 page-level guarantees", () => {
     await waitFor(() => {
       expect(screen.getByRole("heading", { level: 1, name: /Finished/ })).toBeTruthy();
     });
+  });
+
+  it("the summary uses the roll call that was taken, not the meeting type's names", async () => {
+    const snapshot = makeSnapshot({
+      run: {
+        ...makeSnapshot().run,
+        resolvedTemplateYaml: `title: Standup
+durationMinutes: 10
+participants: [Alex, Blair]
+sections:
+  - title: Updates
+    slug: updates
+    weight: 1
+    todos:
+      - kind: participants
+        order: sequential
+`,
+        completedAt: "2026-12-26T09:10:00.000Z",
+      },
+      rollCall: {
+        runId: "run-s15",
+        data: { original: ["Alex", "Blair"], present: ["Alex", "Gina"], additional: ["Gina"] },
+        revision: 1,
+        updatedAt: STARTED_AT,
+      },
+    });
+    const client = new MeetingHudApiClient({ bearerToken: "t", fetchImpl: () => Promise.resolve(jsonResp(snapshot)) });
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={["/meet/summary/run-s15"]}>
+          <Routes>
+            <Route path="/meet/summary/:runId" element={<MeetingSummaryPage client={client} desktopBridge={null} />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const table = await screen.findByRole("table");
+    expect(table.textContent).toContain("Gina");
+    expect(table.textContent).not.toContain("Blair");
   });
 });

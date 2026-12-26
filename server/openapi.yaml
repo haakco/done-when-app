@@ -299,6 +299,8 @@ paths:
                 $ref: "#/components/schemas/AppendEventsResponse"
         "409":
           $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/LimitReached"
   /api/v1/meeting-runs/{id}/notes/{noteId}:
     put:
       summary: Save a note that was edited from the stored revision
@@ -338,6 +340,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NoteConflictResponse"
+        "422":
+          $ref: "#/components/responses/LimitReached"
   /api/v1/meeting-runs/{id}/roll-call:
     put:
       summary: Save a roll call that was edited from the stored revision
@@ -575,6 +579,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/IfNoneMatch"
       responses:
         "200":
@@ -688,6 +693,7 @@ paths:
   /api/v1/app/item/links/{linkUuid}:
     delete:
       summary: Revoke a link on an item
+      description: The last owner link of an item without an owner account cannot be revoked and returns 409.
       tags: [App Links]
       security:
         - bearerAuth: []
@@ -704,6 +710,8 @@ paths:
           $ref: "#/components/responses/AppProblemForbidden"
         "404":
           $ref: "#/components/responses/AppProblemNotFound"
+        "409":
+          $ref: "#/components/responses/AppProblemConflict"
   /api/v1/app/item/entries:
     post:
       summary: Add a shared item to a link collection (dashboard)
@@ -752,12 +760,17 @@ paths:
   /api/v1/app/item/measurements:
     get:
       summary: List paginated measurements for a counter item
+      description: >-
+        Oldest first. Pass `nextCursor` as `after` until it is absent to reach every row; deleting rows between pages
+        is safe. Without `run` the pages cover the current run and rows without a run. Read earlier runs one at a time
+        with `run`, using the ids from `/api/v1/app/item/runs`.
       tags: [App Measurements]
       security:
         - bearerAuth: []
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/MeasurementRunFilter"
         - $ref: "#/components/parameters/AfterCursor"
         - $ref: "#/components/parameters/LimitQuery"
@@ -806,6 +819,8 @@ paths:
   /api/v1/app/item/measurements/{observationUuid}:
     delete:
       summary: Delete a single measurement observation from a counter item
+      description: >-
+        Reopens a completed counter whose remaining readings no longer reach the target.
       tags: [App Measurements]
       security:
         - bearerAuth: []
@@ -860,6 +875,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/AfterCursor"
         - $ref: "#/components/parameters/LimitQuery"
       responses:
@@ -922,6 +938,12 @@ paths:
           $ref: "#/components/responses/AppProblemBadRequest"
         "403":
           $ref: "#/components/responses/AppProblemForbidden"
+        "422":
+          description: The item already keeps the maximum of 1000 estimates
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppProblemResponse"
   /api/v1/app/item/complete:
     post:
       summary: Mark a measurement project or counter completed at a timestamp
@@ -1019,6 +1041,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/IfNoneMatch"
       responses:
         "200":
@@ -1046,6 +1069,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/AppRunUUID"
         - $ref: "#/components/parameters/IfNoneMatch"
       responses:
@@ -1072,6 +1096,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/IfNoneMatch"
       responses:
         "200":
@@ -1114,6 +1139,8 @@ paths:
           $ref: "#/components/responses/AppProblemBadRequest"
         "403":
           $ref: "#/components/responses/AppProblemForbidden"
+        "404":
+          $ref: "#/components/responses/AppProblemNotFound"
         "409":
           $ref: "#/components/responses/AppProblemConflict"
   /api/v1/app/item/plan/forecast:
@@ -1125,6 +1152,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
       responses:
         "200":
           description: Plan forecast result
@@ -1160,6 +1188,8 @@ paths:
           $ref: "#/components/responses/AppProblemBadRequest"
         "403":
           $ref: "#/components/responses/AppProblemForbidden"
+        "409":
+          $ref: "#/components/responses/AppProblemConflict"
   /api/v1/app/item/model/copy:
     post:
       summary: Copy a readable uncertainty model (at latest or specified version) into a new owned item
@@ -1169,6 +1199,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
       requestBody:
         required: false
         content:
@@ -1187,6 +1218,10 @@ paths:
   /api/v1/app/models/runs:
     post:
       summary: Execute and persist a Monte Carlo run for an uncertainty model (optionally with sensitivity and VOI decision analysis)
+      description: >-
+        A bound input is read through its own link, or because the signed-in owner of the model bound an item they own.
+        Returns 403 `app_link_refused` naming the input once that link is revoked. A caller who owns the bound item
+        can always read it.
       tags: [App Models]
       security:
         - bearerAuth: []
@@ -1219,6 +1254,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/IfNoneMatch"
       responses:
         "200":
@@ -1246,6 +1282,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
         - $ref: "#/components/parameters/AppRunUUID"
         - $ref: "#/components/parameters/IfNoneMatch"
       responses:
@@ -1272,6 +1309,7 @@ paths:
         - userTokenAuth: []
       parameters:
         - $ref: "#/components/parameters/AppItemUUIDQuery"
+        - $ref: "#/components/parameters/AppViaQuery"
       requestBody:
         required: true
         content:
@@ -1517,7 +1555,23 @@ components:
       in: query
       name: item
       required: false
-      description: Item UUID when addressing a claimed item via signed-in account token instead of a link token
+      description: >-
+        Item UUID. Without a link token it names the signed-in account's own item, or with `via` an item inside one. With a dashboard link it opens an
+        item in that dashboard, and with a plan link a current part of that plan, always as a read-only share view.
+        A part is refused with 403 once its own link is revoked, and with 404 once it leaves the plan or expires.
+      schema:
+        type: string
+        format: uuid
+    AppViaQuery:
+      in: query
+      name: via
+      required: false
+      description: >-
+        Item UUID of a dashboard or plan that the signed-in account owns. `item` must then be a current member or part
+        of it, and opens exactly as it does through that container's link: a read-only share view without tokens.
+        Returns 403 `app_link_refused` when the account does not own the container or the part's link was revoked, 404
+        when the item is not in the container, and 403 `app_link_read_only` for writes. Ignored with a link token,
+        which already names its container.
       schema:
         type: string
         format: uuid
@@ -1592,7 +1646,9 @@ components:
         default: 200
   responses:
     AppProblemBadRequest:
-      description: Invalid request input
+      description: >-
+        Invalid request input. Text with a NUL character is refused, and so are names over 1024 bytes, codes and
+        idempotency keys over 256 bytes, and descriptions, notes, and definitions of done over 64 KiB.
       content:
         application/json:
           schema:
@@ -1641,6 +1697,14 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
     NotFound:
       description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    LimitReached:
+      description: >-
+        `limit_reached`: the run already keeps the maximum of 10000 events or 1000 notes. Retries of stored events
+        and edits of stored notes still succeed.
       content:
         application/json:
           schema:
@@ -2559,7 +2623,11 @@ components:
               prerequisites:
                 type: array
                 items: { type: string, format: uuid }
-              linkToken: { type: string }
+              linkToken:
+                type: string
+                description: >-
+                  Needed only for a part that is new to the plan and that the signed-in caller does not own.
+                  Omit it for a part already in the plan, whose stored access is checked again and kept.
     AppModelVersionCreateRequest:
       type: object
       required: [quantities]
@@ -2567,7 +2635,18 @@ components:
         quantities: {}
         counterLinks:
           type: array
+          maxItems: 100
           items: { type: string }
+          description: >-
+            Link tokens for bound inputs. Send only new or replacement links: the links of the previous version are
+            kept for every source that is still bound. An explicitly empty list removes all of them. Removing the
+            input that reads a source removes its link too.
+        expectedVersion:
+          type: integer
+          minimum: 0
+          description: >-
+            Latest version the editor saw, 0 for none. If another version was saved since, the answer is 409 with
+            code `conflict`. Omit it to save without this check.
         note: { type: string }
     AppModelCopyRequest:
       type: object

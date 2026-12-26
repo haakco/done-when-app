@@ -441,6 +441,7 @@ fn a_sync_keeps_types_and_recent_runs_for_offline_use() {
     let req = done_when_client::SaveMeetingTypeRequest {
         title: "Weekly".into(),
         yaml_content: YAML.into(),
+        expected_version: None,
     };
     api.save_meeting_type("weekly", &req).expect("type");
     api.create_run(&new_run("run-1")).expect("run");

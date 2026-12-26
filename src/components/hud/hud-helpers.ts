@@ -7,11 +7,13 @@ import type { CustdChannelStatus } from "@haakco/custd-react";
 import {
   checkableItems,
   formatDuration,
+  getLastActivated,
   type MachineAction,
   type MeetingItem,
   type MeetingSection,
   type MeetingTemplate,
   type PaceStatus,
+  type TimingEvent,
 } from "../../lib/meeting-hud-core";
 import type { RunRatingDto } from "../../data/meeting-hud-api";
 
@@ -23,6 +25,7 @@ export type SyncStatusKind =
   | "saving"
   | "pending"
   | "finish-pending"
+  | "delete-pending"
   | "finished"
   | "offline"
   | "polling"
@@ -92,6 +95,21 @@ export function getFirstCheckablePath(
     if (first) return first.path;
   }
   return null;
+}
+
+/** The item the presenter is on, as last recorded for the run. */
+export function getPresenterPath(
+  activePath: string | undefined,
+  events: readonly TimingEvent[],
+): string | null {
+  return activePath?.trim() || getLastActivated(events);
+}
+
+/** What an agenda path is called on screen, or null when the agenda has no such row. */
+export function getPathLabel(template: MeetingTemplate, path: string | null): string | null {
+  const found = findSectionAndItem(template, path);
+  if (!found) return null;
+  return found.item.slug === "section" ? found.section.title : found.item.title;
 }
 
 export function findSectionAndItem(
@@ -238,6 +256,7 @@ export function computeSyncStatus(options: {
   readonly isShareView?: boolean;
   readonly isCompleted?: boolean;
   readonly finishPending?: boolean;
+  readonly deletePending?: boolean;
   readonly isOffline: boolean;
   readonly isStale?: boolean;
   readonly isSaving?: boolean;
@@ -257,6 +276,9 @@ export function computeSyncStatus(options: {
       return { kind: "live", label: "Live" };
     }
     return { kind: "polling", label: "Checking every few seconds" };
+  }
+  if (options.deletePending) {
+    return { kind: "delete-pending", label: "Delete waiting to send" };
   }
   if (options.finishPending) {
     return { kind: "finish-pending", label: "Finish waiting to send" };

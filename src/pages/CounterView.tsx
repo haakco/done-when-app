@@ -1,6 +1,7 @@
 import { ArrivalHistogram, ForecastChart } from "@haakco/custd-react";
+import type { AppItemMeasurement } from "@haakco/custd-sdk/browser";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useCallback, useId, useState } from "react";
+import { lazy, Suspense, useCallback, useId, useRef, useState } from "react";
 import { useLocation } from "react-router";
 import { AlertsPanel } from "../components/AlertsPanel";
 import { ConfirmPanel } from "../components/ConfirmPanel";
@@ -328,6 +329,8 @@ function MeasurementImport({ data, access, counter }: { data: DoneWhenData; acce
   );
 }
 
+const HISTORY_ROWS_SHOWN = 200;
+
 function MeasurementHistoryList({
   data,
   access,
@@ -340,7 +343,8 @@ function MeasurementHistoryList({
   refresh: () => void;
 }) {
   const queryClient = useQueryClient();
-  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [shown, setShown] = useState(HISTORY_ROWS_SHOWN);
+  const listRef = useRef<HTMLDivElement>(null);
   const listQuery = useQuery({
     queryKey: ["counter-measurements", counter.itemUuid, counter.measurements.length, counter.updatedAt],
     queryFn: () => data.listMeasurements(access),
@@ -354,19 +358,20 @@ function MeasurementHistoryList({
         Math.max(0, counter.measurements.length - 1),
       ),
     onSuccess: async () => {
-      setConfirmingId(null);
+      listRef.current?.focus();
       await queryClient.invalidateQueries({ queryKey: ["counter-measurements", counter.itemUuid] });
       refresh();
     },
   });
 
-  const rows = listQuery.data?.rows ?? [];
+  // Listed oldest first by the server; people look for the latest.
+  const rows = (listQuery.data ?? []).toReversed();
 
   return (
-    <div className="stack">
+    <div className="stack" ref={listRef} tabIndex={-1}>
       {listQuery.isPending ? <p role="status" className="small muted">Loading measurements…</p> : null}
       <WriteError error={listQuery.error ?? del.error} />
-      {rows.length === 0 && !listQuery.isPending ? (
+      {listQuery.isSuccess && rows.length === 0 ? (
         <p className="small muted">No measurements recorded yet.</p>
       ) : null}
       {rows.length > 0 ? (
@@ -380,67 +385,65 @@ function MeasurementHistoryList({
               </tr>
             </thead>
             <tbody>
-              {[...rows]
-                .sort((a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt))
-                .map((row) => (
-                  <tr key={row.observationUuid}>
-                    <td>{formatDate(row.observedAt)}</td>
-                    <td className="numeric">
-                      {row.value.toLocaleString("en")}
-                      {counter.unit ? ` ${counter.unit}` : ""}
-                    </td>
-                    <td>
-                      {confirmingId === row.observationUuid ? (
-                        <ConfirmPanel
-                          className="button-row"
-                          label={`Confirm delete measurement ${row.value}`}
-                          returnFocusId={`delete-${row.observationUuid}`}
-                          onCancel={() => {
-                            setConfirmingId(null);
-                          }}
-                        >
-                          <button
-                            type="button"
-                            className="button button--danger"
-                            disabled={del.isPending}
-                            onClick={() => {
-                              del.mutate(row.observationUuid);
-                            }}
-                          >
-                            {del.isPending ? "Deleting…" : "Confirm delete"}
-                          </button>
-                          <button
-                            type="button"
-                            className="button button--quiet"
-                            disabled={del.isPending}
-                            onClick={() => {
-                              setConfirmingId(null);
-                            }}
-                          >
-                            Cancel
-                          </button>
-                        </ConfirmPanel>
-                      ) : (
-                        <button
-                          id={`delete-${row.observationUuid}`}
-                          type="button"
-                          className="button button--quiet"
-                          disabled={del.isPending}
-                          onClick={() => {
-                            setConfirmingId(row.observationUuid);
-                          }}
-                        >
-                          Delete
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+              {rows.slice(0, shown).map((row) => (
+                <MeasurementHistoryRow
+                  key={row.observationUuid}
+                  row={row}
+                  unit={counter.unit}
+                  deleting={del.isPending}
+                  onDelete={() => { del.mutate(row.observationUuid); }}
+                />
+              ))}
             </tbody>
           </table>
         </div>
       ) : null}
+      {rows.length > shown ? (
+        <button type="button" className="button" onClick={() => { setShown(shown + HISTORY_ROWS_SHOWN); }}>
+          Show older measurements
+        </button>
+      ) : null}
     </div>
+  );
+}
+
+function MeasurementHistoryRow({ row, unit, deleting, onDelete }: {
+  row: AppItemMeasurement;
+  unit: string;
+  deleting: boolean;
+  onDelete: () => void;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const deleteButtonId = `delete-${row.observationUuid}`;
+  return (
+    <tr>
+      <td>{formatDate(row.observedAt)}</td>
+      <td className="numeric">
+        {row.value.toLocaleString("en")}
+        {unit ? ` ${unit}` : ""}
+      </td>
+      <td>
+        {confirming ? (
+          <ConfirmPanel
+            className="button-row"
+            label={`Confirm delete measurement ${row.value}`}
+            returnFocusId={deleteButtonId}
+            onCancel={() => { setConfirming(false); }}
+          >
+            <button type="button" className="button button--danger" disabled={deleting} onClick={onDelete}>
+              {deleting ? "Deleting…" : "Confirm delete"}
+            </button>
+            <button type="button" className="button button--quiet" disabled={deleting} onClick={() => { setConfirming(false); }}>
+              Cancel
+            </button>
+          </ConfirmPanel>
+        ) : (
+          <button id={deleteButtonId} type="button" className="button button--quiet" disabled={deleting} onClick={() => { setConfirming(true); }}>
+            Delete
+          </button>
+        )}
+      </td>
+    </tr>
   );
 }
 

@@ -3,8 +3,7 @@ import { type ChangeEvent, useCallback, useEffect, useMemo, useState } from "rea
 import { Link, useNavigate } from "react-router";
 import { DesktopLibraryBar } from "../components/desktop/DesktopLibraryBar";
 import {
-  createDesktopBridge,
-  isTauriDesktop,
+  getDesktopBridge,
   type DesktopBridge,
   type DesktopLocalLibrary,
 } from "../components/desktop/desktop-bridge";
@@ -190,7 +189,7 @@ function MeetingLibraryPageContent({
   const queryClient = useQueryClient();
   const desktopBridge = useMemo<DesktopBridge | null>(() => {
     if (providedDesktopBridge !== undefined) return providedDesktopBridge;
-    return isTauriDesktop() ? createDesktopBridge() : null;
+    return getDesktopBridge();
   }, [providedDesktopBridge]);
   // Gate /api/v1/library until Bearer or anonymous owner token is present so first visit never logs a 401.
   const [ownerTokenReady, setOwnerTokenReady] = useState(
@@ -353,8 +352,10 @@ function MeetingLibraryPageContent({
   const typeIds = useMemo(() => (library?.types ?? []).map((item) => item.id), [library?.types]);
 
   const titleFor = (templateId: string): string => typeTitles.get(templateId) ?? "Meeting";
-  const currentRun = library?.current;
-  const otherUnfinished = (library?.unfinished ?? []).filter((run) => run.id !== currentRun?.id);
+  const currentRun = library?.current?.completedAt ? undefined : library?.current;
+  const otherUnfinished = (library?.unfinished ?? []).filter(
+    (run) => run.id !== currentRun?.id && !run.completedAt,
+  );
 
   return (
     <div className="meeting-paper">
@@ -368,17 +369,7 @@ function MeetingLibraryPageContent({
         />
       ) : null}
 
-      <header className="meeting-paper__header">
-        <div>
-          <h1>Meetings</h1>
-          <p className="meeting-paper__subtitle">
-            Run timed agendas in the HUD and review finished summaries here.
-          </p>
-        </div>
-        <Link className="button button--quiet" to="/examples/meeting">
-          See example
-        </Link>
-      </header>
+      <LibraryHeader />
 
       {tokenError ? (
         <div className="notice notice--warn" role="alert">
@@ -548,12 +539,38 @@ function MeetingLibraryPageContent({
   );
 }
 
+function LibraryHeader() {
+  return (
+    <header className="meeting-paper__header">
+      <div>
+        <h1>Meetings</h1>
+        <p className="meeting-paper__subtitle">
+          Run timed agendas in the HUD and review finished summaries here.
+        </p>
+      </div>
+      <Link className="button button--quiet" to="/examples/meeting">
+        See example
+      </Link>
+    </header>
+  );
+}
+
 export function MeetingLibraryPage({
   desktopBridge,
   client: providedClient,
 }: MeetingLibraryPageProps = {}) {
   return (
-    <WithMeetingClient client={providedClient}>
+    <WithMeetingClient
+      client={providedClient}
+      waiting={
+        <div className="meeting-paper">
+          <LibraryHeader />
+          <p role="status" className="muted">
+            Loading meetings…
+          </p>
+        </div>
+      }
+    >
       {(client) => (
         <MeetingLibraryPageContent
           client={client}

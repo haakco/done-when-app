@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import http, { type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { expect, test, type BrowserContext, type ConsoleMessage, type Page } from "@playwright/test";
 import type {
@@ -706,15 +707,20 @@ async function handleApiRequest(
   sendError(res, 404, "not_found", `Unhandled route: ${method} ${path}`);
 }
 
-async function seedOwnerContext(context: BrowserContext, ssrUrl: string): Promise<void> {
+async function configureDiscovery(context: BrowserContext, ssrUrl: string, delayMs = 0): Promise<void> {
   const discovery = new FakeCustd({ origin: ssrUrl }).discovery();
   await context.route("**/.well-known/custd.json", async (route) => {
+    await delay(delayMs);
     await route.fulfill({
       status: 200,
       contentType: "application/json; charset=utf-8",
       body: JSON.stringify(discovery),
     });
   });
+}
+
+async function seedOwnerContext(context: BrowserContext, ssrUrl: string): Promise<void> {
+  await configureDiscovery(context, ssrUrl);
   await context.addCookies([
     {
       name: OWNER_COOKIE,
@@ -989,6 +995,37 @@ test.describe("Meeting HUD Milestones W1a–W6 (real SSR server)", () => {
     await closeServer(ssrServer);
     await closeServer(apiServer);
   });
+
+  // Whether sign-in is known before or after a page's own code arrives decides what it renders first.
+  for (const { when, delayMs } of [{ when: "early", delayMs: 0 }, { when: "late", delayMs: 1_000 }]) {
+  test(`every server-rendered page starts cleanly on a first visit, with sign-in known ${when}`, async ({ browser }) => {
+    test.slow();
+    const token = "a".repeat(43);
+    const routes = [
+      "/meet", "/mine", "/api", "/auth/callback",
+      "/new/counter", "/new/project", "/new/model", "/new/meeting", "/new/plan", "/new/dashboard",
+      `/meet/types/${STANDUP_TYPE_ID}`, `/meet/run/${FINISHED_RUN_ID}`, `/meet/summary/${FINISHED_RUN_ID}`,
+      `/meet/share/${FINISHED_SHARE_TOKEN}`,
+      `/c/${token}`, `/p/${token}`, `/m/${token}`, `/d/${token}`, `/plan/${token}`, `/edit/c#${token}`, `/embed/model/${token}`,
+    ];
+    const problems: string[] = [];
+    for (const route of routes) {
+      const context = await browser.newContext();
+      try {
+        await configureDiscovery(context, ssrUrl, delayMs);
+        const page = await context.newPage();
+        const diag = attachDiagnosticListeners(page);
+        await page.goto(`${ssrUrl}${route}`, { waitUntil: "networkidle" });
+        // The browser itself logs a refused request; a first visit has no right to these items.
+        const errors = diag.consoleErrors.filter((text) => !text.startsWith("Failed to load resource"));
+        problems.push(...[...errors, ...diag.hydrationWarnings, ...diag.pageErrors].map((text) => `${route}: ${text}`));
+      } finally {
+        await context.close();
+      }
+    }
+    expect(problems).toEqual([]);
+  });
+  }
 
   test("W1a: hybrid SSR responses, static prerender, 404, and clean hydration", async ({ browser }) => {
     const meetRes = await fetch(`${ssrUrl}/meet`, {

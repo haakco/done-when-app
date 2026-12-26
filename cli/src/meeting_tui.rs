@@ -2,7 +2,8 @@
 //! spin-offs, in-memory weight equalisation, and offline-first sync.
 
 use std::collections::HashSet;
-use std::io;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,15 +29,19 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use uuid::Uuid;
 
 use crate::context::Context;
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use crate::meeting::{
     build_finish_summary, load_run_snapshot, materialize_for_run, parse_tz, to_core_events,
 };
 use crate::meeting_live::{
     LiveMode, LiveUpdate, LiveWatcherConfig, MeetingLiveWatcher, UpdateSource, WatchTarget,
 };
+use crate::signals;
 
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
+/// How long closing the HUD waits for just-saved work to be sent.
+const EXIT_FLUSH_WAIT: Duration = Duration::from_secs(5);
+const FINISHED_MESSAGE: &str = "Meeting already finished";
 /// The server's limit for one note.
 const MAX_NOTE_BYTES: usize = 512 * 1024;
 /// How long finishing waits for the latest changes from the server before going ahead without.
@@ -169,9 +174,17 @@ impl SyncWorkerHandle {
         let _ = self.tx.send(SyncCommand::Sync);
     }
 
-    /// Ask the worker thread to exit cleanly once idle (does not block UI exit).
-    pub fn shutdown(&self) {
+    /// Send what is still waiting and stop the worker, giving up after `wait`.
+    pub fn flush_and_stop(self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        let _ = self.tx.send(SyncCommand::Sync);
         let _ = self.tx.send(SyncCommand::Shutdown);
+        // The worker drops its sender when it is done.
+        while self
+            .rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+        {}
     }
 }
 
@@ -367,6 +380,9 @@ impl HudApp {
             }
             self.sync_status =
                 SyncStatus::from_counts(update.remaining, update.parked, update.online);
+            if self.input_mode.is_some() {
+                continue;
+            }
             if update.parked > 0 {
                 self.message = Some(format!(
                     "{} change(s) refused/parked{}",
@@ -507,14 +523,7 @@ impl HudApp {
                     self.open_note_editor();
                 }
             }
-            KeyCode::Char('p') => {
-                let path = self.rows.get(self.selected).map(|r| r.path.clone());
-                self.input_mode = Some(InputMode::SpinOff {
-                    path,
-                    buffer: String::new(),
-                });
-                self.message = None;
-            }
+            KeyCode::Char('p') => self.open_spin_off_editor(),
             KeyCode::Char('r') => self.toggle_equalise_weights(),
             KeyCode::Char('s') => self.flush_sync(sync),
             _ => {}
@@ -553,6 +562,14 @@ impl HudApp {
             }
             _ => {}
         }
+    }
+
+    fn open_spin_off_editor(&mut self) {
+        self.input_mode = Some(InputMode::SpinOff {
+            path: self.rows.get(self.selected).map(|r| r.path.clone()),
+            buffer: String::new(),
+        });
+        self.message = None;
     }
 
     fn open_note_editor(&mut self) {
@@ -626,7 +643,7 @@ impl HudApp {
 
     fn handle_space(&mut self, now: DateTime<Utc>, sync: &mut SyncClient) {
         if self.finished {
-            self.message = Some("Meeting already finished".to_owned());
+            self.message = Some(FINISHED_MESSAGE.to_owned());
             return;
         }
         if self.pending_finish.is_some() {
@@ -702,7 +719,7 @@ impl HudApp {
     /// summary covers it. Goes ahead without when the server does not answer in time.
     fn finish_meeting(&mut self, now: DateTime<Utc>, sync: &mut SyncClient) {
         if self.finished {
-            self.message = Some("Meeting already finished".to_owned());
+            self.message = Some(FINISHED_MESSAGE.to_owned());
             return;
         }
         if self.pending_finish.is_some() {
@@ -1128,46 +1145,86 @@ pub fn run(ctx: &Context, run_id: Option<&str>, tz_raw: Option<&str>) -> CliResu
         None
     };
 
+    let stop = signals::stop_requested()?;
     let mut terminal = ratatui::try_init()?;
     let _ = execute!(io::stdout(), EnableBracketedPaste);
     let result = run_loop(
         &mut terminal,
         &mut app,
         &mut sync,
+        &stop,
+        &read_terminal_events()?,
         &worker.rx,
         live_watcher.as_ref().map(|w| &w.rx),
     );
+    // A signal or a lost terminal ends the loop with the editor still open.
+    let saved = app.save_before_leaving(&mut sync);
     let _ = execute!(io::stdout(), DisableBracketedPaste);
-    ratatui::restore();
-    worker.shutdown();
+    let _ = ratatui::try_restore();
     if let Some(watcher) = live_watcher {
         watcher.shutdown();
     }
+    if !saved {
+        return Err(CliError::Usage(app.message.unwrap_or_default()));
+    }
+    if sync.pending_outbox_count()? > 0 {
+        worker.flush_and_stop(EXIT_FLUSH_WAIT);
+    }
+    let waiting = sync.pending_outbox_count()?;
+    if waiting > 0 {
+        // The terminal may be gone, so a failed write is not an error of its own.
+        let _ = writeln!(
+            io::stderr(),
+            "{waiting} change(s) are saved on this device only; `done-when meeting sync` sends them."
+        );
+    }
     result
+}
+
+/// Reads the terminal on its own thread. Reading from a terminal that was closed never returns,
+/// and the HUD must still save its work then.
+fn read_terminal_events() -> io::Result<mpsc::Receiver<io::Result<Event>>> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("done-when-tui-input".to_owned())
+        .spawn(move || {
+            loop {
+                let ev = event::read();
+                let failed = ev.is_err();
+                if tx.send(ev).is_err() || failed {
+                    break;
+                }
+            }
+        })?;
+    Ok(rx)
 }
 
 fn run_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut HudApp,
     sync: &mut SyncClient,
+    stop: &AtomicBool,
+    terminal_rx: &mpsc::Receiver<io::Result<Event>>,
     sync_rx: &mpsc::Receiver<SyncUpdate>,
     live_rx: Option<&mpsc::Receiver<LiveUpdate>>,
 ) -> CliResult<()> {
-    loop {
+    while !stop.load(Ordering::Relaxed) {
         app.poll_sync_updates(sync_rx, sync);
         if let Some(rx) = live_rx {
             app.poll_live_updates(rx, sync);
         }
         let now = sync.api().server_now();
         terminal.draw(|frame| app.render(frame, now))?;
-        if !event::poll(TICK_INTERVAL)? {
-            continue;
-        }
-        let ev = event::read()?;
+        let ev = match terminal_rx.recv_timeout(TICK_INTERVAL) {
+            Ok(ev) => ev?,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         if app.handle_event(ev, sync.api().server_now(), sync) {
-            return Ok(());
+            break;
         }
     }
+    Ok(())
 }
 
 fn collect_rows(template: &MeetingTemplate) -> Vec<LeafRow> {
@@ -1804,8 +1861,26 @@ sections:
             "TUI input must never freeze on a stalled server (took {elapsed:?})"
         );
         assert_eq!(ui_sync.store().list_notes("run-stalled")?.len(), 1);
-        worker.shutdown();
+        let t0 = Instant::now();
+        worker.flush_and_stop(Duration::from_millis(200));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "leaving must not wait for a stalled server"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_finished_meeting_refuses_space_and_never_reopens() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (mut app, mut sync, now) = setup()?;
+        app.finish_meeting(now, &mut sync);
+        assert!(app.finished && app.run.completed_at.is_some());
+        assert!(!app.handle_key(press(KeyCode::Char(' ')), now, &mut sync));
+        assert_eq!(app.message.as_deref(), Some(FINISHED_MESSAGE));
+        app.reload(&sync)?;
+        assert!(app.finished && app.run.completed_at.is_some());
         Ok(())
     }
 }

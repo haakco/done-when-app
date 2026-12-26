@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useState, type SubmitEvent } from "react";
 import type { MeetingHudApiClient } from "../../data/meeting-hud-api";
+import { setDesktopHost } from "../../lib/app-host";
 import { ConfirmPanel } from "../ConfirmPanel";
 import { DesktopActions } from "./DesktopActions";
 import {
+  isTauriDesktop,
   normalizeDesktopError,
   type DesktopBridge,
   type DesktopImportReport,
   type DesktopSessionInfo,
   type DesktopUnassignedWork,
 } from "./desktop-bridge";
+import { sendAllPending, syncDesktop } from "./desktop-sync";
 
 const AUTH_BUTTON_ID = "desktop-auth-button";
 const IMPORT_BUTTON_ID = "desktop-import-button";
@@ -107,12 +110,9 @@ export function DesktopLibraryBar({
 
   async function sync(): Promise<string | null> {
     if (!bridge.syncLocalNow) return null;
-    const report = await bridge.syncLocalNow();
-    if (report.lastError && report.online) throw new Error(report.lastError);
-    if (!report.online) {
-      return `Offline. ${count(report.remaining, "change")} saved on this computer will be sent later.`;
-    }
-    return report.flushed > 0 ? `Synced ${count(report.flushed, "change")}.` : "Up to date.";
+    const result = await syncDesktop(bridge, () => sendAllPending(client));
+    if (result.failed) throw new Error(result.message);
+    return result.message;
   }
 
   async function importFolder(path: string, force: boolean): Promise<string | null> {
@@ -128,8 +128,10 @@ export function DesktopLibraryBar({
     void run(async () => {
       if (!bridge.setDesktopHost) return null;
       const next = await bridge.setDesktopHost(hostDraft.trim());
+      setDesktopHost(next.host);
       showSession(next);
       setOpenForm(null);
+      if (isTauriDesktop()) window.location.reload();
       return `Switched host to ${next.host}.`;
     });
   }

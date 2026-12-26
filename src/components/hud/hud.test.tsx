@@ -333,11 +333,13 @@ describe("Ratings, machineAction, and share read-only view", () => {
     expect((aliceInput as HTMLInputElement).value).toBe("8");
 
     fireEvent.change(aliceInput, { target: { value: "11" } });
+    fireEvent.blur(aliceInput);
     expect(aliceInput.getAttribute("aria-invalid")).toBe("true");
     expect(screen.getByRole("alert").textContent).toMatch(/1 to 10/i);
     expect(onRatingChange).not.toHaveBeenCalled();
 
     fireEvent.change(aliceInput, { target: { value: "6" } });
+    fireEvent.blur(aliceInput);
     expect(onRatingChange).toHaveBeenCalledWith("check-in/pulse", "Alice", 6);
 
     fireEvent.click(
@@ -1101,7 +1103,7 @@ function makeDesktopBridge(
     runAction: vi.fn(() =>
       Promise.resolve({ exitCode: 0, stdout: "", stderr: "", success: true }),
     ),
-    saveSummaryMarkdown: vi.fn(() => Promise.resolve()),
+    saveSummaryMarkdown: vi.fn((path: string) => Promise.resolve(path)),
     revealInFileManager: vi.fn(() => Promise.resolve()),
   };
 }

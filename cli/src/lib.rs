@@ -12,6 +12,7 @@ pub mod meeting_tui;
 pub mod operations;
 pub mod ops;
 pub mod report;
+pub mod signals;
 pub mod store;
 pub mod time;
 pub mod tui;

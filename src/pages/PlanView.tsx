@@ -1,12 +1,13 @@
 import { ConvergenceStory } from "@haakco/custd-react";
-import type { AppItemRead, AppPlan, AppPlanUpdate } from "@haakco/custd-sdk/browser";
+import { AppItemError, type AppItemRead, type AppPlan, type AppPlanUpdate } from "@haakco/custd-sdk/browser";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useState } from "react";
+import { lazy, type ReactNode, Suspense, useState } from "react";
 import { Link } from "react-router";
+import { ErrorBoundary } from "../components/ErrorBoundary";
 import { Field } from "../components/Field";
 import { useSession } from "../components/Session";
 import { ItemHeader } from "../components/ItemHeader";
-import { WriteError } from "../components/ItemStates";
+import { ChangedElsewhere, WriteError } from "../components/ItemStates";
 import { DeleteItemSection, KeepInMyItems, LinksAndExpiry } from "../components/OwnerSettings";
 import type { CreatedItem, DoneWhenData, ItemAccess, MyItem } from "../data";
 import { projectOf, useCounter, useItemRead } from "../data/live";
@@ -15,6 +16,7 @@ import { recentItems, rememberRecent, savedShareToken } from "../lib/device";
 import { ownedItemPath, ownerPath, tokenFromPaste } from "../lib/links";
 import { dateInputToRfc3339, formatShortDate } from "../lib/dates";
 import { DEFAULT_EXPIRY_SECONDS } from "../lib/expiry";
+import { useEditBase } from "../lib/use-edit-base";
 import { LiveCounterChart } from "./CounterView";
 import { PlanProgress } from "./PlanProgress";
 import type { ItemViewProps } from "./view-props";
@@ -34,9 +36,11 @@ function DependencyCanvas({ parts, names, connect, inspect, access }: {
     <details className="more" onToggle={(event) => { setShown(event.currentTarget.open); }}>
       <summary>Dependency canvas</summary>
       {shown ? (
-        <Suspense fallback={<p role="status">Loading canvas…</p>}>
-          <PlanCanvas parts={parts} names={names} {...(connect ? { connect } : {})} {...(inspect ? { inspect } : {})} {...(access ? { labelFor: (id) => <PlanPartName access={access} item={id} /> } : {})} />
-        </Suspense>
+        <ErrorBoundary fallback={<p role="alert">The canvas could not load. Save your changes, then reload the page.</p>}>
+          <Suspense fallback={<p role="status">Loading canvas…</p>}>
+            <PlanCanvas parts={parts} names={names} {...(connect ? { connect } : {})} {...(inspect ? { inspect } : {})} {...(access ? { labelFor: (id) => <PlanPartName access={access} item={id} /> } : {})} />
+          </Suspense>
+        </ErrorBoundary>
       ) : null}
     </details>
   );
@@ -50,6 +54,7 @@ export function PlanView(props: ItemViewProps) {
 
 function PlanContent({ data, access, read, live, showOwnerTools, plan }: ItemViewProps & { plan: AppPlan }) {
   const meta = metaOf(read);
+  const { base, hold, release } = useEditBase(plan);
   const [selected, setSelected] = useState<string | null>(null);
   function inspect(id: string) {
     setSelected(id);
@@ -128,8 +133,9 @@ function PlanContent({ data, access, read, live, showOwnerTools, plan }: ItemVie
       </section>
       {showOwnerTools ? (
         <>
-          <PlanEditor key={plan.revision} plan={plan} names={names} inspect={inspect} data={data} access={access} account={{ items: owned, enabled: session.signedIn, pending: account.isPending, error: account.error }} save={async (update) => {
+          <PlanEditor key={base.revision} plan={base} onEdit={hold} notice={base.revision === plan.revision ? null : <ChangedElsewhere what="plan" onLoadLatest={release} />} names={names} inspect={inspect} data={data} access={access} account={{ items: owned, enabled: session.signedIn, pending: account.isPending, error: account.error }} save={async (update) => {
             await data.updatePlan(access, update);
+            release();
             live.refresh();
           }} />
           <details className="more section">
@@ -146,9 +152,13 @@ function PlanContent({ data, access, read, live, showOwnerTools, plan }: ItemVie
   );
 }
 
+function lostPartName(error: unknown): string {
+  return error instanceof AppItemError && error.status === 403 ? "Part whose link was replaced or removed" : "Unavailable part";
+}
+
 function PlanPartName({ access, item }: { access: ItemAccess; item: string }) {
   const read = useItemRead(access, { item });
-  return <span>{read.status === "ready" ? itemNameOf(read.data) : read.status === "loading" ? "Loading part…" : "Unavailable part"}</span>;
+  return <span>{read.status === "ready" ? itemNameOf(read.data) : read.status === "loading" ? "Loading part…" : lostPartName(read.error)}</span>;
 }
 
 function PlanPartDetail({ access, item, open, onToggle, owned, ownerLink }: {
@@ -161,7 +171,7 @@ function PlanPartDetail({ access, item, open, onToggle, owned, ownerLink }: {
 }) {
   const read = useItemRead(access, { item });
   const value = read.status === "ready" ? read.data : null;
-  const name = value ? itemNameOf(value) : read.status === "error" ? "Unavailable part" : "Loading part…";
+  const name = value ? itemNameOf(value) : read.status === "error" ? lostPartName(read.error) : "Loading part…";
   const kind = value && itemKindOf(value) === "counter" ? "counter" : "project";
   const edit = owned ? ownedItemPath(kind, item) : ownerLink;
   return (
@@ -194,8 +204,11 @@ function CounterPartForecast({ access, item, read }: { access: ItemAccess; item:
   return <LiveCounterChart counter={counter.data} hideForecast={false} />;
 }
 
-function PlanEditor({ plan, names, inspect, data, access, account, save }: {
+function PlanEditor({ plan, onEdit, notice, names, inspect, data, access, account, save }: {
   plan: AppPlan;
+  /** Called on every unsaved change. */
+  onEdit: () => void;
+  notice: ReactNode;
   names: Map<string, string>;
   inspect: (id: string) => void;
   data: DoneWhenData;
@@ -209,8 +222,12 @@ function PlanEditor({ plan, names, inspect, data, access, account, save }: {
   const [addedNames, setAddedNames] = useState(new Map<string, string>());
   const client = useQueryClient();
   const partNames = new Map([...names, ...account.items.map((item) => [item.itemUuid, item.name] as const), ...addedNames]);
+  function editParts(change: (current: AppPlanUpdate["parts"]) => AppPlanUpdate["parts"]) {
+    onEdit();
+    setParts(change);
+  }
   function addPart(id: string, name: string, linkToken?: string) {
-    setParts((current) => current.some((part) => part.itemUuid === id)
+    editParts((current) => current.some((part) => part.itemUuid === id)
       ? current
       : [...current, { itemUuid: id, required: true, prerequisites: [], ...(linkToken ? { linkToken } : {}) }]);
     setAddedNames((current) => new Map(current).set(id, name));
@@ -234,14 +251,14 @@ function PlanEditor({ plan, names, inspect, data, access, account, save }: {
   );
   function connect(source: string, target: string) {
     if (source === target) return;
-    setParts((current) => current.map((part) =>
+    editParts((current) => current.map((part) =>
       part.itemUuid === target && !part.prerequisites.includes(source)
         ? { ...part, prerequisites: [...part.prerequisites, source] }
         : part,
     ));
   }
   return (
-    <section className="section" aria-labelledby="edit-plan-heading">
+    <section className="section" aria-labelledby="edit-plan-heading" onChange={onEdit}>
       <h2 id="edit-plan-heading">Edit plan</h2>
       <details className="more" open={plan.parts.length === 0}>
         <summary>Create a project estimate for this plan</summary>
@@ -294,7 +311,7 @@ function PlanEditor({ plan, names, inspect, data, access, account, save }: {
             <legend>{partNames.get(part.itemUuid) ?? <PlanPartName access={access} item={part.itemUuid} />}</legend>
             <label>
               <input type="checkbox" checked={part.required} onChange={(event) => {
-                setParts(parts.map((entry) => entry === part ? { ...entry, required: event.target.checked } : entry));
+                editParts((current) => current.map((entry) => entry === part ? { ...entry, required: event.target.checked } : entry));
               }} />
               Required to finish the plan
             </label>
@@ -302,19 +319,20 @@ function PlanEditor({ plan, names, inspect, data, access, account, save }: {
               <label key={entry.itemUuid}>
                 <input type="checkbox" checked={part.prerequisites.includes(entry.itemUuid)} onChange={(event) => {
                   const prerequisites = event.target.checked ? [...part.prerequisites, entry.itemUuid] : part.prerequisites.filter((id) => id !== entry.itemUuid);
-                  setParts(parts.map((other) => other === part ? { ...part, prerequisites } : other));
+                  editParts((current) => current.map((other) => other === part ? { ...part, prerequisites } : other));
                 }} />
                 After {partNames.get(entry.itemUuid) ?? <PlanPartName access={access} item={entry.itemUuid} />}
               </label>
             ))}
             <button type="button" className="button button--quiet" onClick={() => {
-              setParts(parts.filter((entry) => entry !== part).map((entry) => ({
+              editParts((current) => current.filter((entry) => entry !== part).map((entry) => ({
                 ...entry, prerequisites: entry.prerequisites.filter((id) => id !== part.itemUuid),
               })));
             }}>Remove part</button>
           </fieldset>
         ))}
         <WriteError error={update.error} />
+        {notice}
         <button type="submit" className="button button--primary" disabled={update.isPending}>Save plan</button>
       </form>
     </section>

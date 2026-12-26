@@ -88,18 +88,20 @@ func setupTestEnv(t *testing.T) *testEnv {
 	env.handler = items.NewHandler(env.svc, items.HandlerConfig{
 		Now:            nowFn,
 		WriteErrorHook: func(_ *http.Request, err error) { t.Logf("internal error: %v", err) },
-		VerifyAccount: func(_ context.Context, tok string) (items.AccountIdentity, error) {
-			switch tok {
-			case "acct-a":
-				return items.AccountIdentity{PrincipalID: "user-a"}, nil
-			case "acct-b":
-				return items.AccountIdentity{PrincipalID: "user-b"}, nil
-			default:
-				return items.AccountIdentity{}, items.ErrUserRefused
-			}
-		},
+		VerifyAccount:  testAccount,
 	})
 	return env
+}
+
+func testAccount(_ context.Context, tok string) (items.AccountIdentity, error) {
+	switch tok {
+	case "acct-a":
+		return items.AccountIdentity{PrincipalID: "user-a"}, nil
+	case "acct-b":
+		return items.AccountIdentity{PrincipalID: "user-b"}, nil
+	default:
+		return items.AccountIdentity{}, items.ErrUserRefused
+	}
 }
 
 func doReq(t *testing.T, h http.Handler, method, path string, body any, headers map[string]string) *httptest.ResponseRecorder {
@@ -501,7 +503,7 @@ func TestPlanAndDashboardReadersOpenTheItemsInside(t *testing.T) {
 	if _, err := env.pool.Exec(t.Context(), `DELETE FROM dw_item_links WHERE link_role = 'share' AND item_id = (SELECT id FROM dw_items WHERE uuid = $1::uuid)`, part.Item.Item.ItemUUID); err != nil {
 		t.Fatal(err)
 	}
-	if r := read(part, link(plan.ShareToken)); r.Code != http.StatusNotFound {
+	if r := read(part, link(plan.ShareToken)); r.Code != http.StatusForbidden {
 		t.Fatalf("a part whose link was replaced must close: %d", r.Code)
 	}
 

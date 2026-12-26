@@ -1,25 +1,9 @@
-# Builds and tests the Tauri v2 desktop app across Linux, macOS, and Windows
-# when desktop logic, shell, shared Rust crates, or HUD/desktop UI change.
+# Tests the Tauri v2 desktop app and builds an unsigned installer on Linux, macOS and Windows.
+# ci.yml calls it when a file the desktop app is built from changes.
 name: desktop
 
 on:
-  pull_request:
-    paths:
-      - "apps/desktop/**"
-      - "core/**"
-      - "client/**"
-      - "src/components/hud/**"
-      - "src/components/desktop/**"
-      - ".github/workflows/desktop.yml"
-  push:
-    branches: [main]
-    paths:
-      - "apps/desktop/**"
-      - "core/**"
-      - "client/**"
-      - "src/components/hud/**"
-      - "src/components/desktop/**"
-      - ".github/workflows/desktop.yml"
+  workflow_call:
 
 permissions:
   contents: read
@@ -29,7 +13,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        include:
+          - { os: ubuntu-latest, bundle: deb }
+          - { os: macos-15, bundle: app }
+          - { os: windows-latest, bundle: nsis }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -57,6 +44,9 @@ jobs:
       - run: pnpm build
 
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
-      - run: cargo test -p done-when-desktop-logic
-      - run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
-      - run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - run: cargo test --locked -p done-when-desktop-logic
+      - run: cargo clippy --locked --all-targets --manifest-path apps/desktop/src-tauri/Cargo.toml -- -D warnings
+      - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Build an unsigned installer
+        working-directory: apps/desktop/src-tauri
+        run: pnpm dlx @tauri-apps/cli@2.13.1 build --debug --bundles ${{ matrix.bundle }} -- --locked

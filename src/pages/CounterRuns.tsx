@@ -149,11 +149,11 @@ function PriorRunPace({ data, access, counter, runUuid }: Pick<RunProps, "data" 
   const [open, setOpen] = useState(false);
   const measurements = useQuery({
     queryKey: ["counter-run-measurements", counter.itemUuid, counter.role, runUuid],
-    queryFn: () => data.counterRunMeasurements(access, runUuid),
+    queryFn: () => data.listMeasurements(access, runUuid),
     enabled: open,
   });
-  const rows = measurements.data?.rows ?? [];
-  const pace = measurements.data?.nextCursor ? null : ratePerSecond(rows.map((row) => ({ measuredAt: row.observedAt, value: row.value })));
+  const rows = measurements.data ?? [];
+  const pace = ratePerSecond(rows.map((row) => ({ measuredAt: row.observedAt, value: row.value })));
   const first = rows[0];
   const last = rows.at(-1);
   return (
@@ -165,7 +165,7 @@ function PriorRunPace({ data, access, counter, runUuid }: Pick<RunProps, "data" 
           <WriteError error={measurements.error} />
           {measurements.data ? (
             <>
-              <p>{pace !== null ? formatRate(pace, "day", counter.unit) : measurements.data.nextCursor ? "This run has too many measurements to summarise here." : "Pace needs two measurements at different times."}</p>
+              <p>{pace !== null ? formatRate(pace, "day", counter.unit) : "Pace needs two measurements at different times."}</p>
               {first && last && pace !== null ? <p className="small muted">{formatDate(first.observedAt)} to {formatDate(last.observedAt)}</p> : null}
             </>
           ) : null}

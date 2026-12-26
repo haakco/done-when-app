@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -26,8 +28,28 @@ type planRow struct {
 type planPartRecord struct {
 	ItemUUID      string
 	Required      bool
-	LinkID        *int64
 	Prerequisites []string
+	Target        *ItemRecord // nil when the item expired or was deleted
+	planPartGrant
+	linkItemID *int64
+}
+
+// planPartGrant records why a plan may open a part: through a link, or because the plan's owner owns it.
+type planPartGrant struct {
+	LinkID  *int64
+	ViaLink bool
+}
+
+// readableBy reports whether the stored grant still covers the part. A part added through a link stops
+// being readable when that link is revoked, even if the plan's owner owns the item.
+func (r planPartRecord) readableBy(planOwner *string, account *AccountIdentity) bool {
+	if r.Target == nil {
+		return false
+	}
+	if r.linkItemID != nil && *r.linkItemID == r.Target.ID {
+		return true
+	}
+	return accountOwns(account, *r.Target) || (!r.ViaLink && ownedBy(r.Target, planOwner))
 }
 
 type storedPlanForecast struct {
@@ -55,45 +77,45 @@ func (s *Store) readPlanDTO(ctx context.Context, itemID int64, now time.Time) (*
 	if err != nil {
 		return nil, err
 	}
-	recs, err := s.loadPlanPartRecords(ctx, p.ID)
+	recs, err := loadPlanPartRecords(ctx, s.pool, p.ID, nil, now)
 	if err != nil {
 		return nil, err
 	}
 	parts := make([]PlanPartDTO, 0, len(recs))
 	for _, r := range recs {
-		_, getErr := s.GetItemByUUID(ctx, r.ItemUUID, now)
 		parts = append(parts, PlanPartDTO{
 			ItemUUID:      r.ItemUUID,
 			Required:      r.Required,
 			Prerequisites: r.Prerequisites,
-			Missing:       getErr != nil,
+			Missing:       r.Target == nil,
 		})
 	}
 	return &PlanDTO{Name: p.Name, Revision: p.Revision, Deadline: formatTimePtr(p.Deadline), Parts: parts}, nil
 }
 
-func (s *Store) loadPlanPartRecords(ctx context.Context, planID int64) ([]planPartRecord, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT part_item_uuid::text, required, part_link_id
-		FROM dw_plan_parts WHERE plan_id = $1 ORDER BY part_order ASC, id ASC
-	`, planID)
+type rowsQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// loadPlanPartRecords loads the plan's parts, or only onlyPart when it is set.
+func loadPlanPartRecords(ctx context.Context, q rowsQuerier, planID int64, onlyPart *string, now time.Time) ([]planPartRecord, error) {
+	rows, err := q.Query(ctx, `
+		SELECT p.part_item_uuid::text, p.required, p.part_link_id, p.via_link OR p.part_link_id IS NOT NULL, l.item_id,
+		       i.id, i.kind, i.owner_principal_id, i.name, i.revision, i.idle_expiry_seconds, i.created_at, i.updated_at, i.expires_at
+		FROM dw_plan_parts p
+		LEFT JOIN dw_items i ON i.uuid = p.part_item_uuid AND i.expires_at > $3
+		LEFT JOIN dw_item_links l ON l.id = p.part_link_id
+		WHERE p.plan_id = $1 AND ($2::uuid IS NULL OR p.part_item_uuid = $2::uuid)
+		ORDER BY p.part_order ASC, p.id ASC
+	`, planID, onlyPart, now)
 	if err != nil {
 		return nil, fmt.Errorf("load plan parts: %w", err)
 	}
-	defer rows.Close()
-	parts := make([]planPartRecord, 0)
-	for rows.Next() {
-		var pp planPartRecord
-		if err := rows.Scan(&pp.ItemUUID, &pp.Required, &pp.LinkID); err != nil {
-			return nil, err
-		}
-		pp.Prerequisites = make([]string, 0)
-		parts = append(parts, pp)
+	parts, err := pgx.CollectRows(rows, scanPlanPart)
+	if err != nil {
+		return nil, fmt.Errorf("scan plan parts: %w", err)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	deps, err := s.loadPlanDeps(ctx, planID)
+	deps, err := loadPlanDeps(ctx, q, planID)
 	if err != nil {
 		return nil, err
 	}
@@ -105,8 +127,49 @@ func (s *Store) loadPlanPartRecords(ctx context.Context, planID int64) ([]planPa
 	return parts, nil
 }
 
-func (s *Store) loadPlanDeps(ctx context.Context, planID int64) (map[string][]string, error) {
-	rows, err := s.pool.Query(ctx, `
+func scanPlanPart(row pgx.CollectableRow) (planPartRecord, error) {
+	part := planPartRecord{Prerequisites: make([]string, 0)}
+	var id, revision *int64
+	var kind, owner, name *string
+	var expiry *int
+	var created, updated, expires *time.Time
+	if err := row.Scan(&part.ItemUUID, &part.Required, &part.LinkID, &part.ViaLink, &part.linkItemID,
+		&id, &kind, &owner, &name, &revision, &expiry, &created, &updated, &expires); err != nil {
+		return planPartRecord{}, err
+	}
+	if id != nil {
+		part.Target = &ItemRecord{
+			ID: *id, UUID: part.ItemUUID, Kind: *kind, OwnerPrincipalID: owner, Name: name, Revision: *revision,
+			IdleExpirySeconds: *expiry, CreatedAt: *created, UpdatedAt: *updated, ExpiresAt: *expires,
+		}
+	}
+	return part, nil
+}
+
+// PlanPart returns a current part of the plan item, provided its stored grant is still valid.
+func (s *Store) PlanPart(ctx context.Context, planItem ItemRecord, account *AccountIdentity, partUUID string, now time.Time) (ItemRecord, error) {
+	if err := validateUUID(partUUID, "item"); err != nil {
+		return ItemRecord{}, err
+	}
+	plan, err := s.loadPlanRow(ctx, planItem.ID)
+	if err != nil {
+		return ItemRecord{}, err
+	}
+	parts, err := loadPlanPartRecords(ctx, s.pool, plan.ID, &partUUID, now)
+	if err != nil {
+		return ItemRecord{}, err
+	}
+	if len(parts) == 0 || parts[0].Target == nil {
+		return ItemRecord{}, newProblem(404, CodeNotFound, "Not found", "Item is not in this plan or has expired.")
+	}
+	if !parts[0].readableBy(planItem.OwnerPrincipalID, account) {
+		return ItemRecord{}, newProblem(403, CodeLinkRefused, "Access refused", "The link to this plan part was revoked.")
+	}
+	return *parts[0].Target, nil
+}
+
+func loadPlanDeps(ctx context.Context, q rowsQuerier, planID int64) (map[string][]string, error) {
+	rows, err := q.Query(ctx, `
 		SELECT part_item_uuid::text, prerequisite_uuid::text
 		FROM dw_plan_dependencies WHERE plan_id = $1 ORDER BY id ASC
 	`, planID)
@@ -131,41 +194,48 @@ func (s *Store) UpdatePlan(ctx context.Context, access AccessContext, req PlanUp
 	if err != nil {
 		return newProblem(400, CodeInvalid, "Invalid deadline", err.Error())
 	}
+	if deadline != nil {
+		if err := validateMeasurementTime(*deadline, "deadline"); err != nil {
+			return err
+		}
+	}
 	if err := validatePlanUpdateGraph(req.Parts); err != nil {
 		return err
 	}
-	verifiedLinks, err := s.verifyPlanPartAccessForUpdate(ctx, access, req.Parts, now)
-	if err != nil {
-		return err
-	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin update plan: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	planID, err := lockAndCheckPlanRevTx(ctx, tx, access.ItemID, req.ExpectedRevision)
-	if err != nil {
-		return err
-	}
-	if err := replacePlanPartsTx(ctx, tx, access.ItemID, planID, req.Parts, verifiedLinks, now); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE dw_plans SET revision = revision + 1, deadline = $2, updated_at = $3 WHERE id = $1`, planID, deadline, now); err != nil {
-		return fmt.Errorf("bump plan revision: %w", err)
-	}
-	if err := touchItemTx(ctx, tx, access.ItemID, now); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return s.inTx(ctx, func(tx pgx.Tx) error {
+		if err := lockItemTx(ctx, tx, access.ItemID); err != nil {
+			return err
+		}
+		planID, err := lockAndCheckPlanRevTx(ctx, tx, access.ItemID, req.ExpectedRevision)
+		if err != nil {
+			return err
+		}
+		grants, err := authorizePlanPartsTx(ctx, tx, access, planID, req.Parts, now)
+		if err != nil {
+			return err
+		}
+		if err := replacePlanPartsTx(ctx, tx, access.ItemID, planID, req.Parts, grants, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE dw_plans SET revision = revision + 1, deadline = $2, updated_at = $3 WHERE id = $1`, planID, deadline, now); err != nil {
+			return fmt.Errorf("bump plan revision: %w", err)
+		}
+		return touchItemTx(ctx, tx, access.ItemID, now)
+	})
 }
 
+// validatePlanUpdateGraph normalizes part UUIDs to lower case and rejects duplicates, unknown prerequisites, and cycles.
 func validatePlanUpdateGraph(parts []PlanUpdatePartRequest) error {
 	if len(parts) > 100 {
 		return newProblem(400, CodeInvalid, "Too many plan parts", "A plan supports at most 100 parts.")
 	}
 	byID := make(map[string]PlanUpdatePartRequest, len(parts))
+	for i := range parts {
+		parts[i].ItemUUID = strings.ToLower(parts[i].ItemUUID)
+		for j, pre := range parts[i].Prerequisites {
+			parts[i].Prerequisites[j] = strings.ToLower(pre)
+		}
+	}
 	for _, part := range parts {
 		if err := validateUUID(part.ItemUUID, "part.itemUuid"); err != nil {
 			return err
@@ -217,66 +287,61 @@ func validatePlanUpdateGraph(parts []PlanUpdatePartRequest) error {
 	return nil
 }
 
-func (s *Store) verifyPlanPartAccessForUpdate(ctx context.Context, access AccessContext, parts []PlanUpdatePartRequest, now time.Time) (map[string]*int64, error) {
-	saved, err := s.loadSavedPlanPartLinks(ctx, access.ItemID)
+// authorizePlanPartsTx decides the grant of every requested part. A part already in the plan keeps its stored
+// grant while that is valid (or if its item has expired or been deleted, so the plan remains editable while the
+// forecast reports that part as missing). A new part needs its own link token or the signed-in caller's ownership:
+// holding the plan's link never opens the plan owner's other items.
+func authorizePlanPartsTx(ctx context.Context, tx pgx.Tx, access AccessContext, planID int64, parts []PlanUpdatePartRequest, now time.Time) (map[string]planPartGrant, error) {
+	stored, err := loadPlanPartRecords(ctx, tx, planID, nil, now)
 	if err != nil {
 		return nil, err
 	}
-	resolved := make(map[string]*int64, len(parts))
+	current := make(map[string]planPartRecord, len(stored))
+	for _, rec := range stored {
+		current[rec.ItemUUID] = rec
+	}
+	targets, err := loadItemsByUUIDTx(ctx, tx, parts, now)
+	if err != nil {
+		return nil, err
+	}
+	links, err := loadPartTokensTx(ctx, tx, parts)
+	if err != nil {
+		return nil, err
+	}
+	grants := make(map[string]planPartGrant, len(parts))
 	for _, part := range parts {
-		savedLink, alreadyInPlan := saved[part.ItemUUID]
-		if alreadyInPlan && part.LinkToken == "" {
-			resolved[part.ItemUUID] = savedLink
+		rec, inPlan := current[part.ItemUUID]
+		target, ok := targets[part.ItemUUID]
+		if !ok {
+			if !inPlan {
+				return nil, newProblem(404, CodeNotFound, "Not found", "A plan part is not available or has expired.")
+			}
+			if part.LinkToken != "" {
+				if _, tokenFound := links[HashToken(part.LinkToken)]; tokenFound {
+					return nil, newProblem(403, CodeLinkRefused, "Access refused", "The link token does not open this plan part.")
+				}
+			}
+			grants[part.ItemUUID] = rec.planPartGrant
 			continue
-		}
-		target, err := s.GetItemByUUID(ctx, part.ItemUUID, now)
-		if alreadyInPlan && isNotFoundProblem(err) {
-			resolved[part.ItemUUID] = savedLink
-			continue
-		}
-		if err != nil {
-			return nil, err
 		}
 		if part.LinkToken != "" {
-			link, linkedItem, err := s.GetLinkByTokenHash(ctx, HashToken(part.LinkToken), now)
-			if alreadyInPlan && isNotFoundProblem(err) {
-				resolved[part.ItemUUID] = savedLink
-				continue
+			link, linkOK := links[HashToken(part.LinkToken)]
+			if !linkOK || link.ItemID != target.ID {
+				return nil, newProblem(403, CodeLinkRefused, "Access refused", "The link token does not open this plan part.")
 			}
-			if err != nil {
-				return nil, newProblem(403, CodeLinkRefused, "Access refused", "Invalid link token for plan part.")
-			}
-			if linkedItem.ID != target.ID {
-				return nil, newProblem(403, CodeLinkRefused, "Access refused", "Link token does not match plan part item.")
-			}
-			lid := link.ID
-			resolved[part.ItemUUID] = &lid
+			grants[part.ItemUUID] = planPartGrant{LinkID: &link.ID, ViaLink: true}
 			continue
 		}
-		if !callerOwnsTarget(access, target) {
+		switch {
+		case inPlan && rec.readableBy(access.OwnerUserID, nil):
+			grants[part.ItemUUID] = rec.planPartGrant
+		case accountOwns(access.Account, target):
+			grants[part.ItemUUID] = planPartGrant{}
+		default:
 			return nil, newProblem(403, CodeLinkRefused, "Access refused", "You do not have access to a linked plan part.")
 		}
 	}
-	return resolved, nil
-}
-
-// loadSavedPlanPartLinks maps each part already in the plan to the link it was added with. Such a part
-// stays editable with that same access, or as a missing part, after its item expires or its link is
-// revoked; the forecast checks access again on every read.
-func (s *Store) loadSavedPlanPartLinks(ctx context.Context, planItemID int64) (map[string]*int64, error) {
-	p, err := s.loadPlanRow(ctx, planItemID)
-	if err != nil {
-		return nil, err
-	}
-	records, err := s.loadPlanPartRecords(ctx, p.ID)
-	if err != nil {
-		return nil, err
-	}
-	links := make(map[string]*int64, len(records))
-	for _, rec := range records {
-		links[rec.ItemUUID] = rec.LinkID
-	}
-	return links, nil
+	return grants, nil
 }
 
 func isNotFoundProblem(err error) bool {
@@ -284,31 +349,74 @@ func isNotFoundProblem(err error) bool {
 	return errors.As(err, &prob) && prob.Status == 404
 }
 
-func callerOwnsTarget(access AccessContext, target ItemRecord) bool {
-	if target.OwnerPrincipalID == nil || *target.OwnerPrincipalID == "" {
-		return false
+func loadItemsByUUIDTx(ctx context.Context, tx pgx.Tx, parts []PlanUpdatePartRequest, now time.Time) (map[string]ItemRecord, error) {
+	ids := make([]string, 0, len(parts))
+	for _, part := range parts {
+		ids = append(ids, part.ItemUUID)
 	}
-	if access.Account != nil && access.Account.PrincipalID == *target.OwnerPrincipalID {
-		return true
+	rows, err := tx.Query(ctx, `
+		SELECT id, uuid::text, owner_principal_id FROM dw_items WHERE uuid = ANY($1::uuid[]) AND expires_at > $2
+	`, ids, now)
+	if err != nil {
+		return nil, fmt.Errorf("load plan part items: %w", err)
 	}
-	if access.OwnerUserID != nil && *access.OwnerUserID == *target.OwnerPrincipalID {
-		return true
+	defer rows.Close()
+	out := make(map[string]ItemRecord, len(parts))
+	for rows.Next() {
+		var rec ItemRecord
+		if err := rows.Scan(&rec.ID, &rec.UUID, &rec.OwnerPrincipalID); err != nil {
+			return nil, fmt.Errorf("scan plan part item: %w", err)
+		}
+		out[rec.UUID] = rec
 	}
-	return false
+	return out, rows.Err()
 }
 
-func (s *Store) verifyLinkedItemAccess(ctx context.Context, access AccessContext, target ItemRecord, storedLinkID *int64) error {
-	if callerOwnsTarget(access, target) {
-		return nil
-	}
-	if storedLinkID != nil {
-		var linkedItemID int64
-		err := s.pool.QueryRow(ctx, `SELECT item_id FROM dw_item_links WHERE id = $1`, *storedLinkID).Scan(&linkedItemID)
-		if err == nil && linkedItemID == target.ID {
-			return nil
+func loadPartTokensTx(ctx context.Context, tx pgx.Tx, parts []PlanUpdatePartRequest) (map[string]LinkRecord, error) {
+	tokens := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part.LinkToken != "" {
+			tokens = append(tokens, part.LinkToken)
 		}
 	}
-	return newProblem(403, CodeLinkRefused, "Access refused", "You do not have access to a linked item.")
+	return loadLinksByTokenTx(ctx, tx, tokens)
+}
+
+// loadLinksByTokenTx resolves raw link tokens in one query, keyed by token hash. Unknown tokens are left out.
+func loadLinksByTokenTx(ctx context.Context, tx pgx.Tx, tokens []string) (map[string]LinkRecord, error) {
+	out := make(map[string]LinkRecord, len(tokens))
+	if len(tokens) == 0 {
+		return out, nil
+	}
+	hashes := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		hashes = append(hashes, HashToken(token))
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT l.id, l.item_id, l.token_hash, i.uuid::text
+		FROM dw_item_links l JOIN dw_items i ON i.id = l.item_id
+		WHERE l.token_hash = ANY($1)
+	`, hashes)
+	if err != nil {
+		return nil, fmt.Errorf("load links by token: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var link LinkRecord
+		if err := rows.Scan(&link.ID, &link.ItemID, &link.TokenHash, &link.ItemUUID); err != nil {
+			return nil, fmt.Errorf("scan link by token: %w", err)
+		}
+		out[link.TokenHash] = link
+	}
+	return out, rows.Err()
+}
+
+func ownedBy(target *ItemRecord, principalID *string) bool {
+	return principalID != nil && *principalID != "" && target.OwnerPrincipalID != nil && *target.OwnerPrincipalID == *principalID
+}
+
+func accountOwns(account *AccountIdentity, target ItemRecord) bool {
+	return account != nil && ownedBy(&target, &account.PrincipalID)
 }
 
 func lockAndCheckPlanRevTx(ctx context.Context, tx pgx.Tx, itemID, expectedRev int64) (int64, error) {
@@ -326,7 +434,7 @@ func lockAndCheckPlanRevTx(ctx context.Context, tx pgx.Tx, itemID, expectedRev i
 	return planID, nil
 }
 
-func replacePlanPartsTx(ctx context.Context, tx pgx.Tx, itemID, planID int64, parts []PlanUpdatePartRequest, verifiedLinks map[string]*int64, now time.Time) error {
+func replacePlanPartsTx(ctx context.Context, tx pgx.Tx, itemID, planID int64, parts []PlanUpdatePartRequest, grants map[string]planPartGrant, now time.Time) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM dw_plan_dependencies WHERE plan_id = $1`, planID); err != nil {
 		return fmt.Errorf("clear plan deps: %w", err)
 	}
@@ -334,18 +442,18 @@ func replacePlanPartsTx(ctx context.Context, tx pgx.Tx, itemID, planID int64, pa
 		return fmt.Errorf("clear plan parts: %w", err)
 	}
 	for i, part := range parts {
-		if err := insertPlanPartTx(ctx, tx, itemID, planID, part, verifiedLinks[part.ItemUUID], i, now); err != nil {
+		if err := insertPlanPartTx(ctx, tx, itemID, planID, part, grants[part.ItemUUID], i, now); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func insertPlanPartTx(ctx context.Context, tx pgx.Tx, itemID, planID int64, part PlanUpdatePartRequest, linkID *int64, order int, now time.Time) error {
+func insertPlanPartTx(ctx context.Context, tx pgx.Tx, itemID, planID int64, part PlanUpdatePartRequest, grant planPartGrant, order int, now time.Time) error {
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO dw_plan_parts (uuid, item_id, plan_id, part_item_uuid, part_link_id, required, part_order, created_at)
-		VALUES ($1, $2, $3, $4::uuid, $5, $6, $7, $8)
-	`, uuid.NewString(), itemID, planID, part.ItemUUID, linkID, part.Required, order, now); err != nil {
+		INSERT INTO dw_plan_parts (uuid, item_id, plan_id, part_item_uuid, part_link_id, via_link, required, part_order, created_at)
+		VALUES ($1, $2, $3, $4::uuid, $5, $6, $7, $8, $9)
+	`, uuid.NewString(), itemID, planID, part.ItemUUID, grant.LinkID, grant.ViaLink, part.Required, order, now); err != nil {
 		return fmt.Errorf("insert plan part: %w", err)
 	}
 	for _, pre := range part.Prerequisites {
@@ -360,79 +468,128 @@ func insertPlanPartTx(ctx context.Context, tx pgx.Tx, itemID, planID int64, part
 	return nil
 }
 
-type planForecastInputs struct {
-	plan    planRow
-	parts   []forecast.PlanPart
-	hash    string
-	prev    storedPlanForecast
-	hasPrev bool
+// maxNestedPlans bounds how many distinct sub-plans one plan forecast follows, whatever their nesting.
+const maxNestedPlans = 20
+
+// planForecastInput holds everything a plan forecast depends on; hash identifies it for caching.
+type planForecastInput struct {
+	plan     planRow
+	itemID   int64
+	now      time.Time
+	parts    []forecast.PlanPart
+	subPlans map[int]*planForecastInput // by index in parts
+	hash     string
 }
 
-// current reports whether the newest stored forecast was made from these same inputs.
-func (in planForecastInputs) current() bool {
-	return in.hasPrev && in.prev.Revision == in.plan.Revision && in.prev.InputHash == in.hash
+// planWalk follows nested plans once each and stops at cycles.
+type planWalk struct {
+	active map[int64]bool
+	loaded map[int64]*planForecastInput
 }
 
-func (s *Store) loadPlanForecastInputs(ctx context.Context, access AccessContext, now time.Time) (planForecastInputs, error) {
+// gatherPlanForecast gathers the plan's parts, nested plans included, without simulating anything.
+func (s *Store) gatherPlanForecast(ctx context.Context, access AccessContext, now time.Time) (*planForecastInput, error) {
+	walk := &planWalk{active: map[int64]bool{}, loaded: map[int64]*planForecastInput{}}
+	return s.loadPlanForecastInput(ctx, access, walk, now)
+}
+
+func (s *Store) loadPlanForecastInput(ctx context.Context, access AccessContext, walk *planWalk, now time.Time) (*planForecastInput, error) {
 	p, err := s.loadPlanRow(ctx, access.ItemID)
 	if err != nil {
-		return planForecastInputs{}, err
+		return nil, err
 	}
-	records, err := s.loadPlanPartRecords(ctx, p.ID)
+	records, err := loadPlanPartRecords(ctx, s.pool, p.ID, nil, now)
 	if err != nil {
-		return planForecastInputs{}, err
+		return nil, err
 	}
-	parts, hashBuilder, err := s.buildForecastPlanParts(ctx, access, p, records, now)
-	if err != nil {
-		return planForecastInputs{}, err
+	in := &planForecastInput{
+		plan: p, itemID: access.ItemID, now: now.UTC(),
+		parts:    make([]forecast.PlanPart, 0, len(records)),
+		subPlans: map[int]*planForecastInput{},
 	}
-	in := planForecastInputs{plan: p, parts: parts, hash: hashBuilder()}
-	in.prev, in.hasPrev = s.loadLatestStoredPlanForecast(ctx, p.ID)
+	walk.active[access.ItemID] = true
+	defer delete(walk.active, access.ItemID)
+	walk.loaded[access.ItemID] = in
+
+	h := sha256.New()
+	// Remaining time shrinks as days pass, so a stored forecast is good for its UTC day at most and
+	// never outlives the deadline it reports a chance for.
+	deadlinePassed := p.Deadline != nil && !p.Deadline.After(in.now)
+	_, _ = fmt.Fprintf(h, "rev=%d|deadline=%s:%t|day=%s|", p.Revision, formatTimePtr(p.Deadline), deadlinePassed, in.now.Format(time.DateOnly))
+	for i, rec := range records {
+		part, sig, sub, err := s.resolvePlanPart(ctx, access, rec, walk, now)
+		if err != nil {
+			return nil, err
+		}
+		if sub != nil {
+			in.subPlans[i] = sub
+		}
+		in.parts = append(in.parts, part)
+		_, _ = fmt.Fprintf(h, "part=%s|req=%t|prereqs=%v|%s|", rec.ItemUUID, rec.Required, rec.Prerequisites, sig)
+	}
+	in.hash = hex.EncodeToString(h.Sum(nil))
 	return in, nil
 }
 
-// CachedPlanForecast returns the stored plan forecast when its inputs have not changed.
-func (s *Store) CachedPlanForecast(ctx context.Context, access AccessContext, now time.Time) (PlanForecastDTO, bool, error) {
-	in, err := s.loadPlanForecastInputs(ctx, access, now)
-	if err != nil || !in.current() {
-		return PlanForecastDTO{}, false, err
+// resolvePlanPart leaves a part without duration, which the forecast reports as missing, when it expired,
+// its link was revoked, or it is a plan that cannot be followed.
+func (s *Store) resolvePlanPart(ctx context.Context, access AccessContext, rec planPartRecord, walk *planWalk, now time.Time) (forecast.PlanPart, string, *planForecastInput, error) {
+	part := forecast.PlanPart{UUID: rec.ItemUUID, Required: rec.Required, Prerequisites: rec.Prerequisites}
+	if rec.Target == nil {
+		return part, "missing=expired", nil, nil
 	}
-	return in.prev.PlanForecastDTO, true, nil
+	if !rec.readableBy(access.OwnerUserID, access.Account) {
+		return part, "missing=revoked", nil, nil
+	}
+	part.Name = derefString(rec.Target.Name)
+	switch rec.Target.Kind {
+	case KindMeasurementProject:
+		resolved, sig, err := s.resolveMeasurementPlanPart(ctx, part, rec.Target.ID, now)
+		return resolved, fmt.Sprintf("itemRev=%d|%s", rec.Target.Revision, sig), nil, err
+	case KindPlan:
+		sub, err := s.loadSubPlanInput(ctx, *rec.Target, walk, now)
+		if err != nil || sub == nil {
+			return part, "missing=nested", nil, err
+		}
+		return part, "subplan=" + sub.hash, sub, nil
+	default:
+		return part, "kind=" + rec.Target.Kind, nil, nil
+	}
 }
 
-// ComputeAndStorePlanForecast verifies part access, runs real forecast.RunPlanForecast,
-// and stores a new forecast run only when inputs changed (returning cached otherwise).
-func (s *Store) ComputeAndStorePlanForecast(ctx context.Context, access AccessContext, now time.Time) (PlanForecastDTO, error) {
-	in, err := s.loadPlanForecastInputs(ctx, access, now)
-	if err != nil {
-		return PlanForecastDTO{}, err
+func (s *Store) loadSubPlanInput(ctx context.Context, target ItemRecord, walk *planWalk, now time.Time) (*planForecastInput, error) {
+	if walk.active[target.ID] {
+		return nil, nil
 	}
-	if in.current() {
-		return in.prev.PlanForecastDTO, nil
+	if in, ok := walk.loaded[target.ID]; ok {
+		return in, nil
 	}
-	p := in.plan
+	if len(walk.loaded) > maxNestedPlans {
+		return nil, nil
+	}
+	return s.loadPlanForecastInput(ctx, AccessContext{ItemID: target.ID, OwnerUserID: target.OwnerPrincipalID}, walk, now)
+}
 
-	horizon := now.UTC().AddDate(0, 0, forecast.MaxHorizonDays)
-	if p.Deadline != nil && p.Deadline.After(horizon) {
-		horizon = p.Deadline.UTC()
+// cachedPlanForecast returns the stored forecast when nothing it depends on has changed.
+func (s *Store) cachedPlanForecast(ctx context.Context, in *planForecastInput) (PlanForecastDTO, bool) {
+	prev, ok := s.loadLatestStoredPlanForecast(ctx, in.plan.ID)
+	return prev.PlanForecastDTO, ok && prev.Revision == in.plan.Revision && prev.InputHash == in.hash
+}
+
+// computePlanForecast simulates the plan and stores the result as its latest forecast.
+func (s *Store) computePlanForecast(ctx context.Context, in *planForecastInput) (PlanForecastDTO, error) {
+	if cached, ok := s.cachedPlanForecast(ctx, in); ok {
+		return cached, nil
 	}
-	res, err := forecast.RunPlanForecastContext(ctx, forecast.PlanInput{
-		AsOf:        now.UTC(),
-		Horizon:     horizon,
-		Deadline:    p.Deadline,
-		Seed:        p.Revision,
-		Simulations: forecast.DefaultSimulations,
-		Parts:       in.parts,
-	})
+	res, err := in.simulate(ctx, map[*planForecastInput]forecast.PlanForecastResult{})
 	if err != nil {
 		return PlanForecastDTO{}, translateForecastErr(err)
 	}
-
 	prevMedian := ""
-	if in.hasPrev {
-		prevMedian = in.prev.Median
+	if prev, ok := s.loadLatestStoredPlanForecast(ctx, in.plan.ID); ok {
+		prevMedian = prev.Median
 	}
-	out := buildPlanForecastDTO(p.Revision, res, prevMedian)
+	out := buildPlanForecastDTO(in.plan.Revision, res, prevMedian)
 	raw, err := json.Marshal(storedPlanForecast{PlanForecastDTO: out, InputHash: in.hash})
 	if err != nil {
 		return PlanForecastDTO{}, fmt.Errorf("marshal plan forecast: %w", err)
@@ -440,76 +597,45 @@ func (s *Store) ComputeAndStorePlanForecast(ctx context.Context, access AccessCo
 	if _, err := s.pool.Exec(ctx, `
 		INSERT INTO dw_plan_forecast_runs (uuid, item_id, plan_id, revision, as_of, result_json, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $5)
-	`, uuid.NewString(), access.ItemID, p.ID, p.Revision, now.UTC(), raw); err != nil {
+	`, uuid.NewString(), in.itemID, in.plan.ID, in.plan.Revision, in.now, raw); err != nil {
 		return PlanForecastDTO{}, fmt.Errorf("insert plan forecast run: %w", err)
 	}
 	return out, nil
 }
 
-func (s *Store) buildForecastPlanParts(
-	ctx context.Context, access AccessContext, p planRow, records []planPartRecord, now time.Time,
-) ([]forecast.PlanPart, func() string, error) {
-	parts := make([]forecast.PlanPart, 0, len(records))
-	h := sha256.New()
-	// Remaining time shrinks as days pass, so a stored forecast is good for its UTC day at most and
-	// never outlives the deadline it reports a chance for.
-	deadlinePassed := p.Deadline != nil && !p.Deadline.After(now)
-	_, _ = fmt.Fprintf(h, "day=%s|rev=%d|deadline=%s:%t|", now.UTC().Format(time.DateOnly), p.Revision, formatTimePtr(p.Deadline), deadlinePassed)
-
-	for _, rec := range records {
-		target, err := s.GetItemByUUID(ctx, rec.ItemUUID, now)
+// simulate runs nested plans first and feeds each result into its part. done shares results between parents.
+func (in *planForecastInput) simulate(ctx context.Context, done map[*planForecastInput]forecast.PlanForecastResult) (forecast.PlanForecastResult, error) {
+	if res, ok := done[in]; ok {
+		return res, nil
+	}
+	parts := slices.Clone(in.parts)
+	for i := range parts {
+		sub, ok := in.subPlans[i]
+		if !ok {
+			continue
+		}
+		res, err := sub.simulate(ctx, done)
 		if err != nil {
-			if isNotFoundProblem(err) {
-				// Expired or deleted plan part: report as missing instead of failing the whole plan with 404.
-				parts = append(parts, forecast.PlanPart{
-					UUID:          rec.ItemUUID,
-					Required:      rec.Required,
-					Prerequisites: rec.Prerequisites,
-				})
-				_, _ = fmt.Fprintf(h, "part=%s|req=%t|prereqs=%v|missing=expired|", rec.ItemUUID, rec.Required, rec.Prerequisites)
-				continue
-			}
-			return nil, nil, err
+			return forecast.PlanForecastResult{}, err
 		}
-		if err := s.verifyLinkedItemAccess(ctx, access, target, rec.LinkID); err != nil {
-			var prob *ProblemError
-			if errors.As(err, &prob) && prob.Status == 403 {
-				// Revoked/rotated link on a plan part: report as missing rather than breaking the whole plan.
-				parts = append(parts, forecast.PlanPart{
-					UUID:          rec.ItemUUID,
-					Required:      rec.Required,
-					Prerequisites: rec.Prerequisites,
-				})
-				_, _ = fmt.Fprintf(h, "part=%s|req=%t|prereqs=%v|missing=revoked|", rec.ItemUUID, rec.Required, rec.Prerequisites)
-				continue
-			}
-			return nil, nil, err
-		}
-		part, sig, err := s.resolvePlanPartInput(ctx, rec, target, now)
-		if err != nil {
-			return nil, nil, err
-		}
-		parts = append(parts, part)
-		_, _ = fmt.Fprintf(h, "part=%s|req=%t|prereqs=%v|itemRev=%d|%s|", rec.ItemUUID, rec.Required, rec.Prerequisites, target.Revision, sig)
+		applySubPlanResult(&parts[i], res, in.now)
 	}
-	return parts, func() string { return hex.EncodeToString(h.Sum(nil)) }, nil
-}
-
-func (s *Store) resolvePlanPartInput(ctx context.Context, rec planPartRecord, target ItemRecord, now time.Time) (forecast.PlanPart, string, error) {
-	part := forecast.PlanPart{
-		UUID:          rec.ItemUUID,
-		Name:          derefString(target.Name),
-		Required:      rec.Required,
-		Prerequisites: rec.Prerequisites,
+	horizon := in.now.AddDate(0, 0, forecast.MaxHorizonDays)
+	if in.plan.Deadline != nil && in.plan.Deadline.After(horizon) {
+		horizon = in.plan.Deadline.UTC()
 	}
-	switch target.Kind {
-	case KindMeasurementProject:
-		return s.resolveMeasurementPlanPart(ctx, part, target.ID, now)
-	case KindPlan:
-		return s.resolveSubPlanPart(ctx, part, target.ID, now)
-	default:
-		return part, "kind=" + target.Kind, nil
+	res, err := forecast.RunPlanForecastContext(ctx, forecast.PlanInput{
+		AsOf:        in.now,
+		Horizon:     horizon,
+		Deadline:    in.plan.Deadline,
+		Seed:        in.plan.Revision,
+		Simulations: forecast.DefaultSimulations,
+		Parts:       parts,
+	})
+	if err == nil {
+		done[in] = res
 	}
+	return res, err
 }
 
 func (s *Store) resolveMeasurementPlanPart(ctx context.Context, part forecast.PlanPart, itemID int64, now time.Time) (forecast.PlanPart, string, error) {
@@ -699,43 +825,22 @@ func durationRangeFromForecastRun(run ForecastRunDTO, now time.Time) (forecast.D
 	return forecast.DurationRange{}, false
 }
 
-func (s *Store) resolveSubPlanPart(ctx context.Context, part forecast.PlanPart, itemID int64, now time.Time) (forecast.PlanPart, string, error) {
-	var raw []byte
-	err := s.pool.QueryRow(ctx, `
-		SELECT result_json FROM dw_plan_forecast_runs
-		WHERE item_id = $1 ORDER BY revision DESC, id DESC LIMIT 1
-	`, itemID).Scan(&raw)
-	if err != nil {
-		return part, "subplan=none", nil
+func applySubPlanResult(part *forecast.PlanPart, res forecast.PlanForecastResult, now time.Time) {
+	if res.RequiredParts > 0 && res.CompletedParts == res.RequiredParts {
+		doneAt := res.ObservedProgress[len(res.ObservedProgress)-1].At
+		part.CompletedAt = &doneAt
+		return
 	}
-	var dto PlanForecastDTO
-	if json.Unmarshal(raw, &dto) != nil {
-		return part, "subplan=empty", nil
+	part.NeverFraction = res.HorizonMissFraction
+	if res.Percentiles.P50 == nil {
+		return
 	}
-	if dto.HorizonMissFraction != nil {
-		part.NeverFraction = min(1.0, max(0.0, *dto.HorizonMissFraction))
+	low, high := *res.Percentiles.P50, *res.Percentiles.P50
+	if res.CompletionInterval != nil {
+		low, high = res.CompletionInterval.Lower, res.CompletionInterval.Upper
 	}
-	if dto.Median == "" {
-		if part.NeverFraction >= 1.0 {
-			return part, fmt.Sprintf("subplan=%d:nf=1", dto.Revision), nil
-		}
-		return part, "subplan=empty", nil
-	}
-	p50, err := parseTimeRFC3339(dto.Median)
-	if err != nil {
-		return part, "subplan=bad", nil
-	}
-	low, high := p50, p50
-	if l, err := parseTimeRFC3339(dto.Lower); err == nil {
-		low = l
-	}
-	if u, err := parseTimeRFC3339(dto.Upper); err == nil {
-		high = u
-	}
-	dur := remainingDurationForUnfinishedWindow(low, p50, high, now)
+	dur := remainingDurationForUnfinishedWindow(low, *res.Percentiles.P50, high, now)
 	part.DurationDays = &dur
-	overdue := !high.After(now.UTC())
-	return part, fmt.Sprintf("subplan=%d:%s:%s:%s:nf=%.4f:od=%t", dto.Revision, dto.Lower, dto.Median, dto.Upper, part.NeverFraction, overdue), nil
 }
 
 func buildPlanForecastDTO(revision int64, res forecast.PlanForecastResult, prevMedian string) PlanForecastDTO {

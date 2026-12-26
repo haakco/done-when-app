@@ -4,6 +4,7 @@ import "./desktop.css";
 export interface ActionConfirmDialogProps {
   readonly label: string;
   readonly displayCommand: string;
+  readonly error?: string | null;
   readonly onRunOnce: () => void;
   readonly onAlwaysAllowThis: () => void;
   readonly onDeny: () => void;
@@ -12,6 +13,7 @@ export interface ActionConfirmDialogProps {
 export function ActionConfirmDialog({
   label,
   displayCommand,
+  error = null,
   onRunOnce,
   onAlwaysAllowThis,
   onDeny,
@@ -52,6 +54,12 @@ export function ActionConfirmDialog({
             again.
           </span>
         </div>
+
+        {error ? (
+          <p className="desktop-library-error" role="alert">
+            {error}
+          </p>
+        ) : null}
 
         <div className="desktop-btn-row">
           <button

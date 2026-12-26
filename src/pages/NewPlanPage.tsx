@@ -5,6 +5,7 @@ import { Field } from "../components/Field";
 import { WriteError } from "../components/ItemStates";
 import { WithData } from "../components/WithData";
 import type { DoneWhenData } from "../data";
+import { hostStorage } from "../lib/app-host";
 import { ownerPath } from "../lib/links";
 
 const NEW_PLAN_DRAFT_KEY = "done-when:draft:new-plan";
@@ -12,7 +13,7 @@ const NEW_PLAN_DRAFT_KEY = "done-when:draft:new-plan";
 function readPlanDraft(): string {
   if (typeof window === "undefined") return "";
   try {
-    return window.sessionStorage.getItem(NEW_PLAN_DRAFT_KEY) ?? "";
+    return hostStorage(window.sessionStorage).getItem(NEW_PLAN_DRAFT_KEY) ?? "";
   } catch {
     return "";
   }
@@ -21,8 +22,9 @@ function readPlanDraft(): string {
 function savePlanDraft(value: string): void {
   if (typeof window === "undefined") return;
   try {
-    if (value) window.sessionStorage.setItem(NEW_PLAN_DRAFT_KEY, value);
-    else window.sessionStorage.removeItem(NEW_PLAN_DRAFT_KEY);
+    const storage = hostStorage(window.sessionStorage);
+    if (value) storage.setItem(NEW_PLAN_DRAFT_KEY, value);
+    else storage.removeItem(NEW_PLAN_DRAFT_KEY);
   } catch {
     // Storage unavailable; keep draft in memory.
   }

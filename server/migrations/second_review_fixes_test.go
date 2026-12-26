@@ -25,6 +25,7 @@ func TestMigration007RepairsPopulatedDatabase(t *testing.T) {
 		}
 	}
 	exec("schema_migrations", createMigrationsTableSQL)
+	preApplied := 0
 	for _, name := range names {
 		if name >= secondReviewMigration {
 			continue
@@ -35,6 +36,7 @@ func TestMigration007RepairsPopulatedDatabase(t *testing.T) {
 		}
 		exec(name, string(body))
 		exec("record "+name, `INSERT INTO schema_migrations (name, applied_at) VALUES ($1, now())`, name)
+		preApplied++
 	}
 
 	day := func(n int) time.Time { return time.Date(2026, 6, n, 0, 0, 0, 0, time.UTC) }
@@ -74,8 +76,9 @@ func TestMigration007RepairsPopulatedDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("apply 007: %v", err)
 	}
-	if applied != 1 {
-		t.Fatalf("applied %d migrations, want only 007", applied)
+	wantApplied := len(names) - preApplied
+	if applied != wantApplied {
+		t.Fatalf("applied %d migrations, want %d (007 and later)", applied, wantApplied)
 	}
 
 	for id, want := range map[int64]int64{1: 1, 2: 1, 3: 2} {

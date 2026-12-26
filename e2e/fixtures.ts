@@ -1,4 +1,5 @@
-import { test as base, type BrowserContext, type Page } from "@playwright/test";
+import { buffer } from "node:stream/consumers";
+import { test as base, type BrowserContext, type Download, type Page } from "@playwright/test";
 import { FAKE_API_PATH, FakeCustd, type FakeCustdOptions } from "./fake-custd";
 
 export const ORIGIN = `http://127.0.0.1:${process.env.E2E_PORT ?? "4173"}`;
@@ -60,4 +61,9 @@ export async function copyShareUrl(page: Page): Promise<string> {
   await page.getByRole("button", { name: "Share view-only link", exact: true }).click();
   await page.getByText("View-only link copied.").waitFor();
   return page.evaluate(() => navigator.clipboard.readText());
+}
+
+/** The bytes of a downloaded file; unlike its path, these also reach a test whose browser runs elsewhere. */
+export async function downloadedBytes(download: Download): Promise<Buffer> {
+  return buffer(await download.createReadStream());
 }

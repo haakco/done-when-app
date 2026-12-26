@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -102,8 +103,13 @@ pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> ClientResult<()> 
     {
         fs::create_dir_all(parent)?;
     }
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let mut temp = path.as_os_str().to_os_string();
-    temp.push(format!(".{}.tmp", std::process::id()));
+    temp.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
     let temp = PathBuf::from(temp);
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);

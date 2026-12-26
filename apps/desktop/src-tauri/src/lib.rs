@@ -3,28 +3,34 @@
 
 mod meetings;
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 
 use done_when_client::DEFAULT_HOST;
 use done_when_desktop_logic::{
     ActionDescription, ActionExecutionResult, ActionRuleStore, ActionSource, ActionSpec,
-    ActionsInventory, OverlaySettings, actions_inventory as build_actions_inventory,
+    ActionsInventory, DesktopConfig, OverlaySettings, actions_inventory as build_actions_inventory,
     approve_action as approve_spec, authorize_action_execution, block_action as block_spec,
-    describe_action as describe_spec, execute_action, load_action_rule_store,
-    load_overlay_settings, reset_to_meeting_hud, resolve_desktop_host, sanitize_summary_filename,
-    save_action_rule_store, save_overlay_settings as persist_overlay_settings,
-    set_allow_everything_checked, validate_summary_save_path,
+    describe_action as describe_spec, execute_action, load_action_rule_store, load_desktop_config,
+    load_overlay_settings, reset_to_meeting_hud, resolve_desktop_host, sanitize_export_filename,
+    sanitize_summary_filename, save_action_rule_store, save_desktop_config,
+    save_overlay_settings as persist_overlay_settings, set_allow_everything_checked,
+    validate_summary_save_path, write_new_file,
 };
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, Submenu};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+use tauri::webview::NewWindowResponse;
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Url, WebviewWindow,
+    WebviewWindowBuilder,
+};
 
 const OVERLAY_FILE_NAME: &str = "overlay-settings.json";
 const ACTION_RULES_FILE_NAME: &str = "action-rules.json";
 const DESKTOP_CONFIG_FILE_NAME: &str = "desktop-config.json";
 const DONE_WHEN_HOST_ENV: &str = "DONE_WHEN_HOST";
+const MAIN_WINDOW_LABEL: &str = "main";
 const SUMMARY_DIR_NAME: &str = "DoneWhen";
 const MENU_ID_DISABLE_CLICK_THROUGH: &str = "disable-click-through";
 const CLICK_THROUGH_DISABLED_EVENT: &str = "desktop:click-through-disabled";
@@ -131,7 +137,7 @@ fn current_platform_capabilities() -> PlatformCapabilities {
     }
 }
 
-fn config_file_path(app: &AppHandle, file_name: &str) -> Result<PathBuf, String> {
+pub(crate) fn config_file_path(app: &AppHandle, file_name: &str) -> Result<PathBuf, String> {
     let dir = app
         .path()
         .app_config_dir()
@@ -139,7 +145,7 @@ fn config_file_path(app: &AppHandle, file_name: &str) -> Result<PathBuf, String>
     Ok(dir.join(file_name))
 }
 
-fn app_data_dir_path(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn app_data_dir_path(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
         .map_err(|err| format!("Failed to resolve app data directory: {err}"))
@@ -159,16 +165,34 @@ fn allowed_summary_roots(app: &AppHandle) -> Vec<PathBuf> {
     roots
 }
 
-fn active_desktop_host(app: &AppHandle) -> Result<String, String> {
+pub(crate) fn active_desktop_host(app: &AppHandle) -> Result<String, String> {
     let path = config_file_path(app, DESKTOP_CONFIG_FILE_NAME)?;
     let env_host = std::env::var(DONE_WHEN_HOST_ENV).ok();
     resolve_desktop_host(env_host.as_deref(), &path, DEFAULT_HOST).map_err(|err| err.to_string())
 }
 
-fn open_system_browser(url: &str) -> Result<(), String> {
+/// Applies one change to the desktop config file; the lock keeps two commands from losing
+/// each other's change.
+pub(crate) fn update_desktop_config(
+    app: &AppHandle,
+    change: impl FnOnce(&mut DesktopConfig),
+) -> Result<(), String> {
+    static CONFIG_WRITES: Mutex<()> = Mutex::new(());
+    let _guard = CONFIG_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    let path = config_file_path(app, DESKTOP_CONFIG_FILE_NAME)?;
+    let saved = load_desktop_config(&path, DEFAULT_HOST).map_err(|err| err.to_string())?;
+    let mut next = saved.clone();
+    change(&mut next);
+    if next != saved {
+        save_desktop_config(&path, &next).map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn open_system_browser(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err("Refusing to open non-HTTP sign-in URL.".to_owned());
+        return Err("Refusing to open a link that is not http or https.".to_owned());
     }
 
     #[cfg(target_os = "macos")]
@@ -199,7 +223,49 @@ fn open_system_browser(url: &str) -> Result<(), String> {
     }
 }
 
-async fn run_blocking<T, F>(task: F) -> Result<T, String>
+/// Whether the main window may load `url`. Only the bundled app may, so a sign-in page or
+/// link can never replace it.
+#[must_use]
+pub fn is_app_url(url: &Url) -> bool {
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        // Windows serves the bundled app from this local origin.
+        "http" | "https" => cfg!(windows) && url.host_str() == Some("tauri.localhost"),
+        "about" => true,
+        _ => false,
+    }
+}
+
+fn open_outside_app(url: &Url) {
+    if let Err(err) = open_system_browser(url.as_str()) {
+        eprintln!("done-when-desktop did not open a link: {err}");
+    }
+}
+
+fn open_main_window(app: &tauri::App) -> tauri::Result<WebviewWindow> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == MAIN_WINDOW_LABEL)
+        .ok_or(tauri::Error::WindowNotFound)?;
+    WebviewWindowBuilder::from_config(app, config)?
+        .on_navigation(|url| {
+            let stays_in_app = is_app_url(url);
+            if !stays_in_app {
+                open_outside_app(url);
+            }
+            stays_in_app
+        })
+        .on_new_window(|url, _features| {
+            open_outside_app(&url);
+            NewWindowResponse::Deny
+        })
+        .build()
+}
+
+pub(crate) async fn run_blocking<T, F>(task: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
@@ -207,6 +273,12 @@ where
     tauri::async_runtime::spawn_blocking(task)
         .await
         .map_err(|err| format!("desktop task failed: {err}"))?
+}
+
+/// The host in use, without a network call, so the page can pick that host's stored work first.
+#[tauri::command]
+fn desktop_active_host(app: AppHandle) -> Result<String, String> {
+    active_desktop_host(&app)
 }
 
 #[tauri::command]
@@ -254,7 +326,6 @@ fn snap_right_quarter(window: WebviewWindow) -> Result<(), String> {
             "Window positioning is not supported on this platform.".to_owned()
         }));
     }
-
     let monitor = window
         .current_monitor()
         .map_err(|err| format!("failed to query current monitor: {err}"))?
@@ -362,9 +433,14 @@ fn delete_action_rule(app: AppHandle, rule_id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_allow_everything(app: AppHandle, enabled: bool, confirmed: bool) -> Result<(), String> {
+fn set_allow_everything(
+    app: AppHandle,
+    enabled: bool,
+    confirmed: Option<bool>,
+) -> Result<(), String> {
     change_action_rules(&app, |store| {
-        set_allow_everything_checked(store, enabled, confirmed).map_err(|err| err.to_string())
+        set_allow_everything_checked(store, enabled, confirmed.unwrap_or(false))
+            .map_err(|err| err.to_string())
     })
 }
 
@@ -379,39 +455,62 @@ fn describe_action(app: AppHandle, spec: ActionSpec) -> Result<ActionDescription
 fn actions_inventory(
     app: AppHandle,
     sources: Vec<ActionSource>,
-    only_will_ask: bool,
+    only_will_ask: Option<bool>,
 ) -> Result<ActionsInventory, String> {
     let path = config_file_path(&app, ACTION_RULES_FILE_NAME)?;
     let store = load_action_rule_store(&path).map_err(|err| err.to_string())?;
-    Ok(build_actions_inventory(&sources, &store, only_will_ask))
+    Ok(build_actions_inventory(
+        &sources,
+        &store,
+        only_will_ask.unwrap_or(false),
+    ))
 }
 
+/// Runs an approved action off the main thread, so the window keeps working until it ends.
 #[tauri::command]
-fn run_action(
+async fn run_action(
     app: AppHandle,
     spec: ActionSpec,
     allow_once: bool,
     confirmed: Option<bool>,
 ) -> Result<ActionExecutionResult, String> {
     let path = config_file_path(&app, ACTION_RULES_FILE_NAME)?;
-    let store = load_action_rule_store(&path).map_err(|err| err.to_string())?;
-    authorize_action_execution(&spec, &store, allow_once, confirmed.unwrap_or(false))
-        .map_err(|err| err.to_string())?;
-    execute_action(&spec).map_err(|err| err.to_string())
+    run_blocking(move || {
+        let store = load_action_rule_store(&path).map_err(|err| err.to_string())?;
+        authorize_action_execution(&spec, &store, allow_once, confirmed.unwrap_or(false))
+            .map_err(|err| err.to_string())?;
+        execute_action(&spec).map_err(|err| err.to_string())
+    })
+    .await
 }
 
+/// Saves a summary without replacing an existing file and returns the path written.
 #[tauri::command]
-fn save_summary_markdown(app: AppHandle, path: String, markdown: String) -> Result<(), String> {
+fn save_summary_markdown(app: AppHandle, path: String, markdown: String) -> Result<String, String> {
     let roots = allowed_summary_roots(&app);
     let target = validate_summary_save_path(&path, &roots).map_err(|err| err.to_string())?;
-    if let Some(parent) = target.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("failed to create directory {}: {err}", parent.display()))?;
-    }
-    fs::write(&target, markdown)
-        .map_err(|err| format!("failed to write summary {}: {err}", target.display()))
+    let saved = write_new_file(&target, markdown.as_bytes()).map_err(|err| err.to_string())?;
+    Ok(saved.to_string_lossy().into_owned())
+}
+
+/// Saves an exported document in the Downloads folder and returns the path written.
+#[tauri::command]
+async fn desktop_save_export(
+    app: AppHandle,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    let name = sanitize_export_filename(&file_name).map_err(|err| err.to_string())?;
+    let target = app
+        .path()
+        .download_dir()
+        .map_err(|err| format!("Could not find the Downloads folder: {err}"))?
+        .join(name);
+    run_blocking(move || {
+        let saved = write_new_file(&target, &bytes).map_err(|err| err.to_string())?;
+        Ok(saved.to_string_lossy().into_owned())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -484,7 +583,22 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
                 &PredefinedMenuItem::quit(app, None)?,
             ],
         )?;
-        Menu::with_items(app, &[&app_menu, &window_menu])
+        // macOS sends Cmd+C, Cmd+V and Cmd+Z to the page only through these menu items.
+        let edit_menu = Submenu::with_items(
+            app,
+            "Edit",
+            true,
+            &[
+                &PredefinedMenuItem::undo(app, None)?,
+                &PredefinedMenuItem::redo(app, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::cut(app, None)?,
+                &PredefinedMenuItem::copy(app, None)?,
+                &PredefinedMenuItem::paste(app, None)?,
+                &PredefinedMenuItem::select_all(app, None)?,
+            ],
+        )?;
+        Menu::with_items(app, &[&app_menu, &edit_menu, &window_menu])
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -494,7 +608,7 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 fn disable_click_through_escape_hatch(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = window.set_ignore_cursor_events(false);
     }
     if let Ok(path) = config_file_path(app, OVERLAY_FILE_NAME)
@@ -518,8 +632,8 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            if let Some(window) = app.get_webview_window("main")
-                && let Ok(path) = config_file_path(app.handle(), OVERLAY_FILE_NAME)
+            let window = open_main_window(app)?;
+            if let Ok(path) = config_file_path(app.handle(), OVERLAY_FILE_NAME)
                 && let Ok(settings) = load_overlay_settings(&path)
             {
                 apply_overlay_window_flags(&window, &settings);
@@ -542,7 +656,9 @@ pub fn run() {
             actions_inventory,
             run_action,
             save_summary_markdown,
+            desktop_save_export,
             reveal_in_file_manager,
+            desktop_active_host,
             desktop_default_summary_path,
             meetings::set_desktop_host,
             meetings::desktop_get_session,
@@ -566,7 +682,42 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_right_quarter_rect, detect_wayland};
+    use super::{
+        ActionExecutionResult, ActionSpec, AppHandle, Url, compute_right_quarter_rect,
+        detect_wayland, is_app_url, run_action,
+    };
+
+    #[test]
+    fn the_window_never_leaves_the_bundled_app() {
+        let app_origin = if cfg!(windows) {
+            "http://tauri.localhost/meetings"
+        } else {
+            "tauri://localhost/meetings"
+        };
+        assert!(is_app_url(&Url::parse(app_origin).unwrap()));
+        for outside in [
+            "https://done-when.auth.custd.com/login",
+            "https://done-when.custd.dev/",
+            "https://tauri.localhost.evil.example/",
+            "tauri://evil/",
+            "file:///etc/passwd",
+            "data:text/html,x",
+        ] {
+            assert!(!is_app_url(&Url::parse(outside).unwrap()), "{outside}");
+        }
+    }
+
+    /// A command that returns a plain `Result` runs on the main thread and freezes the window.
+    #[test]
+    fn running_an_action_does_not_hold_the_main_thread() {
+        fn assert_async<C, F>(_command: C)
+        where
+            C: Fn(AppHandle, ActionSpec, bool, Option<bool>) -> F,
+            F: Future<Output = Result<ActionExecutionResult, String>> + Send,
+        {
+        }
+        assert_async(run_action);
+    }
 
     #[test]
     fn wayland_detection_checks_display_and_session_type() {

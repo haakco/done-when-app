@@ -272,7 +272,7 @@ func (h *Handler) handleAddModelVersion(w http.ResponseWriter, r *http.Request) 
 	if !decodeJSONBody(w, r, &req) {
 		return
 	}
-	if _, err := h.svc.Store().AddModelVersion(r.Context(), access.ItemID, req, h.svc.Now()); err != nil {
+	if _, err := h.svc.Store().AddModelVersion(r.Context(), access, req, h.svc.Now()); err != nil {
 		h.writeErr(w, r, err)
 		return
 	}

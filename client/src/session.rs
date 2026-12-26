@@ -24,10 +24,12 @@ pub const REALTIME_BASE_URL_ENV: &str = "DONE_WHEN_REALTIME_BASE_URL";
 pub const CUSTD_API_URL_ENV: &str = "CUSTD_API_URL";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CARD_BYTES: u64 = 4 << 20;
+/// Local database owner key used while nobody is signed in and no owner token is set.
+pub const ANONYMOUS_OWNER_KEY: &str = "anonymous";
 /// `email` lets the server read the verified address that alerts are sent to.
 const SIGN_IN_SCOPES: [&str; 4] = ["openid", "profile", "email", "offline_access"];
 /// Local-database owner key used while nobody is signed in and no owner link is set.
-pub(crate) const ANONYMOUS_IDENTITY: &str = "anonymous";
+pub(crate) const ANONYMOUS_IDENTITY: &str = ANONYMOUS_OWNER_KEY;
 const EXPIRED_SIGN_IN: &str =
     "your sign-in has expired; sign in again, or sign out to carry on without an account";
 const OPAQUE_ACCOUNT_PREFIX: &str = "account:tok:";
@@ -67,6 +69,7 @@ pub struct ClientSession {
     api_base_url: Option<String>,
     realtime_base_url: Option<String>,
     owner_token: Option<String>,
+    known_client_id: Option<String>,
     discovery: OnceLock<HostedAppDiscovery>,
     /// One instance per session, because it lets only one caller refresh at a time.
     native: OnceLock<NativeSignIn>,
@@ -98,6 +101,7 @@ impl ClientSession {
             api_base_url: None,
             realtime_base_url: None,
             owner_token: None,
+            known_client_id: None,
             discovery: OnceLock::new(),
             native: OnceLock::new(),
             identities: IdentityRecord::default(),
@@ -139,6 +143,15 @@ impl ClientSession {
         } else {
             Some(trimmed)
         };
+        self
+    }
+
+    /// Native sign-in client id seen earlier for this host. It lets the credential store be
+    /// read without the network, so an offline session still knows whose data it is.
+    pub fn with_known_client_id(mut self, client_id: Option<String>) -> Self {
+        self.known_client_id = client_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
         self
     }
 
@@ -237,9 +250,26 @@ impl ClientSession {
     /// signed in. A sign-in that exists but cannot be used is an error, never `None`, so a
     /// caller cannot fall back to a weaker identity by accident.
     pub fn access_token(&self) -> ClientResult<Option<String>> {
+        let account = self.account()?;
+        if account.is_none()
+            && let Some(client_id) = self.known_or_cached_client_id()
+        {
+            match self.token_store.load(&client_id) {
+                Ok(None) => return Ok(None),
+                Ok(Some(_)) => {}
+                Err(err) if self.known_client_id.is_none() && is_keyring_service_absent(&err) => {
+                    return Ok(None);
+                }
+                Err(err) => {
+                    return Err(ClientError::SignIn(format!(
+                        "the saved sign-in could not be read: {err}"
+                    )));
+                }
+            }
+        }
         let native = match self.discovery() {
             Ok(discovery) => discovery.native_sign_in.clone(),
-            Err(err) if self.can_work_without_discovery(&err) && self.account()?.is_none() => {
+            Err(err) if self.can_work_without_discovery(&err) && account.is_none() => {
                 return Ok(None);
             }
             Err(err) => return Err(err),
@@ -247,17 +277,21 @@ impl ClientSession {
         let Some(native) = native else {
             return Ok(None);
         };
-        let account = self.account()?;
         match (self.token_store.load(&native.client_id), &account) {
             (Ok(Some(_)), _) => {}
-            (_, None) => return Ok(None),
-            (Ok(None), Some(_)) => {
-                return Err(ClientError::SignIn(EXPIRED_SIGN_IN.into()));
+            (Err(err), None)
+                if self.known_client_id.is_none() && is_keyring_service_absent(&err) =>
+            {
+                return Ok(None);
             }
-            (Err(err), Some(_)) => {
+            (Err(err), _) => {
                 return Err(ClientError::SignIn(format!(
                     "the saved sign-in could not be read: {err}"
                 )));
+            }
+            (Ok(None), None) => return Ok(None),
+            (Ok(None), Some(_)) => {
+                return Err(ClientError::SignIn(EXPIRED_SIGN_IN.into()));
             }
         }
         let token = self
@@ -273,6 +307,14 @@ impl ClientSession {
             return Err(ClientError::AccountChanged);
         }
         Ok(Some(token))
+    }
+
+    fn known_or_cached_client_id(&self) -> Option<String> {
+        self.discovery
+            .get()
+            .and_then(discovered_client_id)
+            .or_else(|| self.identities.load(&self.host).client_id)
+            .or_else(|| self.known_client_id.clone())
     }
 
     /// Whether a discovery failure still leaves a usable API: either the API lives elsewhere,
@@ -306,6 +348,7 @@ impl ClientSession {
             .get()
             .and_then(discovered_client_id)
             .or_else(|| known.client_id.clone())
+            .or_else(|| self.known_client_id.clone())
             .or_else(discovered)
         else {
             return Ok(known.account);
@@ -315,7 +358,24 @@ impl ClientSession {
                 &stored.access_token,
                 known.account.as_deref(),
             )),
-            _ => known.account,
+            Ok(Some(_)) => {
+                return Err(ClientError::SignIn(
+                    "the stored credential has no access token".to_owned(),
+                ));
+            }
+            Ok(None) => known.account,
+            Err(err)
+                if known.account.is_none()
+                    && self.known_client_id.is_none()
+                    && is_keyring_service_absent(&err) =>
+            {
+                None
+            }
+            Err(err) => {
+                return Err(ClientError::SignIn(format!(
+                    "the saved sign-in could not be read: {err}"
+                )));
+            }
         };
         self.identities.save(
             &self.host,
@@ -418,21 +478,27 @@ impl ClientSession {
     /// the host is unreachable and was never seen, says so instead of claiming success.
     fn clear_sign_in(&self) -> ClientResult<()> {
         let known = self.identities.load(&self.host);
+        let fallback_client_id = known
+            .client_id
+            .clone()
+            .or_else(|| self.known_client_id.clone());
         let discovered = match self.discovery() {
             Ok(discovery) => discovered_client_id(discovery),
-            Err(_) if known.client_id.is_some() => None,
+            Err(_) if fallback_client_id.is_some() => None,
             Err(err) => return Err(err),
         };
-        for client_id in [known.client_id.as_ref(), discovered.as_ref()]
+        for client_id in [fallback_client_id.as_ref(), discovered.as_ref()]
             .into_iter()
             .flatten()
         {
-            self.token_store.clear(client_id)?;
+            self.token_store
+                .clear(client_id)
+                .map_err(|err| ClientError::SignIn(err.to_string()))?;
         }
         self.identities.save(
             &self.host,
             &KnownIdentity {
-                client_id: discovered.or(known.client_id),
+                client_id: discovered.or(fallback_client_id),
                 account: None,
             },
         )?;
@@ -543,6 +609,16 @@ fn discovered_client_id(discovery: &HostedAppDiscovery) -> Option<String> {
         .native_sign_in
         .as_ref()
         .map(|native| native.client_id.clone())
+}
+
+/// On headless Linux machines with no Secret Service daemon (`org.freedesktop.secrets`), anonymous
+/// commands must still work when no account has ever signed in on this host. A locked or failing
+/// keyring still fails closed.
+fn is_keyring_service_absent(err: &custd_sdk::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("org.freedesktop.DBus.Error.ServiceUnknown")
+        || msg.contains("org.freedesktop.secrets")
+        || msg.contains("Cannot autolaunch D-Bus")
 }
 
 fn extract_jwt_subject(token: &str) -> Option<String> {
@@ -699,5 +775,42 @@ mod tests {
             Some("https://custd-api.test".into())
         );
         assert_eq!(resolve_realtime_env_override(None, |_| None), None);
+    }
+
+    struct LockedStore;
+
+    impl TokenStore for LockedStore {
+        fn load(&self, _account: &str) -> custd_sdk::Result<Option<StoredTokens>> {
+            Err(custd_sdk::Error::Transport("keychain is locked".into()))
+        }
+        fn save(&self, _account: &str, _tokens: &StoredTokens) -> custd_sdk::Result<()> {
+            Err(custd_sdk::Error::Transport("keychain is locked".into()))
+        }
+        fn clear(&self, _account: &str) -> custd_sdk::Result<()> {
+            Err(custd_sdk::Error::Transport("keychain is locked".into()))
+        }
+    }
+
+    #[test]
+    fn only_a_missing_credential_counts_as_signed_out() {
+        let session = |store: Arc<dyn TokenStore>| {
+            ClientSession::with_token_store("http://127.0.0.1:1", store)
+                .with_known_client_id(Some("done-when-native".into()))
+        };
+        let signed_out = session(Arc::new(custd_sdk::MemoryTokenStore::default()));
+        assert_eq!(signed_out.access_token().unwrap(), None);
+        assert_eq!(signed_out.owner_identity().unwrap(), ANONYMOUS_OWNER_KEY);
+
+        let locked = session(Arc::new(LockedStore));
+        let tmp = std::env::temp_dir();
+        for error in [
+            locked.access_token().unwrap_err(),
+            locked.owner_identity().unwrap_err(),
+            locked.items_client().unwrap_err(),
+            locked.sign_out(&tmp, UnsentWork::Keep).unwrap_err(),
+        ] {
+            assert!(matches!(error, ClientError::SignIn(_)), "{error}");
+            assert!(!error.is_network());
+        }
     }
 }

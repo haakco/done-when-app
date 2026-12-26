@@ -91,6 +91,7 @@ const (
 	MaxStaleDays             = MaxIdleExpirySeconds/86400 - 1 // An idle item must outlive its stale alert by a day.
 	MaxMeasurementsPerBatch  = 1000
 	MaxForecastObservations  = 10000
+	MaxEstimatesPerItem      = 1000
 	DefaultRetainRunsPerItem = 50
 	DefaultRunRetentionAge   = 90 * 24 * time.Hour
 	MaxCollectionEntries     = 100
@@ -217,6 +218,13 @@ type AccessContext struct {
 	OwnerUserID *string
 	Account     *AccountIdentity
 	IsReadOnly  bool
+	// ViaPlan marks a part opened through its plan, which must never hand out tokens for other items.
+	ViaPlan bool
+}
+
+// callerOwnsItem reports whether the signed-in caller owns the item, whatever link they also hold.
+func (a AccessContext) callerOwnsItem() bool {
+	return a.Account != nil && a.OwnerUserID != nil && *a.OwnerUserID != "" && a.Account.PrincipalID == *a.OwnerUserID
 }
 
 // ItemDTO mirrors AppItem.
@@ -827,10 +835,11 @@ type CreateTargetRequest struct {
 
 // CreateModelRequest mirrors AppModelCreate.
 type CreateModelRequest struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	Quantities  json.RawMessage `json:"quantities,omitempty"`
-	Note        string          `json:"note,omitempty"`
+	Name          string          `json:"name"`
+	Description   string          `json:"description,omitempty"`
+	Quantities    json.RawMessage `json:"quantities,omitempty"`
+	Note          string          `json:"note,omitempty"`
+	copyLinksFrom int64           // version whose source links a copy keeps
 }
 
 // UpdateSettingsRequest mirrors AppItemSettingsRequest.
@@ -943,9 +952,12 @@ type PlanUpdateRequest struct {
 
 // ModelVersionCreateRequest mirrors AppModelVersionCreateRequest.
 type ModelVersionCreateRequest struct {
-	Quantities   json.RawMessage `json:"quantities"`
-	CounterLinks []string        `json:"counterLinks,omitempty"`
-	Note         string          `json:"note,omitempty"`
+	Quantities json.RawMessage `json:"quantities"`
+	// CounterLinks adds links to the ones kept from the previous version. An empty list drops them all.
+	CounterLinks []string `json:"counterLinks,omitempty"`
+	// ExpectedVersion is the latest version the editor saw, 0 for none. Omitted skips the check.
+	ExpectedVersion *int   `json:"expectedVersion,omitempty"`
+	Note            string `json:"note,omitempty"`
 }
 
 // ModelCopyRequest mirrors AppModelCopyRequest.

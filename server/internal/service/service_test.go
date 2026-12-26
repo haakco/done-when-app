@@ -452,7 +452,6 @@ func TestServiceInvariants(t *testing.T) {
 			t.Fatalf("%s err = %v, want ErrInvalidInput", name, err)
 		}
 	}
-
 	// Rating validation rejects out-of-range scores.
 	badScore := 11
 	if _, _, err := svc.UpdateRatings(ctx, owner, run.ID, []model.RatingUpdate{{Path: "close/rate", Participant: "Alex", Score: &badScore}}); !errors.Is(err, model.ErrInvalidInput) {

@@ -12,7 +12,7 @@ import { ItemFailed } from "../ItemStates";
 import { MeetingTypePage } from "../../pages/MeetingTypePage";
 import { MeetingLibraryPage } from "../../pages/MeetingLibraryPage";
 import { NewMeetingPage } from "../../pages/NewMeetingPage";
-import { GuardedPlanView } from "../../pages/ItemPage";
+import { PlanView } from "../../pages/PlanView";
 import { MeetingHudApiClient } from "../../data/meeting-hud-api";
 import type { DoneWhenData } from "../../data";
 import type { AppItemRead } from "@haakco/custd-sdk/browser";
@@ -313,7 +313,7 @@ describe("F41 canonical QuickCreateMeetingForm shared by NewMeetingPage and Meet
   });
 });
 
-describe("F27 GuardedPlanView preserves unsaved plan edits across background refetches", () => {
+describe("F27 PlanView preserves unsaved plan edits across background refetches", () => {
   it("keeps unsaved deadline edits when background polling bumps plan.revision", () => {
     const makePlanRead = (revision: number, deadline?: string): AppItemRead => ({
       item: {
@@ -364,7 +364,7 @@ describe("F27 GuardedPlanView preserves unsaved plan edits across background ref
       <CustdHostedAppProvider>
         <QueryClientProvider client={queryClient}>
           <MemoryRouter>
-            <GuardedPlanView
+            <PlanView
               data={data}
               access="own-tok"
               read={makePlanRead(1)}
@@ -387,7 +387,7 @@ describe("F27 GuardedPlanView preserves unsaved plan edits across background ref
       <CustdHostedAppProvider>
         <QueryClientProvider client={queryClient}>
           <MemoryRouter>
-            <GuardedPlanView
+            <PlanView
               data={data}
               access="own-tok"
               read={makePlanRead(2, "2027-03-01T23:59:59Z")}

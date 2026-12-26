@@ -3,26 +3,30 @@ import { Link, useNavigate, useParams } from "react-router";
 import { ConfirmPanel } from "../components/ConfirmPanel";
 import { CopyButton } from "../components/CopyButton";
 import {
-  createDesktopBridge,
-  isTauriDesktop,
+  getDesktopBridge,
   type DesktopBridge,
 } from "../components/desktop/desktop-bridge";
 import {
   MeetingHudApiClient,
   useMeetingMutations,
   useMeetingRun,
-  type RunRatingDto,
 } from "../data/meeting-hud-api";
 import { WithMeetingClient } from "../components/hud/use-meeting-session-client";
-import { exportFileName, workbookCsv, type Workbook } from "../lib/exports";
+import { exportFileName, workbookCsv } from "../lib/exports";
+import { absoluteUrl } from "../lib/links";
+import { meetingWorkbook } from "../lib/meeting-export";
+import { deriveRatingsByPath } from "../components/hud/hud-helpers";
 import {
+  applyingRollCall,
   computeMeetingElapsedTimes,
   fmtMs,
   formatWeight,
   getCompletedPaths,
+  notesOutsideAgenda,
   parseMeetingYaml,
+  ratingText,
   renderMarkdown,
-  type RatingsByPath,
+  type ExportInput,
   type RunNote,
   type TimingEvent,
 } from "../lib/meeting-hud-core";
@@ -40,77 +44,12 @@ function formatTimestamp(iso: string): string {
   }).format(new Date(ms));
 }
 
-function toRatingsByPath(ratings: readonly RunRatingDto[]): RatingsByPath {
-  const map: Record<string, Record<string, number>> = {};
-  for (const entry of ratings) {
-    const bucket = (map[entry.path] ??= {});
-    bucket[entry.participant] = entry.score;
-  }
-  return map;
-}
-
 function outcomeSentence(isCompleted: boolean, actualMs: number, plannedMs: number): string {
   if (!isCompleted) return "Run in progress";
   const diffMs = actualMs - plannedMs;
   if (Math.abs(diffMs) < 30_000) return "Finished on time";
   if (diffMs < 0) return `Finished ${fmtMs(Math.abs(diffMs))} under plan`;
   return `Finished ${fmtMs(diffMs)} over plan`;
-}
-
-function buildRunWorkbook(
-  title: string,
-  startedAt: string,
-  finishedAt: string,
-  plannedMinutes: number,
-  actualSeconds: number,
-  outcome: string,
-  rows: readonly {
-    readonly section: string;
-    readonly item: string;
-    readonly kind: string;
-    readonly done: boolean;
-    readonly elapsedSeconds: number;
-    readonly notes: string;
-  }[],
-): Workbook {
-  return {
-    sheets: [
-      {
-        name: "Agenda",
-        columns: [
-          { header: "Section", kind: "text", width: 24 },
-          { header: "Item", kind: "text", width: 32 },
-          { header: "Kind", kind: "text", width: 10 },
-          { header: "Completed", kind: "auto", width: 12 },
-          { header: "Elapsed seconds", kind: "number", width: 16 },
-          { header: "Notes", kind: "text", width: 40 },
-        ],
-        rows: rows.map((row) => [
-          row.section,
-          row.item,
-          row.kind,
-          row.done,
-          row.elapsedSeconds,
-          row.notes,
-        ]),
-      },
-      {
-        name: "Summary",
-        columns: [
-          { header: "Field", kind: "text", width: 24 },
-          { header: "Value", kind: "auto", width: 48 },
-        ],
-        rows: [
-          ["Title", title],
-          ["Outcome", outcome],
-          ["Started at", new Date(startedAt)],
-          ["Finished at", new Date(finishedAt)],
-          ["Planned minutes", plannedMinutes],
-          ["Actual seconds", actualSeconds],
-        ],
-      },
-    ],
-  };
 }
 
 export interface MeetingSummaryPageProps {
@@ -129,7 +68,7 @@ function MeetingSummaryPageContent({
   const navigate = useNavigate();
   const desktopBridge = useMemo<DesktopBridge | null>(() => {
     if (providedDesktopBridge !== undefined) return providedDesktopBridge;
-    return isTauriDesktop() ? createDesktopBridge() : null;
+    return getDesktopBridge();
   }, [providedDesktopBridge]);
   const { createShareLink, deleteRun } = useMeetingMutations(client);
   const isDeleted = deleteRun.isPending || deleteRun.isSuccess;
@@ -151,7 +90,7 @@ function MeetingSummaryPageContent({
     const parsed = parseMeetingYaml(snapshot.run.resolvedTemplateYaml);
     if (!parsed.ok) return { error: parsed.errors[0]?.message ?? "Could not parse run template." };
 
-    const template = parsed.template;
+    const template = applyingRollCall(parsed.template, snapshot.rollCall?.data ?? null, snapshot.run.id);
     const events: readonly TimingEvent[] = snapshot.events.map((ev) => ({
       id: ev.id,
       runId: ev.runId,
@@ -171,7 +110,7 @@ function MeetingSummaryPageContent({
       createdAt: note.createdAt,
       updatedAt: note.updatedAt,
     }));
-    const ratings = toRatingsByPath(snapshot.ratings);
+    const ratings = deriveRatingsByPath(snapshot.ratings);
     const startedAtMs = Date.parse(snapshot.run.startedAt);
     const finishedAt = snapshot.run.completedAt ?? snapshot.serverTime;
     const finishedAtMs = Date.parse(finishedAt);
@@ -179,7 +118,7 @@ function MeetingSummaryPageContent({
     const actualMs = Math.max(0, finishedAtMs - startedAtMs);
     const completedPaths = getCompletedPaths(events);
     const elapsedByPath = computeMeetingElapsedTimes(template, events, startedAtMs, finishedAtMs);
-    const markdown = renderMarkdown({
+    const exportInput: ExportInput = {
       run: {
         id: snapshot.run.id,
         templateId: snapshot.run.templateId,
@@ -193,59 +132,13 @@ function MeetingSummaryPageContent({
       notes,
       ratings,
       finishedAt,
-    });
+    };
+    const markdown = renderMarkdown(exportInput);
     const outcome = outcomeSentence(Boolean(snapshot.run.completedAt), actualMs, plannedMs);
     const spinOffs = notes.filter((n) => n.kind === "spin-off");
 
-    const exportRows = template.sections.flatMap((section) => {
-      const sectionNotes = notes
-        .filter(
-          (n) =>
-            n.kind === "item" &&
-            (n.path === section.slug || n.path === `${section.slug}/section`) &&
-            n.body.trim().length > 0,
-        )
-        .map((n) => n.body.trim())
-        .join("\n");
-      const items = section.items.filter((item) => item.slug !== "section");
-      if (items.length === 0) {
-        const secMs = section.items.reduce((acc, item) => acc + (elapsedByPath[item.path] ?? 0), 0);
-        return [
-          {
-            section: section.title,
-            item: section.title,
-            kind: "section",
-            done: completedPaths.has(`${section.slug}/section`),
-            elapsedSeconds: Math.round(secMs / 1000),
-            notes: sectionNotes,
-          },
-        ];
-      }
-      return items.map((item) => {
-        const itemNote = notes
-          .filter((n) => n.kind === "item" && n.path === item.path && n.body.trim().length > 0)
-          .map((n) => n.body.trim())
-          .join("\n");
-        return {
-          section: section.title,
-          item: item.title,
-          kind: item.kind,
-          done: completedPaths.has(item.path),
-          elapsedSeconds: Math.round((elapsedByPath[item.path] ?? 0) / 1000),
-          notes: itemNote || sectionNotes,
-        };
-      });
-    });
-
-    const workbook = buildRunWorkbook(
-      template.title,
-      snapshot.run.startedAt,
-      finishedAt,
-      snapshot.run.durationMinutes,
-      Math.round(actualMs / 1000),
-      outcome,
-      exportRows,
-    );
+    const otherNotes = notesOutsideAgenda(template, notes);
+    const workbook = meetingWorkbook(exportInput, elapsedByPath, outcome);
 
     return {
       template,
@@ -258,6 +151,7 @@ function MeetingSummaryPageContent({
       elapsedByPath,
       markdown,
       outcome,
+      otherNotes,
       spinOffs,
       workbook,
     };
@@ -308,15 +202,23 @@ function MeetingSummaryPageContent({
     elapsedByPath,
     markdown,
     outcome,
+    otherNotes,
     spinOffs,
     workbook,
   } = computed;
   const exportDate = new Date(finishedAt);
 
+  async function saveExport(blob: Blob, fileName: string): Promise<void> {
+    try {
+      setExportStatus(await saveFile(blob, fileName));
+    } catch (err) {
+      setExportStatus(err instanceof Error ? err.message : "Could not save the file.");
+    }
+  }
+
   function handleDownloadMarkdown(): void {
     const fileName = exportFileName(template.title, exportDate, "csv").replace(/\.csv$/, ".md");
-    saveFile(new Blob([markdown], { type: "text/markdown;charset=utf-8" }), fileName);
-    setExportStatus(`Downloaded ${fileName}.`);
+    void saveExport(new Blob([markdown], { type: "text/markdown;charset=utf-8" }), fileName);
   }
 
   async function handleSaveToFile(): Promise<void> {
@@ -326,9 +228,9 @@ function MeetingSummaryPageContent({
     try {
       const fileName = exportFileName(template.title, exportDate, "csv").replace(/\.csv$/, ".md");
       const targetPath = await desktopBridge.getDefaultSummaryPath(fileName);
-      await desktopBridge.saveSummaryMarkdown(targetPath, markdown);
-      setSavedPath(targetPath);
-      setExportStatus(`Saved to ${targetPath}.`);
+      const saved = await desktopBridge.saveSummaryMarkdown(targetPath, markdown);
+      setSavedPath(saved);
+      setExportStatus(`Saved to ${saved}.`);
     } catch (err) {
       setFileError(err instanceof Error ? err.message : "Could not save summary file.");
     } finally {
@@ -348,8 +250,7 @@ function MeetingSummaryPageContent({
 
   function handleDownloadCsv(): void {
     const fileName = exportFileName(template.title, exportDate, "csv");
-    saveFile(new Blob([workbookCsv(workbook)], { type: "text/csv;charset=utf-8" }), fileName);
-    setExportStatus(`Downloaded ${fileName}.`);
+    void saveExport(new Blob([workbookCsv(workbook)], { type: "text/csv;charset=utf-8" }), fileName);
   }
 
   async function handleDownloadXlsx(): Promise<void> {
@@ -357,8 +258,7 @@ function MeetingSummaryPageContent({
     try {
       const blob = await writeXlsx(workbook);
       const fileName = exportFileName(template.title, exportDate, "xlsx");
-      saveFile(blob, fileName);
-      setExportStatus(`Downloaded ${fileName}.`);
+      setExportStatus(await saveFile(blob, fileName));
     } catch (err) {
       setExportStatus(err instanceof Error ? err.message : "Could not build Excel file.");
     }
@@ -369,8 +269,7 @@ function MeetingSummaryPageContent({
     setShareError(null);
     try {
       const res = await createShareLink.mutateAsync(runId);
-      const origin = typeof window !== "undefined" ? window.location.origin : "";
-      setShareUrl(`${origin}/meet/share/${encodeURIComponent(res.shareToken)}`);
+      setShareUrl(absoluteUrl(`/meet/share/${encodeURIComponent(res.shareToken)}`));
     } catch (err) {
       setShareError(err instanceof Error ? err.message : "Could not create share link.");
     }
@@ -580,13 +479,7 @@ function MeetingSummaryPageContent({
                         (n) => n.kind === "item" && n.path === item.path && n.body.trim().length > 0,
                       )
                       .map((n) => n.body.trim());
-                    const ratingBucket = item.kind === "rating" ? ratings[item.path] : undefined;
-                    const ratingText = ratingBucket
-                      ? Object.entries(ratingBucket)
-                          .map(([name, score]) => `${name}: ${score}/10`)
-                          .join(", ")
-                      : "";
-                    const details = [ratingText, ...itemNotes].filter(Boolean).join(" · ");
+                    const details = [ratingText(ratings[item.path], template.participants), ...itemNotes].filter(Boolean).join(" · ");
                     return (
                       <tr key={`item:${item.path}`}>
                         <td data-label="Section / Item">{item.title}</td>
@@ -608,6 +501,21 @@ function MeetingSummaryPageContent({
           </table>
         </div>
       </section>
+
+      {otherNotes.length > 0 ? (
+        <section className="meeting-card" aria-labelledby="other-notes-heading">
+          <h2 id="other-notes-heading">Other notes</h2>
+          <ul className="meeting-list">
+            {otherNotes.map((note) => (
+              <li className="meeting-list__item" key={note.id}>
+                <span>
+                  {note.path ? <code className="meeting-action-tag">[{note.path}]</code> : null} {note.body}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
 
       {spinOffs.length > 0 ? (
         <section className="meeting-card" aria-labelledby="spinoffs-heading">

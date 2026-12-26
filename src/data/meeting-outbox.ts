@@ -16,6 +16,7 @@ import {
   type RunRollCallDto,
   type RunSnapshotDto,
 } from "./meeting-hud-api";
+import { getDesktopHost } from "../lib/app-host";
 import { hashStr, type NoteKind, type RollCallData, type RunNote } from "../lib/meeting-hud-core";
 import { mergeNote } from "../lib/note-merge";
 import { mergeRollCall } from "../lib/roll-call-merge";
@@ -69,6 +70,8 @@ export interface PendingOp {
   readonly runId: string;
   /** Sending order. */
   readonly order: number;
+  /** Who made the change; changes from another account wait for that account. */
+  readonly owner?: string | undefined;
   readonly op: NoteOp | RollCallOp | OneOffOp;
   /** Set once the server has refused this change for good. */
   readonly refusal?: { readonly status: number; readonly code: string; readonly message: string } | undefined;
@@ -93,14 +96,24 @@ export const EMPTY_RUN_OUTBOX: RunOutbox = { pending: [], parked: [] };
 
 // ── State and storage ────────────────────────────────────────────────────────
 
-/** Entries that did not fit in browser storage. */
+/** Entries that did not fit in browser storage, keyed by host-scoped storage key. */
 const unstored = new Map<string, PendingOp>();
 /** What the server confirmed, until a fetched run includes it. */
 const confirmedNotes = new Map<string, RunNoteDto>();
 const confirmedRollCalls = new Map<string, RunRollCallDto>();
 const runOutboxes = new Map<string, RunOutbox>();
+let runOutboxesHost: string | null = null;
 const listeners = new Set<() => void>();
 let oldQueueAdopted = false;
+
+function entryPrefix(): string {
+  const host = getDesktopHost();
+  return host ? `${ENTRY_PREFIX}${host}:` : ENTRY_PREFIX;
+}
+
+function storageKey(opId: string): string {
+  return `${entryPrefix()}${opId}`;
+}
 
 function changed(): void {
   runOutboxes.clear();
@@ -108,7 +121,7 @@ function changed(): void {
 }
 
 function onStorageEvent(event: StorageEvent): void {
-  if (event.key === null || event.key.startsWith(ENTRY_PREFIX)) changed();
+  if (event.key === null || event.key.startsWith(entryPrefix())) changed();
 }
 
 export function subscribeOutboxState(listener: () => void): () => void {
@@ -127,7 +140,7 @@ export function subscribeOutboxState(listener: () => void): () => void {
 /** Calls back when another tab has sent or dropped one of this run's changes. */
 export function subscribeSentElsewhere(runId: string, listener: () => void): () => void {
   const onEvent = (event: StorageEvent): void => {
-    if (event.newValue === null && event.key?.startsWith(`${ENTRY_PREFIX}${runId}:`)) listener();
+    if (event.newValue === null && event.key?.startsWith(`${entryPrefix()}${runId}:`)) listener();
   };
   window.addEventListener("storage", onEvent);
   return () => {
@@ -136,7 +149,11 @@ export function subscribeSentElsewhere(runId: string, listener: () => void): () 
 }
 
 export function getOutboxStorageWarning(): string | null {
-  return unstored.size > 0 ? STORAGE_WARNING_TEXT : null;
+  const prefix = entryPrefix();
+  for (const key of unstored.keys()) {
+    if (key.startsWith(prefix)) return STORAGE_WARNING_TEXT;
+  }
+  return null;
 }
 
 export function clearInMemoryOutboxState(): void {
@@ -172,7 +189,7 @@ function store(entry: PendingOp): boolean {
   try {
     const storage = browserStorage();
     if (!storage) return false;
-    storage.setItem(`${ENTRY_PREFIX}${entry.opId}`, JSON.stringify(entry));
+    storage.setItem(storageKey(entry.opId), JSON.stringify(entry));
     return true;
   } catch {
     return false;
@@ -180,8 +197,9 @@ function store(entry: PendingOp): boolean {
 }
 
 function write(entry: PendingOp): void {
-  if (store(entry)) unstored.delete(entry.opId);
-  else unstored.set(entry.opId, entry);
+  const key = storageKey(entry.opId);
+  if (store(entry)) unstored.delete(key);
+  else unstored.set(key, entry);
   changed();
 }
 
@@ -189,28 +207,31 @@ function remove(opIds: readonly string[]): void {
   if (opIds.length === 0) return;
   const storage = browserStorage();
   for (const opId of opIds) {
-    unstored.delete(opId);
+    const key = storageKey(opId);
+    unstored.delete(key);
     try {
-      storage?.removeItem(`${ENTRY_PREFIX}${opId}`);
+      storage?.removeItem(key);
     } catch {
       // Blocked storage holds no entries.
     }
   }
-  for (const entry of [...unstored.values()]) {
-    if (store(entry)) unstored.delete(entry.opId);
+  const prefix = entryPrefix();
+  for (const [key, entry] of [...unstored.entries()]) {
+    if (key.startsWith(prefix) && store(entry)) unstored.delete(key);
   }
   changed();
 }
 
 function readAll(): PendingOp[] {
+  const prefix = entryPrefix();
   const byId = new Map<string, PendingOp>();
   const storage = browserStorage();
   if (storage) {
     try {
-      adoptOldQueue(storage);
+      if (getDesktopHost() === null) adoptOldQueue(storage);
       for (let index = 0; index < storage.length; index += 1) {
         const key = storage.key(index);
-        if (!key?.startsWith(ENTRY_PREFIX)) continue;
+        if (!key?.startsWith(prefix)) continue;
         const entry = parseEntry(storage.getItem(key));
         if (entry) byId.set(entry.opId, entry);
       }
@@ -218,15 +239,18 @@ function readAll(): PendingOp[] {
       // Blocked storage holds no entries.
     }
   }
-  for (const entry of unstored.values()) byId.set(entry.opId, entry);
+  for (const [key, entry] of unstored.entries()) {
+    if (key.startsWith(prefix)) byId.set(entry.opId, entry);
+  }
   return [...byId.values()].sort((a, b) => a.order - b.order);
 }
 
 function read(opId: string): PendingOp | null {
-  const held = unstored.get(opId);
+  const key = storageKey(opId);
+  const held = unstored.get(key);
   if (held) return held;
   try {
-    return parseEntry(browserStorage()?.getItem(`${ENTRY_PREFIX}${opId}`) ?? null);
+    return parseEntry(browserStorage()?.getItem(key) ?? null);
   } catch {
     return null;
   }
@@ -261,7 +285,7 @@ function adoptOldQueue(storage: Storage): void {
     for (const item of parsed) {
       const old = "opId" in item ? item : item.op;
       const entry = fromOldEntry(old);
-      if (!store(entry)) unstored.set(entry.opId, entry);
+      if (!store(entry)) unstored.set(storageKey(entry.opId), entry);
     }
   }
   storage.removeItem(OLD_DRAFTS_KEY);
@@ -309,6 +333,11 @@ export function listParkedOps(runId?: string): PendingOp[] {
 
 /** One run's queue; the same object until the queue changes. */
 export function getRunOutbox(runId: string): RunOutbox {
+  const host = getDesktopHost();
+  if (runOutboxesHost !== host) {
+    runOutboxes.clear();
+    runOutboxesHost = host;
+  }
   const known = runOutboxes.get(runId);
   if (known) return known;
   const outbox = { pending: listPendingOps(runId), parked: listParkedOps(runId) };
@@ -384,9 +413,10 @@ export interface NoteChange {
   readonly body: string;
   /** The note in the run as last fetched. */
   readonly fetched?: RunNoteDto | undefined;
+  readonly owner?: string | undefined;
 }
 
-export function queueNote({ runId, noteId, path, kind, shown, body, fetched }: NoteChange): void {
+export function queueNote({ runId, noteId, path, kind, shown, body, fetched, owner }: NoteChange): void {
   const opId = noteOpId(runId, noteId);
   const existing = read(opId);
   const saved = latest(fetched, confirmedNotes.get(opId));
@@ -397,10 +427,22 @@ export function queueNote({ runId, noteId, path, kind, shown, body, fetched }: N
     { revision: saved?.revision ?? 0, value: saved?.body ?? "" },
     mergeNote,
   );
-  write({ opId, runId, order: existing?.order ?? nextOrder(), op: { type: "note", noteId, path, kind, edit } });
+  write({
+    opId,
+    runId,
+    order: existing?.order ?? nextOrder(),
+    ...(owner !== undefined ? { owner } : existing?.owner !== undefined ? { owner: existing.owner } : {}),
+    op: { type: "note", noteId, path, kind, edit },
+  });
 }
 
-export function queueRollCall(runId: string, shown: RollCallData, next: RollCallData, fetched: RunRollCallDto | undefined): void {
+export function queueRollCall(
+  runId: string,
+  shown: RollCallData,
+  next: RollCallData,
+  fetched: RunRollCallDto | undefined,
+  owner?: string,
+): void {
   const opId = rollCallOpId(runId);
   const existing = read(opId);
   const saved = latest(fetched, confirmedRollCalls.get(runId));
@@ -411,13 +453,29 @@ export function queueRollCall(runId: string, shown: RollCallData, next: RollCall
     { revision: saved?.revision ?? 0, value: saved?.data ?? shown },
     mergeRollCall,
   );
-  write({ opId, runId, order: existing?.order ?? nextOrder(), op: { type: "rollCall", edit } });
+  write({
+    opId,
+    runId,
+    order: existing?.order ?? nextOrder(),
+    ...(owner !== undefined ? { owner } : existing?.owner !== undefined ? { owner: existing.owner } : {}),
+    op: { type: "rollCall", edit },
+  });
 }
 
-export function queueOp(runId: string, op: OneOffOp): void {
+export function queueOp(runId: string, op: OneOffOp, owner?: string): void {
   const order = nextOrder();
   const once = op.type === "finish" || op.type === "cancel";
-  write({ opId: `${runId}:${op.type}${once ? "" : `:${order}:${Math.random().toString(36).slice(2)}`}`, runId, order, op });
+  write({
+    opId: `${runId}:${op.type}${once ? "" : `:${order}:${Math.random().toString(36).slice(2)}`}`,
+    runId,
+    order,
+    ...(owner !== undefined ? { owner } : {}),
+    op,
+  });
+}
+
+export function removePendingOp(opId: string): void {
+  remove([opId]);
 }
 
 export function dismissParkedOp(opId: string): void {
@@ -588,7 +646,7 @@ function whileOnlySender<T>(runId: string, work: () => Promise<T>): Promise<T> {
  */
 export function flushPendingOps(client: MeetingHudApiClient, runId: string): Promise<FlushResult> {
   return whileOnlySender(runId, async () => {
-    const queue = listPendingOps(runId);
+    const queue = listPendingOps(runId).filter((entry) => client.canSend(entry));
     const cancel = queue.filter((entry) => entry.op.type === "cancel");
     const result = { flushed: 0, parked: 0, finished: false, cancelled: false };
     let stoppedBy: MeetingApiError | null = null;
@@ -606,6 +664,10 @@ export function flushPendingOps(client: MeetingHudApiClient, runId: string): Pro
       result.finished ||= op.type === "finish";
       result.cancelled ||= op.type === "cancel";
     }
-    return { ...result, remaining: listPendingOps(runId).length, stoppedBy };
+    return {
+      ...result,
+      remaining: listPendingOps(runId).filter((entry) => client.canSend(entry)).length,
+      stoppedBy,
+    };
   });
 }

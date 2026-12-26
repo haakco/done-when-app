@@ -35,10 +35,15 @@ export interface HudAgendaProps {
   readonly weightsEqualized: boolean;
   readonly readOnly: boolean;
   readonly isCompleted: boolean;
+  /** Set while a finish or delete waits to be sent; editing is locked until then. */
+  readonly waitingMessage?: string | null;
   readonly finishPending?: boolean;
   readonly unsentCount?: number;
   readonly refusedCount?: number;
   readonly confirmingFinish?: boolean;
+  /** Names of what could not be saved, so nobody finishes without knowing. */
+  readonly unsavedLabels?: readonly string[];
+  readonly onRetryUnsaved?: (() => void) | undefined;
   readonly onSelectPath: (path: string) => void;
   readonly onToggleComplete: (path: string, nextCompleted: boolean) => void;
   readonly onDoneAndNext?: (() => void) | undefined;
@@ -88,15 +93,12 @@ function RatingRows({
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
 
-  function handleChange(participant: string, raw: string): void {
-    setDrafts((prev) => ({ ...prev, [participant]: raw }));
+  // Saved when the box is left, so "10" is never saved as "1" on the way, and other devices' scores show again.
+  function handleCommit(participant: string): void {
+    const raw = drafts[participant];
+    if (raw === undefined) return;
     const trimmed = raw.trim();
-    if (trimmed === "") {
-      setErrors((prev) => omitKey(prev, participant));
-      onRatingChange(path, participant, null);
-      return;
-    }
-    const num = Number(trimmed);
+    const num = trimmed === "" ? null : Number(trimmed);
     if (!validateRating(num)) {
       setErrors((prev) => ({
         ...prev,
@@ -104,8 +106,9 @@ function RatingRows({
       }));
       return;
     }
+    setDrafts((prev) => omitKey(prev, participant));
     setErrors((prev) => omitKey(prev, participant));
-    onRatingChange(path, participant, num);
+    if (num !== (pathRatings?.[participant] ?? null)) onRatingChange(path, participant, num);
   }
 
   function handleClear(participant: string): void {
@@ -142,7 +145,14 @@ function RatingRows({
                 aria-invalid={errorMsg !== undefined ? "true" : undefined}
                 aria-describedby={errorMsg !== undefined ? errId : undefined}
                 onChange={(event) => {
-                  handleChange(participant, event.target.value);
+                  const raw = event.target.value;
+                  setDrafts((prev) => ({ ...prev, [participant]: raw }));
+                }}
+                onBlur={() => {
+                  handleCommit(participant);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") handleCommit(participant);
                 }}
               />
               <span className="hud-rating-suffix">/10</span>
@@ -344,10 +354,13 @@ export function HudAgenda({
   weightsEqualized,
   readOnly,
   isCompleted,
+  waitingMessage = null,
   finishPending = false,
   unsentCount = 0,
   refusedCount = 0,
   confirmingFinish = false,
+  unsavedLabels = [],
+  onRetryUnsaved,
   onSelectPath,
   onToggleComplete,
   onDoneAndNext,
@@ -359,15 +372,24 @@ export function HudAgenda({
   onCancelConfirmFinish,
 }: HudAgendaProps) {
   const doneRef = useRef<HTMLDivElement | null>(null);
-  const doneActive = activePath === DONE_ROW_PATH;
+  const retryRef = useRef<HTMLButtonElement | null>(null);
+  const hasUnsaved = unsavedLabels.length > 0;
+  const effectiveWaitingMessage =
+    waitingMessage ?? (finishPending ? "Finish waiting to send. Editing is locked until synced." : null);
+  const doneActive = activePath === DONE_ROW_PATH || confirmingFinish;
   const openLabels = getOpenCheckableLabels(template, completedPaths);
-  const editingLocked = readOnly || isCompleted || finishPending;
+  const editingLocked = readOnly || isCompleted || effectiveWaitingMessage !== null;
 
   useEffect(() => {
     if (doneActive && doneRef.current && typeof doneRef.current.scrollIntoView === "function") {
       doneRef.current.scrollIntoView({ block: "nearest" });
     }
   }, [doneActive]);
+
+  // With refused notes, put focus on Retry saving first so nothing is lost by accident.
+  useEffect(() => {
+    if (confirmingFinish && hasUnsaved) retryRef.current?.focus();
+  }, [confirmingFinish, hasUnsaved]);
 
   const allocBySlug = new Map<string, SectionAllocation>();
   for (const alloc of pacing.sections) {
@@ -504,7 +526,7 @@ export function HudAgenda({
                     isActive={activePath === item.path}
                     isDone={completedPaths.has(item.path)}
                     readOnly={readOnly}
-                    isCompleted={isCompleted || finishPending}
+                    isCompleted={isCompleted || effectiveWaitingMessage !== null}
                     pacing={pacing}
                     participants={participants}
                     pathRatings={ratings[item.path]}
@@ -538,9 +560,9 @@ export function HudAgenda({
                 Saved → View meeting summary
               </Link>
             </>
-          ) : finishPending ? (
+          ) : effectiveWaitingMessage !== null ? (
             <div className="hud-done-confirm" role="status">
-              <span>Finish waiting to send. Editing is locked until synced.</span>
+              <span>{effectiveWaitingMessage}</span>
             </div>
           ) : confirmingFinish ? (
             <ConfirmPanel
@@ -550,20 +572,33 @@ export function HudAgenda({
               onCancel={onCancelConfirmFinish}
             >
               <span>
+                {hasUnsaved ? (
+                  <strong>{`Not saved: ${unsavedLabels.join(", ")}. The summary will miss this. `}</strong>
+                ) : null}
                 {openLabels.length > 0
                   ? `Still open (${openLabels.length}): ${openLabels.join(", ")}. Finish meeting anyway?`
                   : "Finish meeting and export summary?"}
                 {unsentCount > 0
                   ? ` ${countChanges(unsentCount)} not saved yet. Finish when saved sends everything first, then finishes.`
                   : ""}
-                {refusedCount > 0
+                {!hasUnsaved && refusedCount > 0
                   ? ` ${countChanges(refusedCount)} refused and will be missing from the summary. Keep going to retry or dismiss below.`
                   : ""}
               </span>
               <div className="hud-done-confirm-actions">
+                {hasUnsaved ? (
+                  <button
+                    ref={retryRef}
+                    type="button"
+                    className="hud-chip hud-chip--select"
+                    onClick={onRetryUnsaved}
+                  >
+                    Retry saving
+                  </button>
+                ) : null}
                 <button
                   type="button"
-                  className="hud-chip hud-chip--select"
+                  className={hasUnsaved ? "hud-chip hud-chip--quiet" : "hud-chip hud-chip--select"}
                   onClick={onConfirmFinish ?? onFinish}
                 >
                   {unsentCount > 0 ? "Finish when saved" : "Confirm finish"}

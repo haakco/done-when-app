@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -20,6 +21,7 @@ interface CreateSsrServerOptions {
   readonly entryServerPath?: string;
   readonly renderApp?: (urlPath: string, opts: SsrRenderOptions) => Promise<SsrRenderResult>;
   readonly apiTimeoutMs?: number;
+  readonly proxyIdleTimeoutMs?: number;
   readonly apiProxyIdleTimeoutMs?: number;
   readonly canonicalOrigin?: string;
 }
@@ -562,6 +564,57 @@ describe("hybrid SSR server & entry-server", () => {
       rmSync(emptyDist, { recursive: true, force: true });
     }
   });
+
+  it("reports unhealthy, and refuses to start, when the renderer cannot load", async () => {
+    const brokenDist = mkdtempSync(join(tmpdir(), "done-when-ssr-broken-"));
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      mkdirSync(join(brokenDist, "ssr"));
+      writeFileSync(join(brokenDist, "app.html"), SHELL_HTML);
+      writeFileSync(join(brokenDist, "index.html"), SHELL_HTML);
+      writeFileSync(join(brokenDist, "ssr/entry-server.js"), 'import "./gone.js";\nexport const renderApp = 1;');
+      const server = ssrServerModule.createSsrServer({ distDir: brokenDist, apiOrigin });
+      const baseUrl = await startServer(server);
+      try {
+        expect((await fetch(`${baseUrl}/healthz`)).status).toBe(503);
+      } finally {
+        await closeServer(server);
+      }
+      const started = spawnSync(process.execPath, [resolve("scripts/ssr-server.mjs")], {
+        env: { ...process.env, DIST_DIR: brokenDist, PORT: "0" },
+        timeout: 10_000,
+      });
+      expect(started.status).toBe(1);
+    } finally {
+      vi.restoreAllMocks();
+      rmSync(brokenDist, { recursive: true, force: true });
+    }
+  });
+
+  it("ends a proxied API answer that the upstream cuts short or never sends", async () => {
+    const upstream = http.createServer((req, res) => {
+      if (req.url === "/api/v1/silent") return;
+      res.writeHead(200, { "Content-Length": "100" });
+      res.write("half", () => {
+        res.destroy();
+      });
+    });
+    const server = ssrServerModule.createSsrServer({
+      distDir,
+      apiOrigin: await startServer(upstream),
+      renderApp,
+      proxyIdleTimeoutMs: 100,
+    });
+    const baseUrl = await startServer(server);
+    try {
+      await expect(fetch(`${baseUrl}/api/v1/cut`).then((res) => res.text())).rejects.toThrow();
+      expect((await fetch(`${baseUrl}/api/v1/silent`)).status).toBe(502);
+    } finally {
+      await closeServer(server);
+      upstream.closeAllConnections();
+      await closeServer(upstream);
+    }
+  }, 3_000);
 
   it("F53: times out slow internal SSR API fetches and falls back to shell without hanging", async () => {
     const timers: ReturnType<typeof setTimeout>[] = [];

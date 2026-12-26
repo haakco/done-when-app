@@ -85,7 +85,7 @@ When `DONE_WHEN_REAL_SERVER_URL` points at a running Go server + Postgres (or a 
   cd apps/macos && MEETING_HUD_FIXTURES_DIR=../../fixtures/meeting-hud swift test
   ```
 
-Unified signed releases for the CLI and Tauri desktop installers are published to Custd `/downloads` by `.github/workflows/client-release.yml` (see [`docs/RELEASE-SIGNING.md`](docs/RELEASE-SIGNING.md)).
+A `cli-v<version>` tag publishes the terminal client to Custd `/downloads`; a `v<version>` tag also publishes signed desktop installers. Both run `.github/workflows/client-release.yml` (see [`docs/RELEASE-SIGNING.md`](docs/RELEASE-SIGNING.md)).
 
 ## Install the Terminal Client (`cli/`)
 
@@ -132,6 +132,30 @@ done-when add - 25 --at 2026-11-19T09:00:00Z --idempotency-key source-reading-42
 
 CSV imports report each row and exit unsuccessfully if any row fails.
 
+### Run meetings offline
+
+Meeting commands save on this device first and then send. When the server cannot be reached, a save still exits 0 and
+says `Saved on this device only: N change(s) wait to be sent`.
+
+```sh
+done-when meeting sync                 # send what waits and fetch the library
+done-when meeting outbox list          # changes the server refused
+done-when meeting outbox retry <id>
+done-when meeting outbox discard <id>  # drop the change and take the server's copy
+done-when meeting outbox adopt         # send work from before you signed in, as you
+```
+
+| Result | Exit code |
+| --- | --- |
+| Saved, or saved on this device only because the server cannot be reached | 0 |
+| `meeting sync` while changes still wait or were refused | 1 |
+| The server refused the change, or refused your sign-in | 1 |
+
+Changes made while signed out, or by a version that did not separate accounts, are never sent by themselves, because
+they may belong to someone else. Meeting commands say how many there are; `meeting outbox adopt` moves all of them into
+the account you are signed in with and sends them. The desktop app shows the same work beside "Sign out" and asks before
+it moves it. The two apps keep separate copies, so each offers only its own.
+
 ### Run or inspect a model
 
 Open an existing model in Done When. Run it from a saved item name or pass its owner link
@@ -166,7 +190,7 @@ Production runs two Custd Hosting apps bound to `haakco/done-when-app` (`main`):
 - **`done-when-ssr`** (Node 26) — serves all web pages, SSR routes, and `/assets/*`
 - **`done-when`** (Go 1.27) — serves `/api/v1/*` and proxies all non-API routes to `done-when-ssr`
 
-Pushing to `main` automatically queues push deploys for **both** apps via Custd's GitHub webhook (`app-delivery`), in arbitrary order.
+Pushing to `main` automatically queues push deploys for **both** apps via Custd's GitHub webhook (`app-delivery`), in arbitrary order. The webhook does not wait for CI, so merge only when the pull request's `gate` check is green. `gate` passes when every CI job that the change needs passed.
 
 Use `scripts/deploy.sh` as the deterministic ordered deploy and convergence verifier. It refuses to run on a dirty working tree or when `HEAD` does not match `origin/main`, deploys `done-when-ssr` first and waits until `state == "ready"`, `running == true`, and `sourceCommitSha == origin/main`, then deploys `done-when` and verifies the same convergence (exiting non-zero on `failed` or timeout), and prints both live apps' verified `appliedRevision` and `sourceCommitSha`:
 

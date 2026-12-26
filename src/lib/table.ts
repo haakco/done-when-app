@@ -97,8 +97,8 @@ export function sheetTable(rows: readonly (readonly CellValue[])[]): Table {
   return { rows: table, decimalComma: false };
 }
 
-/** Text a spreadsheet would read as a formula starts with one of these. */
-const FORMULA_START = /^[=+\-@\t\r]/;
+/** Text a spreadsheet could read as a formula: these characters first, or after spaces it trims. */
+const FORMULA_START = /^(?:[\t\r\n]|\s*[=+\-@＝＋－＠])/;
 
 /** Prefixes `'` so a spreadsheet opening the CSV shows the text instead of running it. */
 export function guardFormula(text: string): string {
@@ -107,7 +107,7 @@ export function guardFormula(text: string): string {
 
 /** Undoes `guardFormula` on text read back from a CSV. */
 export function unguardFormula(text: string): string {
-  return /^'[=+\-@]/.test(text) ? text.slice(1) : text;
+  return text.startsWith("'") && FORMULA_START.test(text.slice(1)) ? text.slice(1) : text;
 }
 
 function csvCell(value: CellValue): string {

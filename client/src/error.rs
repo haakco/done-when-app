@@ -3,7 +3,7 @@
 use done_when_core::{RatingError, TemplateError, TemplateParseFailure};
 use thiserror::Error;
 
-use crate::dto::{RunNote, RunRollCall};
+use crate::dto::{MeetingType, RunNote, RunRollCall};
 
 /// Unified error type returned by `done-when-client`.
 /// Error messages must never include bearer tokens, owner tokens, or share tokens.
@@ -24,6 +24,13 @@ pub enum ClientError {
 
     #[error("conflict: {0}")]
     Conflict(String),
+
+    /// The server holds a different version of the meeting type than this save expected.
+    #[error("conflict: {message}")]
+    MeetingTypeConflict {
+        message: String,
+        current: Box<MeetingType>,
+    },
 
     /// The server holds a newer note than the one this save was based on.
     #[error("the note changed on the server since it was last synced")]
@@ -52,7 +59,6 @@ pub enum ClientError {
     /// Signing out would throw away changes that have not reached the server.
     #[error("{0} change(s) made here have not reached the server yet")]
     UnsentWork(usize),
-
     #[error("local storage error: {0}")]
     Storage(#[from] rusqlite::Error),
 
@@ -66,13 +72,17 @@ pub enum ClientError {
     Io(#[from] std::io::Error),
 
     #[error("custd sdk error: {0}")]
-    Sdk(#[from] custd_sdk::Error),
+    Sdk(custd_sdk::Error),
 }
 
 impl ClientError {
-    /// Returns `true` when the failure is a transient transport/network condition.
+    /// Returns `true` when the server could not be reached or cannot answer right now
+    /// (transport failure, 408, 429 or 5xx), so the same request may work later.
     pub fn is_network(&self) -> bool {
         matches!(self, Self::Network(_))
+            || self
+                .http_status()
+                .is_some_and(|status| matches!(status, 408 | 429 | 500..=599))
     }
 
     /// HTTP status code associated with this error, if it originated from an HTTP response.
@@ -82,9 +92,11 @@ impl ClientError {
             Self::Unauthorized(_) => Some(401),
             Self::NotFound(_) => Some(404),
             Self::Conflict(_)
+            | Self::MeetingTypeConflict { .. }
             | Self::RunFinished(_)
             | Self::NoteConflict(_)
             | Self::RollCallConflict(_) => Some(409),
+            Self::Sdk(custd_sdk::Error::Api(error)) => Some(error.status),
             _ => None,
         }
     }
@@ -94,6 +106,15 @@ impl ClientError {
         match self {
             Self::Http { code, .. } => Some(code.as_str()),
             _ => None,
+        }
+    }
+}
+
+impl From<custd_sdk::Error> for ClientError {
+    fn from(err: custd_sdk::Error) -> Self {
+        match err {
+            custd_sdk::Error::Transport(message) => Self::Network(message),
+            other => Self::Sdk(other),
         }
     }
 }

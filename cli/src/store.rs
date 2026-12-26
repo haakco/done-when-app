@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::links::ItemKind;
 
 const STORE_FILE: &str = "store.json";
+const LOCK_FILE: &str = "store.lock";
 
 /// `$XDG_CONFIG_HOME/done-when`, `~/Library/Application Support/done-when` or
 /// `%APPDATA%\done-when`.
@@ -59,9 +60,18 @@ impl Store {
         }
     }
 
-    /// Writes the whole store to a temporary file and renames it into place, owner-only.
-    pub fn save(&self, dir: &Path) -> io::Result<()> {
+    /// Loads the store, applies `change` and saves the result. One process does this at a time.
+    pub fn update(dir: &Path, change: impl FnOnce(&mut Store)) -> io::Result<()> {
         create_private_dir(dir)?;
+        let lock = private_file(&dir.join(LOCK_FILE))?;
+        lock.lock()?;
+        let mut store = Store::load(dir)?;
+        change(&mut store);
+        store.save(dir)
+    }
+
+    /// Writes the whole store to a temporary file and renames it into place, owner-only.
+    fn save(&self, dir: &Path) -> io::Result<()> {
         let temporary = dir.join(format!("{STORE_FILE}.tmp"));
         let mut file = private_file(&temporary)?;
         file.write_all(&serde_json::to_vec_pretty(self).map_err(io::Error::other)?)?;
@@ -69,9 +79,18 @@ impl Store {
         fs::rename(temporary, dir.join(STORE_FILE))
     }
 
-    pub fn find(&self, host: &str, reference: &str) -> Option<&StoredItem> {
-        let mut on_host = self.items.iter().filter(|item| item.host == host);
-        on_host.find(|item| item.item_uuid == reference || item.name == reference)
+    /// The item with that UUID, else the items with that name.
+    pub fn find(&self, host: &str, reference: &str) -> Vec<&StoredItem> {
+        self.items_on(host)
+            .find(|item| item.item_uuid == reference)
+            .map_or_else(
+                || {
+                    self.items_on(host)
+                        .filter(|item| item.name == reference)
+                        .collect()
+                },
+                |item| vec![item],
+            )
     }
 
     pub fn find_by_token(&self, host: &str, token: &str) -> Option<&StoredItem> {
@@ -97,11 +116,9 @@ impl Store {
         }
     }
 
-    pub fn remove(&mut self, host: &str, item_uuid: &str) -> bool {
-        let before = self.items.len();
+    pub fn remove(&mut self, host: &str, item_uuid: &str) {
         self.items
             .retain(|known| !(known.host == host && known.item_uuid == item_uuid));
-        self.items.len() != before
     }
 }
 

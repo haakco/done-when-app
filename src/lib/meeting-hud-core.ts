@@ -2362,6 +2362,33 @@ export function archiveRelativePath(templateId: string, startedAtIso: string): s
   return `meetings/history/${templateId}-${compact}.md`;
 }
 
+/** Scores as "Name: 7/10", in agenda order first, then anyone who has since left the roll call. */
+export function ratingText(
+  scores: Readonly<Record<string, number>> | undefined,
+  order: readonly string[] = [],
+): string {
+  if (!scores) return "";
+  const names = new Set([...order.filter((name) => name in scores), ...Object.keys(scores)]);
+  return [...names].map((name) => `${name}: ${scores[name]}/10`).join(", ");
+}
+
+/** Notes no agenda row shows: about the whole meeting, or on an item the roll call has since removed. */
+export function notesOutsideAgenda(template: MeetingTemplate, notes: readonly RunNote[]): RunNote[] {
+  const shown = new Set(
+    template.sections.flatMap((section) => [
+      section.slug,
+      `${section.slug}/section`,
+      ...section.items.map((item) => item.path),
+    ]),
+  );
+  return notes.filter(
+    (note) =>
+      note.kind !== "spin-off" &&
+      note.body.trim() !== "" &&
+      !(note.kind === "item" && note.path !== null && shown.has(note.path)),
+  );
+}
+
 export function renderMarkdown(input: ExportInput): string {
   const { run, template, events, notes, ratings, finishedAt } = input;
   const startedAtMs = Date.parse(run.startedAt);
@@ -2443,24 +2470,12 @@ export function renderMarkdown(input: ExportInput): string {
       lines.push(`${marker} ${todo.title}${todoDuration}`);
 
       if (todo.kind === "rating") {
-        const pathRatings = ratings[todo.path];
-        const scores: string[] = [];
-        for (const name of template.participants ?? []) {
-          const val = pathRatings?.[name];
-          if (val !== undefined) {
-            scores.push(`${name}: ${val}/10`);
-          }
-        }
-        if (scores.length > 0) {
-          lines.push(`  > ${scores.join(", ")}`);
-        }
+        const scores = ratingText(ratings[todo.path], template.participants);
+        if (scores) lines.push(`  > ${scores}`);
       }
 
-      const itemNote = notes.find(
-        (n) =>
-          n.path === todo.path && n.kind === "item" && n.body.trim().length > 0,
-      );
-      if (itemNote) {
+      for (const itemNote of notes) {
+        if (itemNote.path !== todo.path || itemNote.kind !== "item" || itemNote.body.trim() === "") continue;
         lines.push(
           itemNote.body
             .trim()
@@ -2471,6 +2486,16 @@ export function renderMarkdown(input: ExportInput): string {
       }
     }
 
+    lines.push("");
+  }
+
+  const otherNotes = notesOutsideAgenda(template, notes);
+  if (otherNotes.length > 0) {
+    lines.push("## Other notes", "");
+    for (const note of otherNotes) {
+      const prefix = note.path ? `[${note.path}] ` : "";
+      lines.push(`- ${prefix}${note.body.trim()}`);
+    }
     lines.push("");
   }
 

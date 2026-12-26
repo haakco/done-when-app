@@ -1,5 +1,7 @@
 use std::io::Cursor;
+use std::sync::Arc;
 
+use custd_sdk::MemoryTokenStore;
 use serde_json::{Value, json};
 
 use crate::support::{FakeApi, temp_config_dir};
@@ -10,7 +12,11 @@ fn call(id: u64, name: &str, arguments: Value) -> String {
 }
 
 fn serve(api: &FakeApi, dir: &std::path::Path, lines: &[String]) -> Vec<Value> {
-    let ctx = done_when::context::Context::new(&api.base_url, dir.to_path_buf());
+    let ctx = done_when::context::Context::with_token_store(
+        &api.base_url,
+        dir.to_path_buf(),
+        Arc::new(MemoryTokenStore::default()),
+    );
     let input = lines.join("\n") + "\n";
     let mut out = Vec::new();
     done_when::mcp::serve(&ctx, &mut Cursor::new(input), &mut out).unwrap();
@@ -124,7 +130,11 @@ fn malformed_date_returns_clean_error_without_panicking() {
 fn f93_mcp_survives_invalid_utf8_line_and_keeps_serving() {
     let api = FakeApi::start();
     let dir = temp_config_dir();
-    let ctx = done_when::context::Context::new(&api.base_url, dir.to_path_buf());
+    let ctx = done_when::context::Context::with_token_store(
+        &api.base_url,
+        dir.to_path_buf(),
+        Arc::new(MemoryTokenStore::default()),
+    );
 
     let mut raw_input: Vec<u8> = Vec::new();
     raw_input.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
@@ -151,4 +161,29 @@ fn f93_mcp_survives_invalid_utf8_line_and_keeps_serving() {
     assert_eq!(replies[1]["error"]["code"], -32700);
     assert_eq!(replies[2]["id"], 2);
     assert_eq!(replies[2]["result"], json!({}));
+}
+
+#[test]
+fn an_argument_of_the_wrong_type_is_refused_not_ignored() {
+    let api = FakeApi::start();
+    let dir = temp_config_dir();
+    let wrong = [
+        json!({"start": "5"}),
+        json!({"deadline": 5}),
+        json!({"unit": 1}),
+    ];
+    let lines: Vec<String> = wrong
+        .iter()
+        .map(|extra| {
+            let mut args = json!({ "name": "Pages", "target": 10 });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            call(1, "create_counter", args)
+        })
+        .collect();
+    for reply in serve(&api, &dir, &lines) {
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    assert_eq!(api.count("POST", "/api/v1/app/items"), 0);
 }

@@ -20,6 +20,9 @@ fn counter_journey_keeps_the_owner_link_private() {
     assert_eq!(created["startMeasurementAdded"], true);
     assert!(!out.contains("own-0"));
     let create = &api.requests()[1];
+    let sent: Value = serde_json::from_str(&create.body).unwrap();
+    assert_eq!(sent["measurementProject"]["startValue"], 3.0);
+    assert!(sent["measurementProject"]["startedAt"].is_string());
     assert_eq!(create.header("x-custd-site-key"), None);
 
     let store = std::fs::read_to_string(dir.join("store.json")).unwrap();
@@ -343,7 +346,8 @@ fn an_expired_session_is_reported_and_nothing_is_done_without_it() {
     assert!(
         api.requests()
             .iter()
-            .all(|r| r.target.starts_with("/.well-known/"))
+            .all(|r| r.target.starts_with("/.well-known/")),
+        "nothing is created or fetched under the wrong identity"
     );
 }
 
@@ -412,7 +416,13 @@ fn a_keyed_measurement_replays_and_a_partial_import_reports_rejected_rows() {
         0,
         "the replay does not add to the measurement count"
     );
-    assert!(done_when::ops::parse_csv("bad date,1\n2026-11-01,1").is_err());
+    let parse = done_when::ops::parse_csv;
+    assert!(parse("bad date,1\n2026-11-01,1").is_err());
+    let quoted = parse("date,count\n2026-11-01,\"1,200.5\"\n2026-11-02,7,\n").unwrap();
+    assert_eq!((quoted[0].1, quoted[1].1), (1200.5, 7.0));
+    for ambiguous in ["2026-11-01,1,200", "2026-11-01,\"1,2\""] {
+        assert!(parse(ambiguous).is_err(), "{ambiguous}");
+    }
 }
 
 #[test]
@@ -582,4 +592,92 @@ fn f69_delete_item_supports_confirmation_yes_flag_and_all_item_kinds() {
     assert_eq!(deleted_proj["deleted"], true);
     assert_eq!(deleted_proj["kind"], "project");
     assert_eq!(api.count("DELETE", "/api/v1/app/item"), 3);
+}
+
+fn new_counter(base: &str, dir: &std::path::Path, name: &str) -> (i32, String, String) {
+    let args = ["new", "counter", "--name", name, "--target", "10", "--json"];
+    run(base, dir, &args, "")
+}
+
+#[test]
+fn counters_made_at_the_same_time_all_keep_their_owner_link() {
+    let api = FakeApi::start();
+    let dir = temp_config_dir();
+    let (base, path): (&str, &std::path::Path) = (&api.base_url, &dir);
+    std::thread::scope(|scope| {
+        for n in 0..12 {
+            scope.spawn(move || {
+                let (code, _, err) = new_counter(base, path, &format!("c{n}"));
+                assert_eq!(code, 0, "{err}");
+            });
+        }
+    });
+    let store = std::fs::read_to_string(dir.join("store.json")).unwrap();
+    let store: Value = serde_json::from_str(&store).unwrap();
+    assert_eq!(store["items"].as_array().unwrap().len(), 12);
+}
+
+#[test]
+fn nothing_is_created_when_its_owner_link_could_not_be_saved() {
+    let api = FakeApi::start();
+    let dir = temp_config_dir();
+    std::fs::create_dir_all(&*dir).unwrap();
+    std::fs::write(dir.join("store.json"), "{ broken").unwrap();
+    let (code, _, err) = new_counter(&api.base_url, &dir, "Lost");
+    assert_eq!((code, err.contains("store.json")), (1, true), "{err}");
+    assert_eq!(api.count("POST", "/api/v1/app/items"), 0);
+}
+
+#[test]
+fn a_name_that_two_items_share_picks_neither() {
+    let api = FakeApi::start();
+    let dir = temp_config_dir();
+    let base = api.base_url.as_str();
+    for _ in 0..2 {
+        assert_eq!(new_counter(base, &dir, "pages").0, 0);
+    }
+    let (code, _, err) = run(base, &dir, &["delete", "pages", "-y"], "");
+    assert_eq!(code, 1);
+    assert!(err.contains("item-0") && err.contains("item-1"), "{err}");
+    assert_eq!(api.count("DELETE", "/api/v1/app/item"), 0);
+    let (code, _, err) = run(base, &dir, &["delete", "item-1", "-y"], "");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(run(base, &dir, &["show", "pages"], "").0, 0);
+}
+
+#[test]
+fn a_link_of_another_host_is_never_sent() {
+    let api = FakeApi::start();
+    let dir = temp_config_dir();
+    let link = "https://elsewhere.example/edit/c/own-0";
+    let (code, _, err) = run(&api.base_url, &dir, &["show", link], "");
+    assert_eq!((code, err.contains("--host")), (1, true), "{err}");
+    assert!(!err.contains("own-0"), "{err}");
+    assert!(
+        api.requests()
+            .iter()
+            .all(|r| r.header("authorization").is_none())
+    );
+}
+
+#[test]
+fn a_start_value_that_is_not_recorded_does_not_ask_for_a_second_counter() {
+    let api = FakeApi::start();
+    let dir = temp_config_dir();
+    let args = [
+        "new",
+        "counter",
+        "--name",
+        "Partial",
+        "--target",
+        "10",
+        "--start=-5",
+        "--json",
+    ];
+    let (code, out, err) = run(&api.base_url, &dir, &args, "");
+    assert_eq!(code, 1);
+    assert!(err.contains("do not create the counter again"), "{err}");
+    let created: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(created["startMeasurementAdded"], false);
+    assert_eq!(created["itemUuid"], "item-0");
 }

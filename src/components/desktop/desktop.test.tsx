@@ -266,7 +266,6 @@ describe("desktop bridge", () => {
       },
     ]);
   });
-
   it("passes the page's owner link so offline work is kept under it", async () => {
     saveStoredOwnerToken("owner-link");
     const invoke = vi.fn(() => Promise.resolve(null));
@@ -469,6 +468,7 @@ describe("ActionConfirmDialog", () => {
       <ActionConfirmDialog
         label="Pull Repo"
         displayCommand="git pull origin main"
+        error="Shells need an exact command."
         onRunOnce={onRunOnce}
         onAlwaysAllowThis={onAlwaysAllowThis}
         onDeny={onDeny}
@@ -476,6 +476,7 @@ describe("ActionConfirmDialog", () => {
     );
 
     expect(screen.getByText("git pull origin main")).toBeTruthy();
+    expect(screen.getByRole("dialog").textContent).toContain("Shells need an exact command.");
 
     fireEvent.click(screen.getByRole("button", { name: "Run once" }));
     expect(onRunOnce).toHaveBeenCalledTimes(1);
@@ -555,7 +556,7 @@ function createMockDesktopBridge(
     runAction: vi.fn(() =>
       Promise.resolve({ exitCode: 0, stdout: "ok", stderr: "", success: true }),
     ),
-    saveSummaryMarkdown: vi.fn(() => Promise.resolve()),
+    saveSummaryMarkdown: vi.fn((path: string) => Promise.resolve(path)),
     revealInFileManager: vi.fn(() => Promise.resolve()),
     ...overrides,
   };
@@ -762,6 +763,7 @@ describe("createTauriFetch", () => {
       cmd: "desktop_api_request",
       args: {
         request: {
+          host: "",
           method: "GET",
           path: "/api/v1/library",
           body: null,
@@ -823,8 +825,8 @@ describe("MeetingSummaryPage desktop file export", () => {
       Promise.resolve(`/Users/test/Meetings/${suggestedFilename}`),
     );
     const saveSummaryMarkdown = vi.fn<
-      (path: string, markdown: string) => Promise<void>
-    >(() => Promise.resolve());
+      (path: string, markdown: string) => Promise<string>
+    >((path) => Promise.resolve(path.replace(".md", " (2).md")));
     const revealInFileManager = vi.fn<(path: string) => Promise<void>>(() =>
       Promise.resolve(),
     );
@@ -882,7 +884,9 @@ describe("MeetingSummaryPage desktop file export", () => {
       screen.getByRole("button", { name: "Reveal in file manager" }),
     );
     await waitFor(() => {
-      expect(revealInFileManager).toHaveBeenCalledWith(savedPath);
+      expect(revealInFileManager).toHaveBeenCalledWith(
+        savedPath?.replace(".md", " (2).md"),
+      );
     });
   });
 });

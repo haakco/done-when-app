@@ -1156,7 +1156,8 @@
 
 .hud-sync-status[data-sync-status="offline"],
 .hud-sync-status[data-sync-status="stale"],
-.hud-sync-status[data-sync-status="finish-pending"] {
+.hud-sync-status[data-sync-status="finish-pending"],
+.hud-sync-status[data-sync-status="delete-pending"] {
   color: var(--hud-amber);
 }
 
@@ -1232,6 +1233,13 @@
 @media (hover: none), (pointer: coarse) {
   .hud-hints {
     display: none;
+  }
+
+  /* Smaller text makes iOS zoom the page in when the box is tapped. */
+  .hud-notes-textarea,
+  .hud-spinoff-input,
+  .hud-rating-input {
+    font-size: 16px;
   }
 }
 

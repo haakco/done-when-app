@@ -4,10 +4,11 @@ import type {
   MachineAction,
   RollCallData,
 } from "../../lib/meeting-hud-core";
+import { getDesktopHost } from "../../lib/app-host";
 import { loadStoredOwnerToken } from "../../data/meeting-hud-api";
 import { createClientId } from "../hud/hud-helpers";
 
-export const CLICK_THROUGH_DISABLED_EVENT = "desktop:click-through-disabled";
+const CLICK_THROUGH_DISABLED_EVENT = "desktop:click-through-disabled";
 
 export interface PlatformCapabilities {
   readonly os: string;
@@ -106,10 +107,13 @@ export interface ActionExecutionResult {
 
 export interface DesktopTransport {
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  /** Calls `handler` for each event the shell sends; resolves to a function that stops it. */
+  readonly listen?: (event: string, handler: () => void) => Promise<() => void>;
 }
 
 interface TauriInternals {
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  transformCallback(handler: () => void): number;
 }
 
 function getTauriInternals(): TauriInternals | null {
@@ -132,6 +136,8 @@ export interface DesktopSessionInfo {
   readonly host: string;
   readonly signedIn: boolean;
   readonly authAvailable: boolean;
+  /** Tells this account from any other on this computer; never a token. */
+  readonly accountKey?: string | null;
   /** Why the saved sign-in cannot be used, when signing in again is needed. */
   readonly signInProblem?: string | null;
 }
@@ -152,6 +158,8 @@ export interface DesktopApiHeader {
 }
 
 export interface DesktopApiRequest {
+  /** The server this page was opened for; the shell refuses the request once it uses another. */
+  readonly host: string;
   readonly method: string;
   readonly path: string;
   readonly body?: string | null;
@@ -264,7 +272,7 @@ export interface DesktopBridge {
   getDesktopSession(): Promise<DesktopSessionInfo>;
   readonly setDesktopHost?: (host: string) => Promise<DesktopSessionInfo>;
   desktopSignIn(): Promise<DesktopSessionInfo>;
-  desktopSignOut(discardUnsent: boolean): Promise<DesktopSignOutResult>;
+  desktopSignOut(discardUnsent?: boolean): Promise<DesktopSignOutResult>;
   getUnassignedWork(): Promise<DesktopUnassignedWork>;
   claimUnassignedWork(): Promise<void>;
   desktopApiRequest(request: DesktopApiRequest): Promise<DesktopApiResponse>;
@@ -294,8 +302,12 @@ export interface DesktopBridge {
     allowOnce: boolean,
     confirmed?: boolean,
   ): Promise<ActionExecutionResult>;
-  saveSummaryMarkdown(path: string, markdown: string): Promise<void>;
+  /** Resolves to the path written, which gets a number when the name is taken. */
+  saveSummaryMarkdown(path: string, markdown: string): Promise<string>;
   revealInFileManager(path: string): Promise<void>;
+  readonly onClickThroughDisabled?: (
+    handler: () => void,
+  ) => Promise<() => void>;
   readonly getLocalLibrary?: () => Promise<DesktopLocalLibrary>;
   readonly getLocalRun?: (
     runId: string,
@@ -304,6 +316,9 @@ export interface DesktopBridge {
 }
 
 export interface DesktopBridgeWithLocalSync extends DesktopBridge {
+  getActiveHost(): Promise<string>;
+  /** Saves a document in the Downloads folder and resolves to the path written. */
+  saveExport(fileName: string, bytes: Uint8Array): Promise<string>;
   setDesktopHost(host: string): Promise<DesktopSessionInfo>;
   getLocalLibrary(): Promise<DesktopLocalLibrary>;
   getLocalRun(runId: string): Promise<DesktopLocalRunSnapshot | null>;
@@ -355,6 +370,22 @@ function createWindowTransport(): DesktopTransport {
         throw normalizeDesktopError(err);
       });
     },
+    async listen(event, handler): Promise<() => void> {
+      const internals = getTauriInternals();
+      if (!internals) {
+        throw new Error("Tauri desktop runtime is not available.");
+      }
+      const eventId = await internals.invoke<number>("plugin:event|listen", {
+        event,
+        target: { kind: "Any" },
+        handler: internals.transformCallback(handler),
+      });
+      return () => {
+        void internals
+          .invoke("plugin:event|unlisten", { event, eventId })
+          .catch(() => undefined);
+      };
+    },
   };
 }
 
@@ -374,7 +405,9 @@ async function invokeVoid(
 export function createDesktopBridge(
   transport: DesktopTransport = createWindowTransport(),
 ): DesktopBridgeWithLocalSync {
+  const { listen } = transport;
   return {
+    getActiveHost: () => invokeNormalized<string>(transport, "desktop_active_host"),
     getDesktopSession: () =>
       invokeNormalized<DesktopSessionInfo>(transport, "desktop_get_session"),
     setDesktopHost: (host) =>
@@ -387,7 +420,7 @@ export function createDesktopBridge(
         "desktop_sign_in",
         ownerArgs(),
       ),
-    desktopSignOut: (discardUnsent) =>
+    desktopSignOut: (discardUnsent = false) =>
       invokeNormalized<DesktopSignOutResult>(transport, "desktop_sign_out", {
         discardUnsent,
       }),
@@ -461,7 +494,15 @@ export function createDesktopBridge(
         confirmed,
       }),
     saveSummaryMarkdown: (path, markdown) =>
-      invokeVoid(transport, "save_summary_markdown", { path, markdown }),
+      invokeNormalized<string>(transport, "save_summary_markdown", {
+        path,
+        markdown,
+      }),
+    saveExport: (fileName, bytes) =>
+      invokeNormalized<string>(transport, "desktop_save_export", {
+        fileName,
+        bytes: Array.from(bytes),
+      }),
     revealInFileManager: (path) =>
       invokeVoid(transport, "reveal_in_file_manager", { path }),
     getLocalLibrary: () =>
@@ -482,7 +523,22 @@ export function createDesktopBridge(
         "desktop_sync_now",
         { runId: runId ?? null, ...ownerArgs() },
       ),
+    ...(listen
+      ? {
+          onClickThroughDisabled: (handler: () => void) =>
+            listen(CLICK_THROUGH_DISABLED_EVENT, handler),
+        }
+      : {}),
   };
+}
+
+let sharedBridge: DesktopBridgeWithLocalSync | null = null;
+
+/** The desktop shell, or null on the web. One object, so everything shares one sign-in state. */
+export function getDesktopBridge(): DesktopBridgeWithLocalSync | null {
+  if (!isTauriDesktop()) return null;
+  sharedBridge ??= createDesktopBridge();
+  return sharedBridge;
 }
 
 function isProxiedPath(pathname: string): boolean {
@@ -576,6 +632,7 @@ export function createTauriFetch(
     }
 
     const request: DesktopApiRequest = {
+      host: getDesktopHost() ?? "",
       method,
       path: proxiedPath,
       body,

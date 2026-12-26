@@ -18,8 +18,8 @@
     "lint": "eslint ."
   },
   "dependencies": {
-    "@haakco/custd-react": "3.203.0",
-    "@haakco/custd-sdk": "3.203.0",
+    "@haakco/custd-react": "3.204.0",
+    "@haakco/custd-sdk": "3.204.0",
     "@tanstack/react-query": "^5.107.1",
     "@xyflow/react": "13.0.2",
     "react": "^19.3.1",

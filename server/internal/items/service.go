@@ -32,6 +32,7 @@ const (
 	defaultModelCalcPerKeyMax = 2
 	defaultModelCalcTimeout   = 5 * time.Second
 	defaultRetryAfterSeconds  = 2
+	afterCommitTimeout        = 15 * time.Second
 	planForecastMaxWait       = 3 * time.Second
 	planForecastRetryInterval = 100 * time.Millisecond
 )
@@ -112,27 +113,51 @@ func (s *Service) Store() *Store {
 	return s.store
 }
 
+// AccessRequest says who asks for which item. ViaUUID names the caller's own dashboard or plan that contains the
+// item. It matters only without a link token, because a token already names its container.
+type AccessRequest struct {
+	LinkToken    string
+	Account      *AccountIdentity
+	ItemUUID     string
+	ViaUUID      string
+	RequireWrite bool
+}
+
 // ResolveAccess authenticates an item operation from a link token and/or signed-in account.
-func (s *Service) ResolveAccess(ctx context.Context, linkToken string, account *AccountIdentity, itemQueryUUID string, requireWrite bool) (AccessContext, error) {
+func (s *Service) ResolveAccess(ctx context.Context, req AccessRequest) (AccessContext, error) {
 	now := s.Now()
-	if linkToken != "" {
-		link, item, err := s.store.GetLinkByTokenHash(ctx, HashToken(linkToken), now)
+	if req.LinkToken != "" {
+		link, item, err := s.store.GetLinkByTokenHash(ctx, HashToken(req.LinkToken), now)
 		if err != nil {
 			return AccessContext{}, err
 		}
-		return s.resolveLinkAccess(ctx, link, item, account, itemQueryUUID, requireWrite, now)
+		return s.resolveLinkAccess(ctx, link, item, req, now)
 	}
-	if account == nil || account.PrincipalID == "" {
+	if req.Account == nil || req.Account.PrincipalID == "" {
 		return AccessContext{}, newProblem(401, CodeSignInRequired, "Sign in required", "Present a link token or sign in.")
 	}
-	if itemQueryUUID == "" {
+	if req.ItemUUID == "" {
 		return AccessContext{}, newProblem(400, CodeInvalid, "Item required", "Provide the item UUID query parameter.")
 	}
-	item, err := s.store.GetItemByUUID(ctx, itemQueryUUID, now)
+	if req.ViaUUID == "" {
+		return s.ownItemAccess(ctx, req.Account, req.ItemUUID, req.RequireWrite, now)
+	}
+	container, err := s.store.GetItemByUUID(ctx, req.ViaUUID, now)
 	if err != nil {
 		return AccessContext{}, err
 	}
-	if item.OwnerPrincipalID == nil || *item.OwnerPrincipalID != account.PrincipalID {
+	if !accountOwns(req.Account, container) {
+		return AccessContext{}, newProblem(403, CodeLinkRefused, "Access refused", "You do not own the item given as via.")
+	}
+	return s.memberAccess(ctx, container, req, now)
+}
+
+func (s *Service) ownItemAccess(ctx context.Context, account *AccountIdentity, itemUUID string, requireWrite bool, now time.Time) (AccessContext, error) {
+	item, err := s.store.GetItemByUUID(ctx, itemUUID, now)
+	if err != nil {
+		return AccessContext{}, err
+	}
+	if !accountOwns(account, item) {
 		return s.resolveOwnedContainerAccess(ctx, account, item, requireWrite, now)
 	}
 	return AccessContext{
@@ -143,7 +168,6 @@ func (s *Service) ResolveAccess(ctx context.Context, linkToken string, account *
 		Ownership:   OwnershipYours,
 		OwnerUserID: item.OwnerPrincipalID,
 		Account:     account,
-		IsReadOnly:  false,
 	}, nil
 }
 
@@ -153,7 +177,7 @@ func (s *Service) resolveOwnedContainerAccess(ctx context.Context, account *Acco
 	if requireWrite {
 		return AccessContext{}, refused
 	}
-	target, err := s.store.ItemThroughContainer(ctx, nil, &account.PrincipalID, item.UUID, now)
+	target, viaPlan, err := s.store.ItemThroughContainer(ctx, nil, &account.PrincipalID, item.UUID, now)
 	if isNotFoundProblem(err) {
 		return AccessContext{}, refused
 	}
@@ -169,41 +193,64 @@ func (s *Service) resolveOwnedContainerAccess(ctx context.Context, account *Acco
 		OwnerUserID: target.OwnerPrincipalID,
 		Account:     account,
 		IsReadOnly:  true,
+		ViaPlan:     viaPlan,
 	}, nil
 }
 
-func (s *Service) resolveLinkAccess(ctx context.Context, link LinkRecord, item ItemRecord, account *AccountIdentity, itemQueryUUID string, requireWrite bool, now time.Time) (AccessContext, error) {
-	target := item
-	role := link.LinkRole
-	if itemQueryUUID != "" && itemQueryUUID != item.UUID {
-		if item.Kind != KindLinkCollection && item.Kind != KindPlan {
-			return AccessContext{}, newProblem(403, CodeLinkRefused, "Wrong item", "This link does not open the requested item.")
-		}
-		child, err := s.store.ItemThroughContainer(ctx, &item.ID, nil, itemQueryUUID, now)
-		if err != nil {
-			return AccessContext{}, err
-		}
-		if requireWrite {
-			return AccessContext{}, newProblem(403, CodeReadOnlyLink, "Read-only access", "A dashboard or plan link cannot change the items in it.")
-		}
-		target = child
-		role = RoleShare
+func (s *Service) resolveLinkAccess(ctx context.Context, link LinkRecord, item ItemRecord, req AccessRequest, now time.Time) (AccessContext, error) {
+	if req.ItemUUID != "" && req.ItemUUID != item.UUID {
+		access, err := s.memberAccess(ctx, item, req, now)
+		access.ViaLinkID = &link.ID
+		return access, err
 	}
-	if requireWrite && role != RoleOwner {
+	if req.RequireWrite && link.LinkRole != RoleOwner {
 		return AccessContext{}, newProblem(403, CodeReadOnlyLink, "Read-only link", "This share link cannot make changes.")
 	}
-	viaLinkID := link.ID
 	return AccessContext{
-		ItemID:      target.ID,
-		ItemUUID:    target.UUID,
-		Kind:        target.Kind,
-		Role:        role,
-		Ownership:   ownershipFor(target.OwnerPrincipalID, account),
-		ViaLinkID:   &viaLinkID,
-		OwnerUserID: target.OwnerPrincipalID,
-		Account:     account,
-		IsReadOnly:  role != RoleOwner,
+		ItemID:      item.ID,
+		ItemUUID:    item.UUID,
+		Kind:        item.Kind,
+		Role:        link.LinkRole,
+		Ownership:   ownershipFor(item.OwnerPrincipalID, req.Account),
+		ViaLinkID:   &link.ID,
+		OwnerUserID: item.OwnerPrincipalID,
+		Account:     req.Account,
+		IsReadOnly:  link.LinkRole != RoleOwner,
 	}, nil
+}
+
+// memberAccess opens an item inside a dashboard or plan that the caller may read, always as a read-only share view.
+func (s *Service) memberAccess(ctx context.Context, container ItemRecord, req AccessRequest, now time.Time) (AccessContext, error) {
+	member, err := s.memberItem(ctx, container, req.Account, req.ItemUUID, now)
+	if err != nil {
+		return AccessContext{}, err
+	}
+	if req.RequireWrite {
+		return AccessContext{}, newProblem(403, CodeReadOnlyLink, "Read-only access", "An item opened through its dashboard or plan cannot be changed.")
+	}
+	return AccessContext{
+		ItemID:      member.ID,
+		ItemUUID:    member.UUID,
+		Kind:        member.Kind,
+		Role:        RoleShare,
+		Ownership:   ownershipFor(member.OwnerPrincipalID, req.Account),
+		OwnerUserID: member.OwnerPrincipalID,
+		Account:     req.Account,
+		IsReadOnly:  true,
+		ViaPlan:     container.Kind == KindPlan,
+	}, nil
+}
+
+// memberItem finds an item that a dashboard or plan opens besides itself.
+func (s *Service) memberItem(ctx context.Context, container ItemRecord, account *AccountIdentity, itemUUID string, now time.Time) (ItemRecord, error) {
+	switch container.Kind {
+	case KindLinkCollection:
+		return s.store.CollectionContainsItem(ctx, container.ID, itemUUID, now)
+	case KindPlan:
+		return s.store.PlanPart(ctx, container, account, itemUUID, now)
+	default:
+		return ItemRecord{}, newProblem(403, CodeLinkRefused, "Wrong item", "Only a dashboard or plan opens other items.")
+	}
 }
 
 func ownershipFor(ownerPrincipalID *string, account *AccountIdentity) string {
@@ -252,6 +299,9 @@ func (s *Service) CreateItem(ctx context.Context, req CreateItemRequest, account
 }
 
 func validateCreateItem(req CreateItemRequest) error {
+	if err := req.validateTexts(); err != nil {
+		return err
+	}
 	switch req.Kind {
 	case KindMeasurementProject, KindLinkCollection, KindPlan, KindUncertaintyModel:
 	default:
@@ -307,6 +357,11 @@ func (s *Service) ReadItem(ctx context.Context, access AccessContext) (ItemReadD
 	}
 	if err := s.populateKindRead(ctx, rec, &dto, now); err != nil {
 		return ItemReadDTO{}, "", err
+	}
+	if access.ViaPlan && dto.LinkCollection != nil {
+		for i := range dto.LinkCollection.Entries {
+			dto.LinkCollection.Entries[i].ShareToken = ""
+		}
 	}
 	return dto, computeETag(dto), nil
 }
@@ -394,6 +449,9 @@ func (s *Service) ClaimItem(ctx context.Context, linkToken string, account *Acco
 
 // UpdateSettings updates item settings, recomputing any existing forecast when deliveryTargetDate changes.
 func (s *Service) UpdateSettings(ctx context.Context, access AccessContext, req UpdateSettingsRequest) (ItemReadDTO, error) {
+	if err := req.validateTexts(); err != nil {
+		return ItemReadDTO{}, err
+	}
 	if req.IdleExpirySeconds != nil {
 		v := *req.IdleExpirySeconds
 		if v < MinIdleExpirySeconds || v > MaxIdleExpirySeconds {
@@ -401,19 +459,30 @@ func (s *Service) UpdateSettings(ctx context.Context, access AccessContext, req 
 		}
 	}
 	now := s.Now()
-	if err := s.store.UpdateItemSettings(ctx, access.ItemID, access.Kind, req, now); err != nil {
+	recorded, err := s.store.UpdateItemSettings(ctx, access.ItemID, access.Kind, req, now)
+	if err != nil {
 		return ItemReadDTO{}, err
+	}
+	if recorded > 0 {
+		s.wakeAlertWorker()
 	}
 	if access.Kind == KindMeasurementProject && req.Project != nil && req.Project.DeliveryTargetDate != nil && s.forecaster != nil {
 		if err := s.recomputeLatestForecastIfPresent(ctx, access); err != nil {
 			s.logger.Warn("forecast_recompute_after_date_change_failed", "item_uuid", access.ItemUUID, "err", err)
+			if delErr := s.store.DeleteCurrentRunForecasts(context.WithoutCancel(ctx), access.ItemID); delErr != nil {
+				s.logger.Error("stale_forecast_removal_failed", "item_uuid", access.ItemUUID, "err", delErr)
+			}
 		}
 	}
 	read, _, err := s.ReadItem(ctx, access)
 	return read, err
 }
 
+// recomputeLatestForecastIfPresent replaces the stored forecast after its inputs changed. The change is already
+// saved, so it finishes even if the client left.
 func (s *Service) recomputeLatestForecastIfPresent(ctx context.Context, access AccessContext) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), afterCommitTimeout)
+	defer cancel()
 	prev, found, err := s.store.GetLatestForecastRun(ctx, access.ItemID)
 	if err != nil || !found {
 		return err
@@ -457,7 +526,8 @@ func (s *Service) DeleteMeasurement(ctx context.Context, access AccessContext, o
 // CompleteProject marks a measurement project completed and evaluates target_reached alerts.
 func (s *Service) CompleteProject(ctx context.Context, access AccessContext, completedAt time.Time) (ItemReadDTO, error) {
 	now := s.Now()
-	if err := s.store.SetProjectStatus(ctx, access.ItemID, "completed", &completedAt, now); err != nil {
+	at := completedAt.UTC()
+	if err := s.store.SetProjectStatus(ctx, access.ItemID, projectCompleted, &at, now); err != nil {
 		return ItemReadDTO{}, err
 	}
 	s.wakeAlertWorker()
@@ -467,7 +537,8 @@ func (s *Service) CompleteProject(ctx context.Context, access AccessContext, com
 
 // CancelProject marks a measurement project canceled.
 func (s *Service) CancelProject(ctx context.Context, access AccessContext) (ItemReadDTO, error) {
-	if err := s.store.SetProjectStatus(ctx, access.ItemID, "canceled", nil, s.Now()); err != nil {
+	now := s.Now()
+	if err := s.store.SetProjectStatus(ctx, access.ItemID, projectCanceled, nil, now); err != nil {
 		return ItemReadDTO{}, err
 	}
 	read, _, err := s.ReadItem(ctx, access)
@@ -476,7 +547,8 @@ func (s *Service) CancelProject(ctx context.Context, access AccessContext) (Item
 
 // ReopenProject reopens a measurement project and resets target_reached alert trigger state.
 func (s *Service) ReopenProject(ctx context.Context, access AccessContext) (ItemReadDTO, error) {
-	if err := s.store.SetProjectStatus(ctx, access.ItemID, "active", nil, s.Now()); err != nil {
+	now := s.Now()
+	if err := s.store.SetProjectStatus(ctx, access.ItemID, projectActive, nil, now); err != nil {
 		return ItemReadDTO{}, err
 	}
 	read, _, err := s.ReadItem(ctx, access)
@@ -507,16 +579,19 @@ func (s *Service) UpdatePlan(ctx context.Context, access AccessContext, req Plan
 func (s *Service) PlanForecast(ctx context.Context, access AccessContext) (PlanForecastDTO, error) {
 	deadline := time.Now().Add(planForecastMaxWait)
 	for {
-		cached, ok, err := s.store.CachedPlanForecast(ctx, access, s.Now())
-		if err != nil || ok {
-			return cached, err
+		in, err := s.store.gatherPlanForecast(ctx, access, s.Now())
+		if err != nil {
+			return PlanForecastDTO{}, err
+		}
+		if cached, ok := s.store.cachedPlanForecast(ctx, in); ok {
+			return cached, nil
 		}
 		release, err := s.acquireModelCalcSlot(access)
 		if err == nil {
 			defer release()
 			calcCtx, cancel := context.WithTimeout(ctx, s.modelCalcTimeout)
 			defer cancel()
-			return s.store.ComputeAndStorePlanForecast(calcCtx, access, s.Now())
+			return s.store.computePlanForecast(calcCtx, in)
 		}
 		if time.Now().After(deadline) {
 			return PlanForecastDTO{}, err
@@ -798,6 +873,10 @@ func (s *Service) CopyModel(ctx context.Context, access AccessContext, req Model
 	if name == "" {
 		name = "Copy of " + src.Name
 	}
+	relink, err := s.store.quantitiesToRelink(ctx, srcVersionID, access.Account, s.Now())
+	if err != nil {
+		return ItemCreatedDTO{}, err
+	}
 	created, err := s.CreateItem(ctx, CreateItemRequest{
 		Kind: KindUncertaintyModel,
 		UncertaintyModel: &CreateModelRequest{
@@ -805,22 +884,14 @@ func (s *Service) CopyModel(ctx context.Context, access AccessContext, req Model
 			Description: src.Description,
 			Quantities:  quantities,
 			Note:        note,
+
+			copyLinksFrom: srcVersionID,
 		},
 	}, access.Account)
 	if err != nil {
 		return ItemCreatedDTO{}, err
 	}
-	if srcVersionID > 0 {
-		now := s.Now()
-		dstItem, err := s.store.GetItemByUUID(ctx, created.Item.Item.ItemUUID, now)
-		if err == nil {
-			relink, err := s.store.copyModelBindingLinks(ctx, srcVersionID, dstItem.ID, access.Account, now)
-			if err != nil {
-				return ItemCreatedDTO{}, err
-			}
-			created.RelinkRequired = relink
-		}
-	}
+	created.RelinkRequired = relink
 	return created, nil
 }
 

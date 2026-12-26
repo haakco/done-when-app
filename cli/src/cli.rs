@@ -419,12 +419,20 @@ pub fn dispatch(
     err: &mut dyn Write,
 ) -> CliResult<()> {
     match command {
-        Command::Login => print(out, json, &ops::login(ctx, err)?),
+        Command::Login => {
+            print(out, json, &ops::login(ctx, err)?)?;
+            if let Some(warning) = crate::meeting::unassigned_warning(ctx)? {
+                writeln!(err, "done-when: {warning}")?;
+            }
+            Ok(())
+        }
         Command::SignOut(args) | Command::Auth(AuthCommand::Logout(args)) => {
             print(out, json, &ops::sign_out(ctx, args.force)?)
         }
         Command::New(NewCommand::Counter(args)) => {
-            print(out, json, &ops::create_counter(ctx, &args.into())?)
+            let report = ops::create_counter(ctx, &args.into())?;
+            print(out, json, &report)?;
+            report.check_outcome()
         }
         Command::Add(args) => {
             let item = read_write_item(&args.item, input)?;
@@ -500,8 +508,10 @@ fn dispatch_meeting(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> CliResult<()> {
-    if !matches!(command, MeetingCommand::Claim(_) | MeetingCommand::Sync(_))
-        && let Some(warning) = crate::meeting::unassigned_warning(ctx)?
+    if !matches!(
+        command,
+        MeetingCommand::Claim(_) | MeetingCommand::Sync(_) | MeetingCommand::Follow(_)
+    ) && let Some(warning) = crate::meeting::unassigned_warning(ctx)?
     {
         writeln!(err, "done-when: {warning}")?;
     }

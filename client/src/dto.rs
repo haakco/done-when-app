@@ -100,6 +100,10 @@ pub struct MeetingTypeResponse {
 pub struct SaveMeetingTypeRequest {
     pub title: String,
     pub yaml_content: String,
+    /// Server version this content was edited from; `0` means the type must not exist yet. The
+    /// server answers 409 with its current copy on a mismatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<i64>,
 }
 
 /// One entry in `POST /api/v1/meeting-types/import`.

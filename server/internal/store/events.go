@@ -14,6 +14,12 @@ import (
 	"github.com/haakco/done-when-app/server/internal/service"
 )
 
+// Every read of a run loads all of its events and notes, so both are bounded.
+const (
+	MaxEventsPerRun = 10000
+	MaxNotesPerRun  = 1000
+)
+
 type querier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
@@ -162,6 +168,9 @@ func insertBatchEvents(
 			out = append(out, prev)
 			continue
 		}
+		if nextSeq >= MaxEventsPerRun {
+			return nil, false, fmt.Errorf("%w: a meeting run keeps at most %d events", model.ErrLimitReached, MaxEventsPerRun)
+		}
 		nextSeq++
 		ev := model.TimingEvent{
 			ID:        item.ID,
@@ -267,6 +276,14 @@ func upsertNoteTx(ctx context.Context, tx pgx.Tx, params service.UpsertNoteParam
 		}
 		if params.BaseRevision != existing.Revision {
 			return existing, false, &NoteConflictError{Current: existing}
+		}
+	} else {
+		var count int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM meeting_run_notes WHERE run_id = $1`, params.RunID).Scan(&count); err != nil {
+			return model.RunNote{}, false, fmt.Errorf("store: count notes: %w", err)
+		}
+		if count >= MaxNotesPerRun {
+			return model.RunNote{}, false, fmt.Errorf("%w: a meeting run keeps at most %d notes", model.ErrLimitReached, MaxNotesPerRun)
 		}
 	}
 	var note model.RunNote
@@ -404,7 +421,8 @@ func loadRollCallForUpdate(ctx context.Context, tx pgx.Tx, runID string) (model.
 		runID,
 	).Scan(&rc.RunID, &raw, &rc.Revision, &rc.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return model.RunRollCall{}, false, nil
+		none := model.RollCallData{Original: []string{}, Present: []string{}, Additional: []string{}}
+		return model.RunRollCall{RunID: runID, Data: none}, false, nil
 	}
 	if err != nil {
 		return model.RunRollCall{}, false, fmt.Errorf("store: lock roll call: %w", err)

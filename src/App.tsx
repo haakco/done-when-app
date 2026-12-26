@@ -6,6 +6,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { MeetingOutboxSync } from "./components/hud/MeetingOutboxSync";
 import { Layout } from "./components/Layout";
 import { DEFAULT_DESCRIPTION, DEFAULT_TITLE, publicRouteFor } from "./public-routes";
+import { reloadOnMissingChunk } from "./lib/reload-on-missing-chunk";
 import { ApiPage } from "./pages/ApiPage";
 import { AuthCallbackPage } from "./pages/AuthCallbackPage";
 import { HomePage } from "./pages/HomePage";
@@ -45,6 +46,7 @@ function usePublicRouteMeta() {
 /** Every app route. Keep public/custd-app.json's SPA fallbacks and shareable routes in step. */
 export function App() {
   usePublicRouteMeta();
+  useEffect(() => reloadOnMissingChunk(window, () => { window.location.reload(); }), []);
   return (
     <ErrorBoundary>
     <MeetingOutboxSync />

@@ -20,7 +20,7 @@ const (
 	realtimePublishTimeout = 2 * time.Second
 	maxPendingPublishes    = 1024
 
-	maxIDLength        = 256
+	maxIDLength        = model.MaxIDLength
 	maxTitleLength     = 500
 	maxPathLength      = 512
 	maxParticipantLen  = 256

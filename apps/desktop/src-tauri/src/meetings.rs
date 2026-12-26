@@ -10,16 +10,17 @@ use done_when_client::{
     MeetingApiClient, MeetingRun, MeetingTypeSummary, OWNER_TOKEN_HEADER, RawHttpRequest,
     RawHttpResponse, SESSION_IDENTITIES_FILE, SyncClient, UnsentWork,
 };
-use done_when_desktop_logic::{DesktopConfig, normalize_desktop_host, save_desktop_config};
-use serde::Serialize;
+use done_when_desktop_logic::{normalize_desktop_host, require_active_host};
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
 use crate::{
-    DESKTOP_CONFIG_FILE_NAME, active_desktop_host, app_data_dir_path, config_file_path,
-    open_system_browser, run_blocking,
+    active_desktop_host, app_data_dir_path, open_system_browser, run_blocking,
+    update_desktop_config,
 };
 
 const LIBRARY_PATH: &str = "/api/v1/library";
+const ACCOUNT_KEY_PREFIX: &str = "account:sub:";
 
 /// The session the window works in, kept until its host or owner changes.
 #[derive(Default)]
@@ -90,7 +91,9 @@ impl Meetings {
     }
 
     fn session_info(&self) -> Result<DesktopSessionInfo, ClientError> {
-        let signed_in = self.session.account()?.is_some();
+        let account = self.session.account()?;
+        let signed_in = account.is_some();
+        let account_key = account.filter(|key| key.starts_with(ACCOUNT_KEY_PREFIX));
         let sign_in_problem = match self.session.signed_in() {
             Err(err @ (ClientError::SignIn(_) | ClientError::AccountChanged)) => {
                 Some(err.to_string())
@@ -104,6 +107,7 @@ impl Meetings {
                 .session
                 .discovery()
                 .is_ok_and(|discovery| discovery.native_sign_in.is_some()),
+            account_key,
             sign_in_problem,
         })
     }
@@ -135,6 +139,17 @@ where
     .await
 }
 
+/// Relative API request proxied through `desktop_api_request`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopApiRequest {
+    /// Host the page built this request for; when present, refused if the app switched hosts.
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(flatten)]
+    pub raw: RawHttpRequest,
+}
+
 /// Session state reported to the desktop WebView for host display and sign-in controls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,6 +157,8 @@ pub struct DesktopSessionInfo {
     host: String,
     signed_in: bool,
     auth_available: bool,
+    /// Tells this account from any other on this computer; never a token.
+    account_key: Option<String>,
     /// Why the saved sign-in cannot be used right now, when signing in again is needed.
     sign_in_problem: Option<String>,
 }
@@ -206,9 +223,8 @@ pub struct DesktopUnassignedWork {
 #[tauri::command]
 pub async fn set_desktop_host(app: AppHandle, host: String) -> Result<DesktopSessionInfo, String> {
     let normalized = normalize_desktop_host(&host).map_err(|err| err.to_string())?;
-    let path = config_file_path(&app, DESKTOP_CONFIG_FILE_NAME)?;
-    save_desktop_config(&path, &DesktopConfig { host: normalized })
-        .map_err(|err| err.to_string())?;
+    update_desktop_config(&app, |config| config.host = normalized)?;
+    app.state::<MeetingSessions>().close();
     desktop_get_session(app).await
 }
 
@@ -248,10 +264,11 @@ pub async fn desktop_sign_in(
 #[tauri::command]
 pub async fn desktop_sign_out(
     app: AppHandle,
-    discard_unsent: bool,
+    discard_unsent: Option<bool>,
 ) -> Result<DesktopSignOutResult, String> {
+    let discard = discard_unsent.unwrap_or(false);
     with_meetings(app, None, move |meetings, sessions| {
-        let unsent_work = if discard_unsent {
+        let unsent_work = if discard {
             UnsentWork::Discard
         } else {
             // Best effort: whatever cannot be sent now is counted and asked about below.
@@ -275,19 +292,24 @@ pub async fn desktop_sign_out(
 #[tauri::command]
 pub async fn desktop_api_request(
     app: AppHandle,
-    request: RawHttpRequest,
+    request: DesktopApiRequest,
 ) -> Result<RawHttpResponse, String> {
     let owner_token = request
+        .raw
         .headers
         .iter()
         .find(|header| header.name.eq_ignore_ascii_case(OWNER_TOKEN_HEADER))
         .map(|header| header.value.clone());
     let for_refresh = app.clone();
     with_meetings(app, owner_token, move |meetings, _| {
+        if let Some(expected_host) = request.host.as_deref() {
+            require_active_host(expected_host, &meetings.session.host)
+                .map_err(|err| ClientError::InvalidInput(err.to_string()))?;
+        }
         let answer = meetings
             .sync_client()?
-            .api_request(&meetings.session, &request)?;
-        if answer.is_success() && request.path == LIBRARY_PATH {
+            .api_request(&meetings.session, &request.raw)?;
+        if answer.is_success() && request.raw.path == LIBRARY_PATH {
             refresh_offline_library(for_refresh, meetings);
         }
         Ok(answer)
@@ -321,8 +343,9 @@ pub async fn desktop_import_workspace(
     app: AppHandle,
     folder_path: String,
     owner_token: Option<String>,
-    force: bool,
+    force: Option<bool>,
 ) -> Result<DesktopImportReport, String> {
+    let force_overwrite = force.unwrap_or(false);
     with_meetings(app, owner_token, move |meetings, _| {
         let folder = Path::new(folder_path.trim());
         if folder_path.trim().is_empty() || !folder.is_dir() {
@@ -332,7 +355,7 @@ pub async fn desktop_import_workspace(
             )));
         }
         let options = ImportOptions {
-            force,
+            force: force_overwrite,
             state_path: None,
         };
         let report = meetings
@@ -380,6 +403,40 @@ pub async fn desktop_local_run(
     .await
 }
 
+/// Sends waiting changes and pulls the server's latest library/run state into the local cache.
+fn sync_and_refresh(
+    sync: &mut SyncClient,
+    run_id: Option<&str>,
+) -> Result<DesktopSyncReport, ClientError> {
+    let flush = sync.flush_outbox()?;
+    let mut last_error = flush.last_error;
+    if flush.parked > 0 && last_error.is_none() {
+        last_error = Some(format!(
+            "{} change(s) were refused by the server and kept on this computer.",
+            flush.parked
+        ));
+    }
+    if flush.online {
+        let library = sync.pull_library().map(|_| ());
+        let run = match run_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => sync.pull_run(id).map(|_| ()),
+            None => Ok(()),
+        };
+        for failure in [library, run].into_iter().filter_map(Result::err) {
+            if !failure.is_network() {
+                last_error.get_or_insert_with(|| format!("Refresh failed: {failure}"));
+            }
+        }
+    }
+    Ok(DesktopSyncReport {
+        flushed: flush.flushed,
+        remaining: flush.remaining + flush.parked,
+        online: flush.online,
+        last_error,
+        latest_run_id: sync.current_run_id()?,
+    })
+}
+
 #[tauri::command]
 pub async fn desktop_sync_now(
     app: AppHandle,
@@ -388,31 +445,7 @@ pub async fn desktop_sync_now(
 ) -> Result<DesktopSyncReport, String> {
     with_meetings(app, owner_token, move |meetings, _| {
         let mut sync = meetings.sync_client()?;
-        let flush = sync.flush_outbox()?;
-        let mut last_error = flush.last_error;
-        if flush.parked > 0 && last_error.is_none() {
-            last_error = Some(format!(
-                "{} change(s) were refused by the server and kept on this computer.",
-                flush.parked
-            ));
-        }
-        if flush.online {
-            let library = sync.pull_library().map(|_| ());
-            let run = match run_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
-                Some(id) => sync.pull_run(id).map(|_| ()),
-                None => Ok(()),
-            };
-            for failure in [library, run].into_iter().filter_map(Result::err) {
-                last_error.get_or_insert_with(|| format!("Refresh failed: {failure}"));
-            }
-        }
-        Ok(DesktopSyncReport {
-            flushed: flush.flushed,
-            remaining: flush.remaining + flush.parked,
-            online: flush.online,
-            last_error,
-            latest_run_id: sync.current_run_id()?,
-        })
+        sync_and_refresh(&mut sync, run_id.as_deref())
     })
     .await
 }
@@ -455,9 +488,32 @@ pub async fn desktop_claim_unassigned(
 
 #[cfg(test)]
 mod tests {
-    use super::MeetingSessions;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use done_when_client::{LocalStore, MeetingApiClient, SyncClient};
+
+    use super::{DesktopApiRequest, MeetingSessions, sync_and_refresh};
 
     const HOST: &str = "http://127.0.0.1:9";
+
+    /// A server that answers every request with `body`.
+    fn server_answering(body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 8192]);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        format!("http://{address}")
+    }
 
     #[test]
     fn the_open_session_is_kept_until_the_host_or_owner_link_changes() {
@@ -476,5 +532,34 @@ mod tests {
         assert_eq!(open(HOST, Some("link-b")).owner_token(), Some("link-b"));
         assert_eq!(open("http://127.0.0.1:10", None).owner_token(), None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_never_names_a_meeting_this_computer_does_not_hold() {
+        let server = server_answering(
+            r#"{"latestRunId":"someone-elses","serverTime":"2026-12-26T09:00:00Z"}"#,
+        );
+        let store = LocalStore::open_in_memory().unwrap();
+        let mut sync = SyncClient::new(store, MeetingApiClient::new(server, None, None));
+        let report = sync_and_refresh(&mut sync, None).unwrap();
+        assert_eq!(report.last_error, None);
+        assert!(report.online);
+        assert_eq!(report.latest_run_id, None);
+    }
+
+    #[test]
+    fn desktop_api_request_accepts_optional_host_for_host_switch_guard() {
+        let with_host: DesktopApiRequest = serde_json::from_str(
+            r#"{"host":"https://a.example","method":"GET","path":"/api/v1/library","headers":[]}"#,
+        )
+        .expect("with host");
+        assert_eq!(with_host.host.as_deref(), Some("https://a.example"));
+        assert_eq!(with_host.raw.path, "/api/v1/library");
+
+        let without_host: DesktopApiRequest =
+            serde_json::from_str(r#"{"method":"GET","path":"/api/v1/library","headers":[]}"#)
+                .expect("without host");
+        assert_eq!(without_host.host, None);
+        assert_eq!(without_host.raw.path, "/api/v1/library");
     }
 }

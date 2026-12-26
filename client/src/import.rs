@@ -267,6 +267,7 @@ pub fn import_workspace_with_options(
             &SaveMeetingTypeRequest {
                 title: parsed.title,
                 yaml_content,
+                expected_version: Some(existing.as_ref().map_or(0, |e| e.version)),
             },
         ) {
             Ok(saved) => {

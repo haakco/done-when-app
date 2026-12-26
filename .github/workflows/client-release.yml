@@ -1,19 +1,19 @@
-# Unified client release pipeline for Done When.
+# Client release pipeline for Done When.
 #
-# Custd app-delivery serves ONE latest verified app_client_releases manifest per host
-# (max 64 files, 512 MiB total). Publishing CLI or desktop installers separately would
-# hide the omitted artifacts from https://done-when.custd.dev/downloads, so CLI and
-# Tauri desktop installers always ship together from this single workflow.
+# Custd serves ONE manifest per host (max 64 files, 512 MiB), and a publish replaces all of it.
 #
-# - Tag push (`v*`, `client-v*`): fail-closed signing gate, signed CLI + Tauri desktop
-#   builds, and publish to Custd /downloads in one manifest.
-# - `workflow_dispatch`: builds all artifacts UNSIGNED and uploads them as GitHub
-#   Actions artifacts only; never publishes to /downloads.
+# - Tag `cli-v*`: publishes the terminal client and keeps the desktop installers that are live.
+#   Needs only the Custd secrets; signs the binaries on each system whose certificate is set.
+# - Tag `v*` or `client-v*`: publishes the terminal client and signed desktop installers. Needs
+#   every signing secret, so an unsigned installer is never published.
+# - `workflow_dispatch`: builds everything UNSIGNED as GitHub Actions artifacts; never publishes.
+#
+# scripts/client-release.ts holds the checks. See docs/RELEASE-SIGNING.md.
 name: client-release
 
 on:
   push:
-    tags: ["v*", "client-v*"]
+    tags: ["v*", "client-v*", "cli-v*"]
   workflow_dispatch:
     inputs:
       version:
@@ -28,53 +28,27 @@ permissions:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      scope: ${{ steps.meta.outputs.scope }}
       publish: ${{ steps.meta.outputs.publish }}
+      sign_apple: ${{ steps.meta.outputs.sign_apple }}
+      sign_windows: ${{ steps.meta.outputs.sign_windows }}
     steps:
-      - name: Compute release metadata
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 26
+      - name: Check the tag, version, secrets and CI result before building
         id: meta
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          publish=false
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            publish=true
-            case "$REF_NAME" in
-              client-v*)
-                version="${REF_NAME#client-v}"
-                ;;
-              v*)
-                version="${REF_NAME#v}"
-                ;;
-              *)
-                echo "Unexpected tag format: $REF_NAME" >&2
-                exit 1
-                ;;
-            esac
-          else
-            version="${INPUT_VERSION:-0.0.0-test}"
-            version="${version#client-v}"
-            version="${version#v}"
-          fi
-
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Version '$version' is not valid semver (expected e.g. 0.4.0 or 0.4.0-rc.1)" >&2
-            exit 1
-          fi
-
-          {
-            echo "version=$version"
-            echo "publish=$publish"
-          } >> "$GITHUB_OUTPUT"
-          echo "version=$version publish=$publish"
-
-      - name: Verify required signing and publish secrets (fail-closed)
-        if: steps.meta.outputs.publish == 'true'
-        env:
+          GITHUB_TOKEN: ${{ github.token }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -85,31 +59,7 @@ jobs:
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
           CUSTD_DEPLOY_CLIENT_ID: ${{ secrets.CUSTD_DEPLOY_CLIENT_ID }}
           CUSTD_DEPLOY_CLIENT_SECRET: ${{ secrets.CUSTD_DEPLOY_CLIENT_SECRET }}
-        run: |
-          set -euo pipefail
-          required=(
-            CUSTD_DEPLOY_CLIENT_ID
-            CUSTD_DEPLOY_CLIENT_SECRET
-            APPLE_CERTIFICATE
-            APPLE_CERTIFICATE_PASSWORD
-            APPLE_SIGNING_IDENTITY
-            APPLE_API_KEY
-            APPLE_API_ISSUER
-            APPLE_API_KEY_ID
-            WINDOWS_CERTIFICATE
-            WINDOWS_CERTIFICATE_PASSWORD
-          )
-          missing=()
-          for name in "${required[@]}"; do
-            if [[ -z "${!name:-}" ]]; then
-              missing+=("$name")
-            fi
-          done
-          if (( ${#missing[@]} > 0 )); then
-            echo "Refusing to publish: missing required GitHub Actions secrets: ${missing[*]}" >&2
-            echo "See docs/RELEASE-SIGNING.md for setup. Use workflow_dispatch for unsigned test builds." >&2
-            exit 1
-          fi
+        run: node scripts/client-release.ts prepare
 
   cli:
     needs: prepare
@@ -134,7 +84,7 @@ jobs:
       - run: cargo build --locked --release -p done-when --target ${{ matrix.target }}
       - name: Sign macOS CLI binary
         if: >-
-          needs.prepare.outputs.publish == 'true' &&
+          needs.prepare.outputs.sign_apple == 'true' &&
           startsWith(matrix.os, 'macos-')
         env:
           TARGET: ${{ matrix.target }}
@@ -165,7 +115,7 @@ jobs:
           codesign --verify --strict --verbose=2 "$bin"
       - name: Sign Windows CLI binary
         if: >-
-          needs.prepare.outputs.publish == 'true' &&
+          needs.prepare.outputs.sign_windows == 'true' &&
           matrix.os == 'windows-latest'
         shell: pwsh
         env:
@@ -252,6 +202,7 @@ jobs:
 
   desktop:
     needs: prepare
+    if: needs.prepare.outputs.scope == 'full'
     strategy:
       fail-fast: false
       matrix:
@@ -385,7 +336,7 @@ jobs:
 
           (
             cd apps/desktop/src-tauri
-            pnpm dlx @tauri-apps/cli@^2 build --bundles "$bundles" --config "$overlay"
+            pnpm dlx @tauri-apps/cli@2.13.1 build --bundles "$bundles" --config "$overlay" -- --locked
           )
 
       - name: Collect desktop bundles
@@ -429,14 +380,30 @@ jobs:
 
   publish:
     needs: [prepare, cli, desktop]
-    if: needs.prepare.outputs.publish == 'true'
+    # `always()` lets a cli-v* release publish although its desktop job is skipped.
+    if: >-
+      always() &&
+      needs.prepare.outputs.publish == 'true' &&
+      needs.cli.result == 'success' &&
+      (needs.desktop.result == 'success' ||
+        (needs.prepare.outputs.scope == 'cli' && needs.desktop.result == 'skipped'))
     runs-on: ubuntu-latest
+    # One at a time: each release reads the live manifest that the one before it wrote.
+    concurrency:
+      group: client-release-publish
+      cancel-in-progress: false
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 26
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
 
       - name: Lay out the publish directory as <os>/<arch>/<file>
+        env:
+          SCOPE: ${{ needs.prepare.outputs.scope }}
         run: |
           set -euo pipefail
           mkdir -p \
@@ -452,9 +419,13 @@ jobs:
           cp dist/cli-x86_64-apple-darwin/* publish/darwin/x86_64/
           cp dist/cli-x86_64-pc-windows-msvc/* publish/windows/x86_64/
 
-          cp dist/desktop-ubuntu-latest/* publish/linux/x86_64/
-          cp dist/desktop-macos-15/* publish/darwin/arm64/
-          cp dist/desktop-windows-latest/* publish/windows/x86_64/
+          if [[ "$SCOPE" == "full" ]]; then
+            cp dist/desktop-ubuntu-latest/* publish/linux/x86_64/
+            cp dist/desktop-macos-15/* publish/darwin/arm64/
+            cp dist/desktop-windows-latest/* publish/windows/x86_64/
+          else
+            node scripts/client-release.ts keep-desktop publish
+          fi
 
           file_count="$(find publish -type f | wc -l)"
           total_bytes="$(du -sb publish | awk '{print $1}')"
@@ -476,11 +447,12 @@ jobs:
       - name: Publish the client release to Custd
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          CUSTD_DEPLOY_CLIENT_ID: ${{ secrets.CUSTD_DEPLOY_CLIENT_ID }}
           CUSTD_DEPLOY_CLIENT_SECRET: ${{ secrets.CUSTD_DEPLOY_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           ./custdctl config init --profile ci --api-url "https://custd.com" \
-            --issuer-url "https://login.custd.com/" --client-id "${{ secrets.CUSTD_DEPLOY_CLIENT_ID }}" \
+            --issuer-url "https://login.custd.com/" --client-id "$CUSTD_DEPLOY_CLIENT_ID" \
             --audience "custd" --scope "apps.releases.write"
           ./custdctl auth token --profile ci --client-secret-env CUSTD_DEPLOY_CLIENT_SECRET
           ./custdctl apps client-releases publish ./publish --profile ci --app done-when --version "$VERSION"

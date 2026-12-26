@@ -3,6 +3,7 @@ import { useState } from "react";
 import { useNavigate } from "react-router";
 import type { CounterDraft, DoneWhenData, ForecastMethod } from "../data";
 import { DEFAULT_FORECAST_METHOD } from "../data/mappers";
+import { PartialCreateError } from "../data/source";
 import { parseMeasurementCsv, type CsvRowError } from "../lib/csv";
 import { dateInputToRfc3339 } from "../lib/dates";
 import { DEFAULT_EXPIRY_SECONDS } from "../lib/expiry";
@@ -12,6 +13,7 @@ import { Field } from "./Field";
 import { MethodField } from "./MethodField";
 import { CsvField } from "./MeasurementForms";
 import { WriteError } from "./ItemStates";
+import { PartialCreateNotice } from "./PartialCreateNotice";
 
 type CounterFormValues = { name: string; unit: string; startValue: string; targetValue: string; startedAt: string; deadline: string; history: string };
 
@@ -85,11 +87,14 @@ export function CounterForm({ data, moreOpen = false }: CounterFormProps) {
         </div>
       </details>
       <WriteError error={create.error} />
-      <div className="button-row">
-        <button type="submit" className="button button--primary button--big" disabled={create.isPending}>
-          {create.isPending ? "Creating…" : "Create counter"}
-        </button>
-      </div>
+      <PartialCreateNotice error={create.error} />
+      {create.error instanceof PartialCreateError ? null : (
+        <div className="button-row">
+          <button type="submit" className="button button--primary button--big" disabled={create.isPending}>
+            {create.isPending ? "Creating…" : "Create counter"}
+          </button>
+        </div>
+      )}
     </form>
   );
 }

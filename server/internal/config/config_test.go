@@ -52,18 +52,18 @@ func TestLoadFrom_CustdHostingEnvAndClientCredentials(t *testing.T) {
 
 func TestLoadFrom_LegacyAudiencesDeduplicated(t *testing.T) {
 	cfg, err := LoadFrom(mapLookup(map[string]string{
-		"DATABASE_URL":               "postgres://user:pass@db:5432/donewhen",
-		"CUSTD_ISSUER":               "https://done-when.auth.custd.com",
-		"CUSTD_AUTH_ISSUER":          "https://ignored.example",
-		"CUSTD_ENVIRONMENT_ID":       "env-1",
-		"CUSTD_APPLICATION_AUDIENCE": "app",
+		"DATABASE_URL":                      "postgres://user:pass@db:5432/donewhen",
+		"CUSTD_ISSUER":                      "https://done-when.auth.custd.com",
+		"CUSTD_AUTH_ISSUER":                 "https://ignored.example",
+		"CUSTD_ENVIRONMENT_ID":              "env-1",
+		"CUSTD_APPLICATION_AUDIENCE":        "app",
 		"CUSTD_APPLICATION_NATIVE_AUDIENCE": "app",
-		"CUSTD_API_URL":              "https://custd.com",
-		"CUSTD_APP_SLUG":             "done-when",
-		"CUSTD_API_AUDIENCE":         "custom-aud",
-		"CUSTD_TOKEN_URL":            "https://login.custd.com/oauth2/token",
-		"CUSTD_APP_CLIENT_ID":        "client-id",
-		"CUSTD_APP_CLIENT_SECRET":    "client-secret",
+		"CUSTD_API_URL":                     "https://custd.com",
+		"CUSTD_APP_SLUG":                    "done-when",
+		"CUSTD_API_AUDIENCE":                "custom-aud",
+		"CUSTD_TOKEN_URL":                   "https://login.custd.com/oauth2/token",
+		"CUSTD_APP_CLIENT_ID":               "client-id",
+		"CUSTD_APP_CLIENT_SECRET":           "client-secret",
 	}))
 	if err != nil {
 		t.Fatalf("LoadFrom: %v", err)
@@ -78,13 +78,13 @@ func TestLoadFrom_LegacyAudiencesDeduplicated(t *testing.T) {
 
 func TestLoadFrom_FallbackAuthAndStaticRealtimeToken(t *testing.T) {
 	cfg, err := LoadFrom(mapLookup(map[string]string{
-		"DATABASE_URL":             "postgres://user:pass@db:5432/donewhen",
-		"CUSTD_AUTH_ISSUER":        "https://local.auth.custd.com/",
+		"DATABASE_URL":              "postgres://user:pass@db:5432/donewhen",
+		"CUSTD_AUTH_ISSUER":         "https://local.auth.custd.com/",
 		"CUSTD_AUTH_ENVIRONMENT_ID": "env-local",
-		"CUSTD_AUTH_AUDIENCES":     "web,native",
-		"CUSTD_REALTIME_API_URL":   "http://127.0.0.1:8100/",
-		"CUSTD_REALTIME_APP_SLUG":  "done-when",
-		"CUSTD_REALTIME_TOKEN":     "static-dev-token",
+		"CUSTD_AUTH_AUDIENCES":      "web,native",
+		"CUSTD_REALTIME_API_URL":    "http://127.0.0.1:8100/",
+		"CUSTD_REALTIME_APP_SLUG":   "done-when",
+		"CUSTD_REALTIME_TOKEN":      "static-dev-token",
 	}))
 	if err != nil {
 		t.Fatalf("LoadFrom: %v", err)

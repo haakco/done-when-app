@@ -285,11 +285,11 @@ impl SyncClient {
             }
             MeetingWrite::Bounds(id, _) => {
                 let changed: RunResponse = decode(body)?;
-                self.cache_run_change(id, |tx| merge_server_run(tx, &changed.run, 0))
+                self.cache_run_change(id, |tx| merge_server_run(tx, &changed.run, 0).map(|_| ()))
             }
             MeetingWrite::Finish(id, _) => {
                 let finished: FinishRunResponse = decode(body)?;
-                self.cache_run_change(id, |tx| merge_server_run(tx, &finished.run, 0))
+                self.cache_run_change(id, |tx| merge_server_run(tx, &finished.run, 0).map(|_| ()))
             }
             MeetingWrite::Events(id, _) => {
                 let saved: AppendEventsResponse = decode(body)?;

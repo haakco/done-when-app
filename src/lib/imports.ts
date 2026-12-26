@@ -22,7 +22,7 @@ export type ImportRow<T> = { line: number; cells: string[]; value: T | null; err
 export type ImportPlan<T> = { columns: string[]; rows: ImportRow<T>[]; good: T[]; problem: string | null };
 
 type ColumnSpec = { key: string; aliases: readonly string[]; required: boolean };
-type Located = { rows: TableRow[]; byKey: Map<string, number>; positional: boolean };
+type Located = { rows: TableRow[]; byKey: Map<string, number>; positional: boolean; width: number };
 
 function normalize(header: CellValue | undefined): string {
   return textOf(header).toLowerCase().replace(/\(.*?\)/g, "").replace(/[^a-z0-9]+/g, " ").trim();
@@ -34,23 +34,29 @@ function normalize(header: CellValue | undefined): string {
  */
 function locate(table: Table, specs: readonly ColumnSpec[], headerLike: (row: TableRow) => boolean): Located {
   const [first, ...rest] = table.rows;
-  if (!first) return { rows: [], byKey: new Map(), positional: true };
+  if (!first) return { rows: [], byKey: new Map(), positional: true, width: 0 };
   const names = first.cells.map(normalize);
   const byKey = new Map<string, number>();
   for (const spec of specs) {
     const index = names.findIndex((name) => spec.aliases.includes(name));
     if (index >= 0) byKey.set(spec.key, index);
   }
-  if (specs.every((spec) => !spec.required || byKey.has(spec.key))) return { rows: rest, byKey, positional: false };
+  if (specs.every((spec) => !spec.required || byKey.has(spec.key))) return { rows: rest, byKey, positional: false, width: first.cells.length };
   const positional = new Map(specs.map((spec, index) => [spec.key, index]));
-  return { rows: headerLike(first) ? rest : table.rows, byKey: positional, positional: true };
+  return { rows: headerLike(first) ? rest : table.rows, byKey: positional, positional: true, width: specs.length };
 }
 
-function columnCountError(row: TableRow, specs: readonly ColumnSpec[]): string | null {
+/** A row with a cell too many has usually split a number such as 1,200, so it is refused rather than read as 1. */
+function columnCountError(row: TableRow, located: Located, specs: readonly ColumnSpec[]): string | null {
+  if (!located.positional) {
+    return row.cells.slice(located.width).every((cell) => textOf(cell) === "")
+      ? null
+      : `found ${row.cells.length} columns under ${located.width} headings; put numbers such as "1,200" in quotes`;
+  }
   const required = specs.filter((spec) => spec.required).length;
   if (row.cells.length >= required && row.cells.length <= specs.length) return null;
   const expected = required === specs.length ? `${required}` : `${required} to ${specs.length}`;
-  return `expected ${expected} columns, found ${row.cells.length}`;
+  return `expected ${expected} columns, found ${row.cells.length}; put numbers such as "1,200" in quotes`;
 }
 
 function cellOf(row: TableRow, located: Located, key: string): CellValue | undefined {
@@ -90,7 +96,7 @@ export function parseMeasurementTable(table: Table): ImportPlan<Measurement> {
   const order = dayOrderOf(located.rows.map((row) => cellOf(row, located, "time")));
   const decimalComma = usesDecimalComma(table, located.rows.map((row) => cellOf(row, located, "value")));
   const rows = located.rows.map((row): ImportRow<Measurement> => {
-    const countError = located.positional ? columnCountError(row, MEASUREMENT_COLUMNS) : null;
+    const countError = columnCountError(row, located, MEASUREMENT_COLUMNS);
     if (countError) return failed(row, countError);
     const time = readDate(cellOf(row, located, "time"), order);
     if (!time.ok) return failed(row, time.message);
@@ -121,7 +127,7 @@ export function parseEstimateTable(table: Table): ImportPlan<EstimateImport> {
 }
 
 function estimateRow(row: TableRow, located: Located, order: DayOrder): ImportRow<EstimateImport> {
-  const countError = located.positional ? columnCountError(row, ESTIMATE_POSITIONAL) : null;
+  const countError = columnCountError(row, located, ESTIMATE_POSITIONAL);
   if (countError) return failed(row, countError);
   const dateCell = cellOf(row, located, "date");
   const recorded = textOf(dateCell) === "" ? null : readDate(dateCell, order);
@@ -173,7 +179,7 @@ export function parseQuantityTable(table: Table, existing: readonly AppModelQuan
 }
 
 function quantityRow(row: TableRow, located: Located, current: Map<string, AppModelQuantity>, seen: Set<string>): ImportRow<AppModelQuantity> {
-  const countError = located.positional ? columnCountError(row, QUANTITY_COLUMNS) : null;
+  const countError = columnCountError(row, located, QUANTITY_COLUMNS);
   if (countError) return failed(row, countError);
   const name = textOf(cellOf(row, located, "name"));
   if (!QUANTITY_NAME.test(name)) return failed(row, `“${name}” is not a quantity name: start with a letter or _, then letters, digits or _`);

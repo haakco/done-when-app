@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, type FocusEvent, type SubmitEvent, type RefObject } from "react";
+import { useId, useLayoutEffect, useRef, type FocusEvent, type SubmitEvent, type RefObject } from "react";
 import { moveCaret } from "../../lib/note-merge";
 import type { RunNote } from "../../lib/meeting-hud-core";
 import { DONE_ROW_PATH } from "./hud-helpers";
@@ -12,12 +12,15 @@ export interface HudPanelsProps {
   readonly onFocusChange?: ((focused: boolean) => void) | undefined;
   readonly noteBody: string;
   readonly spinOffs: readonly RunNote[];
+  readonly spinOffPath: string | null;
+  readonly spinOffDraft: string;
   readonly readOnly: boolean;
   readonly isCompleted: boolean;
   readonly notesRef: RefObject<HTMLTextAreaElement | null>;
   readonly spinOffRef: RefObject<HTMLInputElement | null>;
   readonly onNoteChange: (path: string, body: string) => void;
-  readonly onAddSpinOff: (path: string | null, body: string) => void;
+  readonly onSpinOffDraftChange: (draft: string) => void;
+  readonly onSubmitSpinOff: () => void;
 }
 
 export function HudPanels({
@@ -28,20 +31,21 @@ export function HudPanels({
   onFocusChange,
   noteBody,
   spinOffs,
+  spinOffPath,
+  spinOffDraft,
   readOnly,
   isCompleted,
   notesRef,
   spinOffRef,
   onNoteChange,
-  onAddSpinOff,
+  onSpinOffDraftChange,
+  onSubmitSpinOff,
 }: HudPanelsProps) {
   const notesId = useId();
   const spinOffId = useId();
-  const [spinOffDraft, setSpinOffDraft] = useState("");
 
   const hasNoteTarget = activePath !== null && activePath !== DONE_ROW_PATH;
   const noteDisabled = readOnly || isCompleted || !hasNoteTarget;
-  const spinOffPath = hasNoteTarget ? activePath : null;
   const canCaptureSpinOff = !readOnly && !isCompleted;
 
   // Text merged in from elsewhere must not move the caret away from the words being typed.
@@ -75,10 +79,7 @@ export function HudPanels({
 
   function handleSpinOffSubmit(event: SubmitEvent<HTMLFormElement>): void {
     event.preventDefault();
-    const trimmed = spinOffDraft.trim();
-    if (trimmed.length === 0 || !canCaptureSpinOff) return;
-    onAddSpinOff(spinOffPath, trimmed);
-    setSpinOffDraft("");
+    if (canCaptureSpinOff) onSubmitSpinOff();
   }
 
   return (
@@ -161,7 +162,7 @@ export function HudPanels({
               onBlur={handleBlur}
               placeholder={`Capture spin-off [${spinOffPath ?? "meeting"}]…`}
               onChange={(event) => {
-                setSpinOffDraft(event.target.value);
+                onSpinOffDraftChange(event.target.value);
               }}
             />
             <button

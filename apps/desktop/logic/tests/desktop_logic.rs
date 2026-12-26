@@ -4,11 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use done_when_desktop_logic::{
     ActionDecision, ActionError, ActionRule, ActionRuleStore, ActionSource, ActionSpec,
-    DEFAULT_BACKGROUND_COLOR, DEFAULT_OPACITY, DesktopHostError, OverlayError, OverlaySettings,
-    actions_inventory, approve_action, authorize_action_execution, block_action, describe_action,
-    evaluate_action, execute_action, load_action_rule_store, load_overlay_settings,
-    reset_to_meeting_hud, save_action_rule_store, save_overlay_settings,
-    set_allow_everything_checked, validate_summary_save_path,
+    BlockedTarget, DEFAULT_BACKGROUND_COLOR, DEFAULT_OPACITY, DesktopHostError, OverlayError,
+    OverlaySettings, actions_inventory, approve_action, authorize_action_execution, block_action,
+    describe_action, evaluate_action, execute_action, is_restricted_command,
+    load_action_rule_store, load_overlay_settings, reset_to_meeting_hud, save_action_rule_store,
+    save_overlay_settings, set_allow_everything_checked, validate_summary_save_path,
 };
 
 fn temp_path(name: &str) -> PathBuf {
@@ -136,6 +136,23 @@ fn an_approval_covers_only_that_program_file_and_those_arguments() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn always_allowing_a_shell_command_with_a_star_lets_that_command_run() {
+    let spec = command("sh", &["-c", "ls *"]);
+    let store = approved(&[&spec]);
+    assert_eq!(
+        evaluate_action(&spec, &store),
+        ActionDecision::AllowedByRule
+    );
+    assert!(authorize_action_execution(&spec, &store, false, false).is_ok());
+    assert_eq!(
+        evaluate_action(&command("sh", &["-c", "ls -la"]), &store),
+        ActionDecision::WillAsk,
+        "literal * must not widen into a wildcard"
+    );
+}
+
 #[test]
 fn an_unknown_program_cannot_be_approved() {
     let mut store = ActionRuleStore::default();
@@ -164,6 +181,97 @@ fn deny_wins_over_approval_and_allow_everything_at_any_path() {
         authorize_action_execution(&push, &store, true, true),
         Err(ActionError::Blocked)
     ));
+
+    // Even when both an allow and a deny rule exist side-by-side, deny still wins.
+    let combined = ActionRuleStore {
+        allow_everything: true,
+        rules: vec![
+            ActionRule::Allow {
+                id: "allow".to_owned(),
+                action: push.resolved(),
+            },
+            ActionRule::Deny {
+                id: "deny".to_owned(),
+                target: BlockedTarget::Command {
+                    program: "sh".to_owned(),
+                    args: vec!["push".to_owned(), "--force".to_owned()],
+                },
+            },
+        ],
+    };
+    assert_eq!(evaluate_action(&push, &combined), ActionDecision::Blocked);
+}
+
+#[cfg(unix)]
+#[test]
+fn allowing_a_blocked_action_replaces_its_block_or_names_the_wider_rule() {
+    let spec = command("echo", &["hi"]);
+    let mut store = ActionRuleStore::default();
+    block_action(&mut store, "deny-1".to_owned(), &spec).expect("block");
+    assert_eq!(evaluate_action(&spec, &store), ActionDecision::Blocked);
+
+    approve_action(&mut store, "allow-1".to_owned(), &spec).expect("allow replaces exact block");
+    assert_eq!(
+        evaluate_action(&spec, &store),
+        ActionDecision::AllowedByRule
+    );
+    assert_eq!(store.rules.len(), 1);
+
+    store.rules.push(ActionRule::Deny {
+        id: "wide".to_owned(),
+        target: BlockedTarget::Program {
+            program: "echo".to_owned(),
+        },
+    });
+    let before = store.clone();
+    let err = approve_action(&mut store, "allow-2".to_owned(), &spec)
+        .expect_err("the wider deny rule still wins");
+    assert!(
+        matches!(err, ActionError::BlockedByOtherRule { ref pattern } if pattern == "echo with any arguments"),
+        "{err}"
+    );
+    assert_eq!(store, before);
+}
+
+#[cfg(unix)]
+#[test]
+fn deny_rule_for_a_program_also_blocks_it_by_path_and_behind_wrappers() {
+    let store = ActionRuleStore {
+        allow_everything: true,
+        rules: vec![ActionRule::Deny {
+            id: "no-rm".to_owned(),
+            target: BlockedTarget::Program {
+                program: "rm".to_owned(),
+            },
+        }],
+    };
+    for spec in [
+        command("rm", &["x"]),
+        command("/bin/rm", &["-rf", "x"]),
+        command("sudo", &["--user", "root", "/bin/rm", "x"]),
+        command("env", &["A=1", "rm", "x"]),
+    ] {
+        assert_eq!(
+            evaluate_action(&spec, &store),
+            ActionDecision::Blocked,
+            "{spec:?}"
+        );
+    }
+    assert_eq!(
+        evaluate_action(&command("/bin/rmdir", &["x"]), &store),
+        ActionDecision::AllowedByRule
+    );
+
+    // An allow rule never widens across paths or wrappers.
+    let allow = approved(&[&command("echo", &["hi"])]);
+    assert_eq!(
+        evaluate_action(&command("/tmp/evil/echo", &["hi"]), &allow),
+        ActionDecision::WillAsk
+    );
+    assert_eq!(
+        evaluate_action(&command("env", &["echo", "hi"]), &allow),
+        ActionDecision::WillAsk
+    );
 }
 
 #[cfg(unix)]
@@ -174,14 +282,19 @@ fn saved_wildcard_allow_rules_are_dropped_and_deny_rules_kept_strictly() {
             {"id":"a1","effect":"allow","pattern":{"kind":"command","program":"echo","argPatterns":["*"]}},
             {"id":"a2","effect":"allow","pattern":{"kind":"command","program":"echo","argPatterns":["hi"]}},
             {"id":"a3","effect":"allow","pattern":{"kind":"shortcut","pattern":"Weekly *"}},
+            {"id":"a4","effect":"allow","pattern":{"kind":"exact","action":{"kind":"command","program":"echo","args":["*"]}}},
             {"id":"d1","effect":"deny","pattern":{"kind":"command","program":"rm","argPatterns":["*"]}},
             {"id":"d2","effect":"deny","pattern":{"kind":"shortcut","pattern":"Daily *"}}
         ]}"#,
     );
     let ids: Vec<&str> = store.rules.iter().map(ActionRule::id).collect();
-    assert_eq!(ids, ["a2", "d1", "d2"]);
+    assert_eq!(ids, ["a2", "a4", "d1", "d2"]);
     assert_eq!(
         evaluate_action(&command("echo", &["hi"]), &store),
+        ActionDecision::AllowedByRule
+    );
+    assert_eq!(
+        evaluate_action(&command("echo", &["*"]), &store),
         ActionDecision::AllowedByRule
     );
     assert_eq!(
@@ -508,6 +621,26 @@ fn f91_shell_and_interpreter_wrapper_bypasses_are_all_caught() {
     );
 }
 
+#[test]
+fn wrapper_options_cannot_hide_a_shell() {
+    for spec in [
+        command("caffeinate", &["-t", "5", "bash"]),
+        command("sudo", &["--user", "root", "bash"]),
+        command("env", &["-vS", "bash -c id"]),
+        command("env", &["--split-string=bash -c id"]),
+        command("time", &["-o", "f", "bash"]),
+        command("xcrun", &["python3"]),
+        command("uv", &["run", "python"]),
+        command("nice", &["sudo", "find", ".", "-exec", "rm", "{}", ";"]),
+    ] {
+        assert!(is_restricted_command(&spec), "{spec:?}");
+    }
+    assert!(!is_restricted_command(&command(
+        "sudo",
+        &["-u", "root", "git", "status"]
+    )));
+}
+
 #[cfg(unix)]
 #[test]
 fn the_shown_command_is_the_program_file_with_every_argument_unambiguous() {
@@ -533,4 +666,24 @@ fn the_shown_command_is_the_program_file_with_every_argument_unambiguous() {
 
     let hidden = describe_action(&command("/bin/sh", &["a\u{202e}b\u{1b}"]), &store);
     assert_eq!(hidden.display_command, r#"/bin/sh "a\u{202e}b\u{1b}""#);
+
+    let edge_specs = [
+        command("rm", &["-rf", "/tmp/my notes", "~/x"]),
+        command("echo", &["\u{a0}", "\u{200b}", "\u{1b}[2J"]),
+        command("shortcut:", &["Weekly"]),
+        ActionSpec::Shortcut {
+            name: " \"odd\\ name\u{200f}".to_owned(),
+        },
+    ];
+    for spec in &edge_specs {
+        let shown = describe_action(spec, &store).display_command;
+        assert!(
+            shown.chars().all(|ch| ch.is_ascii_graphic() || ch == ' '),
+            "invisible characters must be written out: {shown:?}"
+        );
+    }
+    assert_eq!(
+        command("rm", &["-rf", "/tmp/my notes", "~/x"]).display_command(),
+        r#"rm -rf "/tmp/my notes" "~/x""#
+    );
 }

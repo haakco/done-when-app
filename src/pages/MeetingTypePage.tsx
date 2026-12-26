@@ -8,8 +8,10 @@ import {
   MeetingHudApiClient,
   getOrMintOwnerToken,
   useMeetingMutations,
+  type MeetingTypeDto,
   useMeetingType,
 } from "../data/meeting-hud-api";
+import { hostStorage } from "../lib/app-host";
 import { saveFile } from "../lib/xlsx";
 import {
   formatWeight,
@@ -138,6 +140,40 @@ function AgendaPreview({ template }: { readonly template: MeetingTemplate }) {
   );
 }
 
+type TypeBase = Pick<MeetingTypeDto, "id" | "version" | "updatedAt" | "title" | "yamlContent">;
+
+/** Unsaved edits and the saved version they started from, kept until the tab closes. */
+interface TypeDraft {
+  readonly base: TypeBase;
+  readonly title: string;
+  readonly yaml: string;
+}
+
+function typeBase({ id, version, updatedAt, title, yamlContent }: MeetingTypeDto): TypeBase {
+  return { id, version, updatedAt, title, yamlContent };
+}
+
+const typeDraftKey = (typeId: string): string => `done-when:draft:meeting-type:${typeId}`;
+
+function readTypeDraft(typeId: string): TypeDraft | null {
+  try {
+    const stored = hostStorage(window.sessionStorage).getItem(typeDraftKey(typeId));
+    return stored ? (JSON.parse(stored) as TypeDraft) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveTypeDraft(typeId: string, draft: TypeDraft | null): void {
+  try {
+    const storage = hostStorage(window.sessionStorage);
+    if (draft) storage.setItem(typeDraftKey(typeId), JSON.stringify(draft));
+    else storage.removeItem(typeDraftKey(typeId));
+  } catch {
+    // Storage unavailable; the edits stay on the page only.
+  }
+}
+
 export interface MeetingTypePageProps {
   readonly client?: MeetingHudApiClient;
 }
@@ -153,13 +189,7 @@ function MeetingTypePageContent({
   const isDeleted = deleteType.isPending || deleteType.isSuccess;
   const typeQuery = useMeetingType(client, typeId, !isDeleted);
 
-  const [baseType, setBaseType] = useState<{
-    readonly id: string;
-    readonly version: number;
-    readonly updatedAt: string;
-    readonly title: string;
-    readonly yamlContent: string;
-  } | null>(null);
+  const [baseType, setBaseType] = useState<TypeBase | null>(null);
   const [titleDraft, setTitleDraft] = useState("");
   const [yamlDraft, setYamlDraft] = useState("");
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
@@ -193,20 +223,25 @@ function MeetingTypePageContent({
 
   // Never reset a dirty/edited YAML form on background refresh (F100).
   if (serverType && (!baseType || baseType.id !== serverType.id || (!isDirty && serverChanged))) {
-    setBaseType({
-      id: serverType.id,
-      version: serverType.version,
-      updatedAt: serverType.updatedAt,
-      title: serverType.title,
-      yamlContent: serverType.yamlContent,
-    });
-    setTitleDraft(serverType.title);
-    setYamlDraft(serverType.yamlContent);
+    const draft = baseType?.id === serverType.id ? null : readTypeDraft(serverType.id);
+    const yaml = draft?.yaml ?? serverType.yamlContent;
+    setBaseType(draft?.base ?? typeBase(serverType));
+    setTitleDraft(draft?.title ?? serverType.title);
+    setYamlDraft(yaml);
     setConflictActive(false);
-    const parsedInitial = parseMeetingYaml(serverType.yamlContent);
+    const parsedInitial = parseMeetingYaml(yaml);
     if (parsedInitial.ok) {
       setDurationDraft(String(parsedInitial.template.durationMinutes));
     }
+  }
+
+  function editType(title: string, yaml: string): void {
+    setTitleDraft(title);
+    setYamlDraft(yaml);
+    setSaveStatus(null);
+    if (!baseType) return;
+    const changed = title !== baseType.title || yaml !== baseType.yamlContent;
+    saveTypeDraft(baseType.id, changed ? { base: baseType, title, yaml } : null);
   }
 
   function handleLoadLatest(): void {
@@ -214,13 +249,8 @@ function MeetingTypePageContent({
       void typeQuery.refetch();
       return;
     }
-    setBaseType({
-      id: serverType.id,
-      version: serverType.version,
-      updatedAt: serverType.updatedAt,
-      title: serverType.title,
-      yamlContent: serverType.yamlContent,
-    });
+    saveTypeDraft(serverType.id, null);
+    setBaseType(typeBase(serverType));
     setTitleDraft(serverType.title);
     setYamlDraft(serverType.yamlContent);
     setConflictActive(false);
@@ -258,13 +288,8 @@ function MeetingTypePageContent({
           ...(baseType?.updatedAt ? { expectedUpdatedAt: baseType.updatedAt } : {}),
         },
       });
-      setBaseType({
-        id: saved.type.id,
-        version: saved.type.version,
-        updatedAt: saved.type.updatedAt,
-        title: saved.type.title,
-        yamlContent: saved.type.yamlContent,
-      });
+      saveTypeDraft(saved.type.id, null);
+      setBaseType(typeBase(saved.type));
       setTitleDraft(saved.type.title);
       setConflictActive(false);
       setSaveStatus(`Saved version ${saved.type.version}.`);
@@ -283,7 +308,13 @@ function MeetingTypePageContent({
 
   function handleExportYaml(): void {
     const fileSlug = slugify(titleDraft || serverType?.title || "meeting") || "meeting";
-    saveFile(new Blob([yamlDraft], { type: "text/yaml;charset=utf-8" }), `${fileSlug}.yaml`);
+    setSaveError(null);
+    saveFile(new Blob([yamlDraft], { type: "text/yaml;charset=utf-8" }), `${fileSlug}.yaml`).then(
+      setSaveStatus,
+      (err: unknown) => {
+        setSaveError(err instanceof Error ? err.message : "Could not save the YAML file.");
+      },
+    );
   }
 
   async function handleConfirmDelete(): Promise<void> {
@@ -291,6 +322,7 @@ function MeetingTypePageContent({
     setDeleteError(null);
     try {
       await deleteType.mutateAsync(typeId);
+      saveTypeDraft(typeId, null);
       void navigate("/meet");
     } catch (err) {
       setDeleteError(err instanceof Error ? err.message : "Could not delete meeting type.");
@@ -478,6 +510,12 @@ function MeetingTypePageContent({
             </button>
           </div>
 
+          {isDirty ? (
+            <p className="muted small">
+              This meeting starts with your unsaved changes. Save them to keep them for next time.
+            </p>
+          ) : null}
+
           {startError ? (
             <p className="field__error" role="alert">
               {startError}
@@ -529,7 +567,7 @@ function MeetingTypePageContent({
                 id="meeting-type-title"
                 type="text"
                 value={titleDraft}
-                onChange={(e) => { setTitleDraft(e.target.value); }}
+                onChange={(e) => { editType(e.target.value, yamlDraft); }}
               />
             </div>
 
@@ -541,8 +579,7 @@ function MeetingTypePageContent({
                 spellCheck={false}
                 value={yamlDraft}
                 onChange={(e) => {
-                  setYamlDraft(e.target.value);
-                  setSaveStatus(null);
+                  editType(titleDraft, e.target.value);
                 }}
                 aria-invalid={!parsed.ok ? "true" : undefined}
                 aria-describedby={!parsed.ok ? "yaml-editor-errors" : undefined}

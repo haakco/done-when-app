@@ -374,7 +374,6 @@ fn workspace_import_reports_failures_continues_and_resumes_half_finished_runs() 
         [],
     )
     .expect("insert rg-ev-1");
-    drop(conn);
 
     let server = MockServer::start();
     // Simulate failure halfway through `run-half` (after create_run succeeds, note upsert fails).
@@ -410,6 +409,25 @@ fn workspace_import_reports_failures_continues_and_resumes_half_finished_runs() 
     assert!(half_before.notes.is_empty());
     assert!(half_before.run.completed_at.is_none());
 
+    // Someone rated on the server since the first pass: that rating is newer than the old file's.
+    conn.execute(
+        "INSERT INTO run_ratings (run_id, path, participant, score) VALUES ('run-half', 'updates/alex', 'Alex', 3)",
+        [],
+    )
+    .expect("insert rh rating");
+    let rated = RatingUpdate {
+        path: "updates/alex".into(),
+        participant: "Alex".into(),
+        score: Some(9),
+    };
+    api.update_ratings(
+        "run-half",
+        &UpdateRatingsRequest {
+            ratings: vec![rated],
+        },
+    )
+    .expect("rate on the server");
+
     // Fix broken.yaml, clear transient server failure, and add missing template so re-run completes cleanly!
     fs::write(meetings.join("broken.yaml"), RETRO_YML).expect("fix broken.yaml");
     fs::write(meetings.join("missing.yaml"), RETRO_YML).expect("add missing.yaml");
@@ -421,11 +439,13 @@ fn workspace_import_reports_failures_continues_and_resumes_half_finished_runs() 
     assert_eq!(pass2.types_imported, 2);
     assert_eq!(pass2.types_skipped, 1);
     assert_eq!(pass2.notes_imported, 1);
+    assert_eq!(pass2.ratings_imported, 0);
 
     let half_after = api.get_run("run-half", None).expect("run-half completed");
     assert_eq!(half_after.notes.len(), 1);
     assert_eq!(half_after.notes[0].body, "Must survive resume");
     assert!(half_after.run.completed_at.is_some());
+    assert_eq!(half_after.ratings[0].score, 9);
     assert!(api.get_run("run-missing-tpl", None).is_ok());
 
     // Third pass must be a pure idempotent no-op with zero writes.
@@ -470,6 +490,7 @@ sections:
         &done_when_client::SaveMeetingTypeRequest {
             title: "Standup Edited On Server".into(),
             yaml_content: server_updated_yaml.into(),
+            expected_version: None,
         },
     )
     .expect("edit on server");
@@ -502,6 +523,36 @@ sections:
 
     let after_force = api.get_meeting_type("standup").expect("get after force");
     assert_eq!(after_force.meeting_type.title, "Standup (YAML Wins)");
+}
+
+#[test]
+fn import_sees_an_agenda_beyond_the_first_page() {
+    let dir = TempDir::new("import-pages");
+    let meetings = dir.path().join("meetings");
+    fs::create_dir_all(&meetings).expect("create meetings dir");
+    fs::write(meetings.join("zz-last.yaml"), STANDUP_YAML).expect("write agenda");
+
+    let server = MockServer::start();
+    let api = MeetingApiClient::new(
+        server.base_url(),
+        None,
+        Some("owner-token-pages-1234".into()),
+    );
+    let save = |id: &str| {
+        let req = done_when_client::SaveMeetingTypeRequest {
+            title: "On the server".into(),
+            yaml_content: RETRO_YML.into(),
+            expected_version: Some(0),
+        };
+        api.save_meeting_type(id, &req).expect("seed agenda");
+    };
+    (0..200).for_each(|n| save(&format!("a-{n:03}")));
+    save("zz-last");
+
+    assert_eq!(api.list_meeting_types().expect("list").types.len(), 201);
+    let report = import_workspace(dir.path(), &api, UTC).expect("import");
+    assert_eq!(report.types_imported, 0);
+    assert_eq!(report.skipped_conflicts.len(), 1);
 }
 
 #[test]

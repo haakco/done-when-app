@@ -1041,6 +1041,170 @@ fn meeting_outbox_cli_lists_and_discards_parked_ops() {
     assert!(after["parked"].as_array().unwrap().is_empty());
 }
 
+fn run_id_of(json: &str) -> String {
+    let started: Value = serde_json::from_str(json).unwrap();
+    started["runId"].as_str().unwrap().to_owned()
+}
+
+/// Saves and starts a meeting while nobody is signed in; returns the run ID.
+fn work_signed_out(server: &MeetingMockServer, config_dir: &Path) -> String {
+    let yaml = config_dir.join("standup.yaml");
+    std::fs::create_dir_all(config_dir).unwrap();
+    std::fs::write(&yaml, STANDUP_YAML).unwrap();
+    let nobody = Arc::new(custd_sdk::MemoryTokenStore::default());
+    let run = |args: &[&str]| {
+        run_cli_with_store(&server.base_url, config_dir, nobody.clone(), None, args)
+    };
+    let save = ["meeting", "types", "--save", "standup", "--file"];
+    let (code, out, err) = run(&[&save[..], &[yaml.to_str().unwrap()]].concat());
+    assert_eq!(code, 1, "a refused save is not a success: {out}");
+    assert!(
+        out.contains("Saved on this device only: 1 change(s)"),
+        "{out}"
+    );
+    assert!(err.contains("not signed in"), "{err}");
+    let (code, out, _) = run(&["meeting", "start", "standup", "--json"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["pendingOps"],
+        2
+    );
+    run_id_of(&out)
+}
+
+#[test]
+fn work_saved_while_signed_out_is_sent_only_when_adopted() {
+    let server = MeetingMockServer::start();
+    let config_dir = crate::support::temp_config_dir();
+    let run_id = work_signed_out(&server, &config_dir);
+
+    let alice = make_token_store("eyJhbGciOiJub25lIn0.eyJzdWIiOiJhbGljZSJ9.sig");
+    let run = |args: &[&str]| {
+        run_cli_with_store(&server.base_url, &config_dir, alice.clone(), None, args)
+    };
+    let (code, out, err) = run(&["meeting", "sync"]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(
+        err.contains("2 meeting change(s)") && err.contains("meeting claim"),
+        "{err}"
+    );
+    assert!(server.state.lock().unwrap().runs.is_empty());
+
+    let (code, out, err) = run(&["meeting", "claim", "--yes", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let claimed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (
+            &claimed["claimed"],
+            &claimed["sync"]["flushed"],
+            &claimed["sync"]["remaining"]
+        ),
+        (&2.into(), &2.into(), &0.into())
+    );
+    assert!(server.state.lock().unwrap().runs.contains_key(&run_id));
+
+    let (code, out, err) = run(&["meeting", "claim", "--yes"]);
+    assert_eq!(
+        (code, out.contains("Nothing to add")),
+        (0, true),
+        "{out}{err}"
+    );
+}
+
+#[test]
+fn an_unreachable_server_keeps_work_and_the_report_says_so() {
+    let server = MeetingMockServer::start();
+    let config_dir = crate::support::temp_config_dir();
+    let workspace = create_synthetic_workspace("seed-run");
+    let run = |args: &[&str]| run_meeting(&server.base_url, &config_dir, args);
+    let (code, _, err) = run(&["meeting", "import", workspace.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+
+    let yaml = config_dir.join("standup.yaml");
+    std::fs::write(&yaml, STANDUP_YAML).unwrap();
+    let save = ["meeting", "types", "--save", "standup", "--file"];
+    let (code, _, err) = run(&[&save[..], &[yaml.to_str().unwrap()]].concat());
+    assert_eq!(code, 0, "{err}");
+
+    // A server that answers 503 is as unreachable as no server at all.
+    for (method, path) in [
+        ("GET", "/api/v1/library"),
+        ("GET", "/api/v1/meeting-types"),
+        ("GET", "/api/v1/meeting-types/standup"),
+        ("POST", "/api/v1/meeting-runs"),
+    ] {
+        server.fail_route(method, path, 503, "unavailable", "down for a moment");
+    }
+    let (code, out, err) = run(&["meeting", "types"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Daily Standup"), "{out}");
+    let (code, out, err) = run(&["meeting", "start", "standup", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let run_id = run_id_of(&out);
+
+    // The server knows an older run, but the one just started here is the current one.
+    let state = Arc::clone(&server.state);
+    state
+        .lock()
+        .unwrap()
+        .fail_routes
+        .remove(&("GET".into(), "/api/v1/library".into()));
+    let (code, out, err) = run(&["meeting", "finish"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(&run_id), "{out}");
+    assert!(
+        out.contains("Saved on this device only: 2 change(s)") && out.contains("down for a moment"),
+        "{out}"
+    );
+    let (code, _, err) = run(&["meeting", "finish", &run_id]);
+    assert_eq!((code, err.contains("already finished")), (1, true), "{err}");
+    let (code, out, _) = run(&["meeting", "sync"]);
+    assert_eq!(code, 1, "changes that still wait are not synced: {out}");
+}
+
+#[test]
+fn a_meeting_longer_than_the_server_accepts_is_refused_before_it_starts() {
+    let server = MeetingMockServer::start();
+    let config_dir = crate::support::temp_config_dir();
+    let workspace = create_synthetic_workspace("seed-run");
+    let run = |args: &[&str]| run_meeting(&server.base_url, &config_dir, args);
+    assert_eq!(
+        run(&["meeting", "import", workspace.to_str().unwrap()]).0,
+        0
+    );
+    let runs = server.state.lock().unwrap().runs.len();
+    let (code, _, err) = run(&["meeting", "start", "standup", "--duration", "10081"]);
+    assert_eq!((code, err.contains("at most 10080")), (1, true), "{err}");
+    assert_eq!(server.state.lock().unwrap().runs.len(), runs);
+}
+
+#[test]
+fn leaving_the_meeting_screen_sends_what_was_just_saved() {
+    let server = MeetingMockServer::start();
+    let config_dir = crate::support::temp_config_dir();
+    let ctx = done_when::context::Context::new(&server.base_url, config_dir.to_path_buf())
+        .with_api_url(Some(server.base_url.clone()))
+        .with_owner_token(Some(OWNER_TOKEN.to_owned()));
+    let unreachable = done_when_client::MeetingApiClient::with_timeout(
+        "http://127.0.0.1:1",
+        None,
+        None,
+        Duration::from_millis(50),
+    );
+    let mut screen =
+        done_when_client::SyncClient::new(ctx.meeting_local_store().unwrap(), unreachable);
+    screen
+        .save_meeting_type("standup", "Standup", STANDUP_YAML)
+        .unwrap();
+    assert_eq!(screen.pending_outbox_count().unwrap(), 1);
+    let worker = done_when::meeting_tui::SyncWorkerHandle::spawn(
+        ctx.meeting_sync_client().unwrap(),
+        "run-1".to_owned(),
+    );
+    worker.flush_and_stop(Duration::from_secs(10));
+    assert_eq!(screen.pending_outbox_count().unwrap(), 0);
+}
+
 fn make_token_store(access_token: &str) -> Arc<custd_sdk::MemoryTokenStore> {
     let store = Arc::new(custd_sdk::MemoryTokenStore::default());
     custd_sdk::TokenStore::save(
@@ -1186,6 +1350,20 @@ fn f83_two_accounts_isolated_dbs_owner_token_override_and_sign_out_outbox_guard(
         "refused sign-out must keep credentials intact"
     );
 
+    // An owner token in the environment must not hide the account's unsent work.
+    let (code, _, err) = run_cli_with_store(
+        &server.base_url,
+        &config_dir,
+        alice_store.clone(),
+        Some(OWNER_TOKEN),
+        &["sign-out"],
+    );
+    assert_eq!(
+        (code, err.contains("1 offline change(s)")),
+        (1, true),
+        "{err}"
+    );
+
     // `done-when sign-out --force` succeeds, clears credentials, and removes Alice's local DB.
     let (code, out, err) = run_cli_with_store(
         &server.base_url,
@@ -1255,6 +1433,7 @@ sections:
             &done_when_client::SaveMeetingTypeRequest {
                 title: "Daily Standup v2 From Web".into(),
                 yaml_content: v2_yaml.into(),
+                expected_version: None,
             },
         )
         .unwrap();
@@ -1487,6 +1666,7 @@ fn f88_cli_import_skips_newer_server_edits_and_exits_nonzero_on_item_failure() {
         &done_when_client::SaveMeetingTypeRequest {
             title: "Server Newer Standup".into(),
             yaml_content: "title: Server Newer Standup\ndurationMinutes: 20\nsections:\n  - slug: s\n    title: S\n".into(),
+            expected_version: None,
         },
     )
     .unwrap();

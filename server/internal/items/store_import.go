@@ -513,8 +513,8 @@ func importModelRunsAndBindingsTx(ctx context.Context, tx pgx.Tx, runs []ExportM
 			}
 		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO dw_uncertainty_model_input_bindings (uuid, item_id, model_id, version_id, quantity_name, source_kind, source_project_uuid, source_field, source_link_id, created_at)
-			VALUES ($1::uuid, $2, $3, $4, $5, $6, $7::uuid, $8, $9, $10)
+			INSERT INTO dw_uncertainty_model_input_bindings (uuid, item_id, model_id, version_id, quantity_name, source_kind, source_project_uuid, source_field, source_link_id, created_at, bound_by_owner)
+			VALUES ($1::uuid, $2, $3, $4, $5, $6, $7::uuid, $8, $9, $10, $9::bigint IS NULL)
 			ON CONFLICT (uuid) DO NOTHING
 		`, ib.UUID, itemID, modelID, verID, ib.QuantityName, ib.SourceKind, ib.SourceProjectUUID, ib.SourceField, linkID, ib.CreatedAt); err != nil {
 			return fmt.Errorf("import model binding %s: %w", ib.UUID, err)

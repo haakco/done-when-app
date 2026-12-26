@@ -109,6 +109,9 @@ func (s *Store) AddAlertRule(ctx context.Context, itemID int64, spec AlertRuleSp
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockItemTx(ctx, tx, itemID); err != nil {
+		return AlertRuleDTO{}, err
+	}
 	var count int
 	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM dw_item_alert_rules WHERE item_id = $1`, itemID).Scan(&count); err != nil {
 		return AlertRuleDTO{}, fmt.Errorf("count alert rules: %w", err)
@@ -327,20 +330,16 @@ type AlertEvent struct {
 
 // EvaluateAlerts evaluates itemID's alert rules against ev in its own transaction.
 func (s *Store) EvaluateAlerts(ctx context.Context, itemID int64, ev AlertEvent, now time.Time) (int, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("begin evaluate alerts: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	recorded, err := evaluateAlertsTx(ctx, tx, itemID, ev, now)
-	if err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, fmt.Errorf("commit evaluate alerts: %w", err)
-	}
-	return recorded, nil
+	var recorded int
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		if err := lockItemTx(ctx, tx, itemID); err != nil {
+			return err
+		}
+		var err error
+		recorded, err = evaluateAlertsTx(ctx, tx, itemID, ev, now)
+		return err
+	})
+	return recorded, err
 }
 
 // evaluateAlertsTx checks itemID's alert rules against ev, bumps crossings on rising edges, and

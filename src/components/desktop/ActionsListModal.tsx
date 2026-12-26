@@ -216,7 +216,9 @@ export function ActionsListModal({
         ) : null}
 
         {inventory.groups.length === 0 ? (
-          <p className="desktop-muted">No matching action buttons.</p>
+          <p className="desktop-muted" role="status">
+            No matching action buttons.
+          </p>
         ) : (
           inventory.groups.map((group) => (
             <section key={group.typeId} className="desktop-group">
@@ -288,35 +290,35 @@ export function ActionsListModal({
           ) : (
             <ul className="desktop-list">
               {inventory.rules.map((rule) => (
-                  <li key={rule.ruleId} className="desktop-action-row">
-                    <div className="desktop-action-top">
-                      <span>{rule.display}</span>
-                      <div className="desktop-btn-row">
-                        <span
-                          className={
-                            rule.effect === "deny"
-                              ? "desktop-badge desktop-badge--blocked"
-                              : "desktop-badge desktop-badge--allowed"
-                          }
-                        >
-                          {rule.effect}
-                        </span>
-                        <span className="desktop-muted">
-                          {rule.matchedCount}{" "}
-                          {rule.matchedCount === 1 ? "button" : "buttons"}
-                        </span>
-                        <button
-                          type="button"
-                          className="desktop-btn desktop-btn--danger"
-                          onClick={() => {
-                            onDeleteRule(rule.ruleId);
-                          }}
-                        >
-                          Delete
-                        </button>
-                      </div>
+                <li key={rule.ruleId} className="desktop-action-row">
+                  <div className="desktop-action-top">
+                    <span>{rule.display}</span>
+                    <div className="desktop-btn-row">
+                      <span
+                        className={
+                          rule.effect === "deny"
+                            ? "desktop-badge desktop-badge--blocked"
+                            : "desktop-badge desktop-badge--allowed"
+                        }
+                      >
+                        {rule.effect}
+                      </span>
+                      <span className="desktop-muted">
+                        {rule.matchedCount}{" "}
+                        {rule.matchedCount === 1 ? "button" : "buttons"}
+                      </span>
+                      <button
+                        type="button"
+                        className="desktop-btn desktop-btn--danger"
+                        onClick={() => {
+                          onDeleteRule(rule.ruleId);
+                        }}
+                      >
+                        Delete
+                      </button>
                     </div>
-                  </li>
+                  </div>
+                </li>
               ))}
             </ul>
           )}

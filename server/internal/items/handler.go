@@ -144,7 +144,13 @@ func (h *Handler) requireAccess(w http.ResponseWriter, r *http.Request, requireW
 		h.writeErr(w, r, err)
 		return AccessContext{}, false
 	}
-	access, err := h.svc.ResolveAccess(r.Context(), linkTok, account, strings.TrimSpace(r.URL.Query().Get("item")), requireWrite)
+	access, err := h.svc.ResolveAccess(r.Context(), AccessRequest{
+		LinkToken:    linkTok,
+		Account:      account,
+		ItemUUID:     strings.TrimSpace(r.URL.Query().Get("item")),
+		ViaUUID:      strings.TrimSpace(r.URL.Query().Get("via")),
+		RequireWrite: requireWrite,
+	})
 	if err != nil {
 		h.writeErr(w, r, err)
 		return AccessContext{}, false
